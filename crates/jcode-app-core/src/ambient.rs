@@ -20,6 +20,10 @@ mod counter_regression_tests;
 #[path = "ambient/ambient_dead_letter_tests.rs"]
 mod ambient_dead_letter_tests;
 
+#[cfg(test)]
+#[path = "ambient_duplicate_placeholder_tests.rs"]
+mod duplicate_placeholder_tests;
+
 pub use directives::{
     UserDirective, add_directive, has_pending_directives, load_directives, take_pending_directives,
 };

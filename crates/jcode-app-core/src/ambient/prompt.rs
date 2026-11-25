@@ -56,13 +56,14 @@ pub fn gather_memory_graph_health(
     let mut health = MemoryGraphHealth::default();
 
     // Accumulate stats from project + global graphs
-    for graph in [
+    let graphs: Vec<_> = [
         memory_manager.load_project_graph(),
         memory_manager.load_global_graph(),
     ]
     .into_iter()
     .flatten()
-    {
+    .collect();
+    for graph in &graphs {
         let active_count = graph.memories.values().filter(|m| m.active).count();
         let inactive_count = graph.memories.values().filter(|m| !m.active).count();
         health.total += graph.memories.len();
@@ -105,11 +106,47 @@ pub fn gather_memory_graph_health(
     // Contradicts edges are bidirectional, so divide by 2
     health.contradictions /= 2;
 
-    // Duplicate candidates would require embedding similarity scan;
-    // placeholder for now — ambient agent will discover them during its cycle.
-    health.duplicate_candidates = 0;
+    health.duplicate_candidates = count_duplicate_candidates(&graphs);
 
     health
+}
+
+/// Count near-duplicate active memories within one embedding vector space.
+///
+/// Bounded to the first 256 embedded active memories so an ambient cycle never
+/// turns health gathering into an O(n²) scan of a large graph. Only entries with
+/// the same effective embedding model are compared; the shared cosine helper
+/// works in both real and feature-disabled builds.
+pub fn count_duplicate_candidates(graphs: &[crate::memory_graph::MemoryGraph]) -> usize {
+    const MAX_SCAN: usize = 256;
+    const NEAR_DUPLICATE_THRESHOLD: f32 = 0.98;
+
+    let mut entries: Vec<(&[f32], &str)> = graphs
+        .iter()
+        .flat_map(|graph| graph.memories.values())
+        .filter(|entry| entry.active)
+        .filter_map(|entry| {
+            entry
+                .embedding
+                .as_deref()
+                .map(|embedding| (embedding, entry.effective_embedding_model()))
+        })
+        .take(MAX_SCAN)
+        .collect();
+    entries.sort_by(|a, b| a.1.cmp(b.1));
+
+    let mut duplicates = 0usize;
+    for (i, (left, left_model)) in entries.iter().enumerate() {
+        for (right, right_model) in entries.iter().skip(i + 1) {
+            if left_model != right_model {
+                break;
+            }
+            if crate::embedding::cosine_similarity(left, right) >= NEAR_DUPLICATE_THRESHOLD {
+                duplicates += 1;
+            }
+        }
+    }
+    duplicates
 }
 
 /// Gather feedback memories relevant to ambient mode.
