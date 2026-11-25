@@ -908,14 +908,28 @@ mod tests {
     }
 
     #[test]
-    fn windows_vt_mouse_modes_enable_and_disable_the_same_tracking_protocols() {
+    fn windows_vt_mouse_disable_clears_every_mode_but_enable_omits_motion() {
         let enable = String::from_utf8_lossy(WINDOWS_VT_MOUSE_ENABLE);
         let disable = String::from_utf8_lossy(WINDOWS_VT_MOUSE_DISABLE);
-        for mode in ["1000", "1002", "1003", "1015", "1006"] {
+        // Wheel translation needs only the button/any-button modes. Mode 1003
+        // reports pointer MOTION, which crossterm's Windows backend cannot
+        // parse; enabling it typed the pointer position into the composer.
+        for mode in [
+            "1000", "1002", // wheel/button tracking
+            "1015", "1006", // SGR report format
+        ] {
             assert!(
                 enable.contains(&format!("?{mode}h")),
                 "enable sequence must turn on VT mouse mode {mode}"
             );
+        }
+        assert!(
+            !enable.contains("?1003h"),
+            "any-event pointer-motion reporting must never be enabled on Windows"
+        );
+        // The reset still clears 1003 so a terminal armed by an older build
+        // stops sending motion reports.
+        for mode in ["1000", "1002", "1003", "1015", "1006"] {
             assert!(
                 disable.contains(&format!("?{mode}l")),
                 "disable sequence must turn off VT mouse mode {mode}"
