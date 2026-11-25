@@ -89,6 +89,40 @@ fn classify_text(text: &str) -> Option<String> {
     None
 }
 
+/// Extract the provider host from a transport error that already carries an
+/// `endpoint:` line, e.g. `Failed to send ...\n  endpoint: https://api.groq.com/v1/chat/completions`.
+///
+/// The remote TUI never talks to the provider itself, so it cannot read the
+/// configured base URL. The daemon puts the failing endpoint in the error text
+/// it sends to the client, which is the only reliable source available here.
+pub fn provider_probe_host(error_message: &str) -> Option<String> {
+    let line = error_message
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("endpoint:"))?
+        .trim();
+    let rest = line.split_once("://").map(|(_, rest)| rest).unwrap_or(line);
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split('@')
+        .last()
+        .unwrap_or_default();
+    // Strip the port; the reachability probe targets the host, not a specific
+    // API path that may legitimately answer 404 without credentials.
+    let host = authority.split(':').next().unwrap_or_default();
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Delay before the next free connectivity probe. This counter is separate
+/// from `retry_attempts`: re-waiting while offline must NOT spend the user's
+/// bounded resend budget, but a fixed 5s loop produced hundreds of identical
+/// events in a single outage with no visible change.
+pub fn probe_backoff_secs(probe_failures: u8) -> u64 {
+    let step = probe_failures.min(6) as u64;
+    5u64.saturating_mul(1u64 << step).min(30)
+}
+
 pub fn wait_plan() -> NetworkWaitPlan {
     #[cfg(target_os = "linux")]
     {
@@ -132,12 +166,37 @@ pub async fn is_probably_online() -> bool {
     probe_connectivity().await
 }
 
+/// Whether generic connectivity AND the failing provider's host are reachable.
+///
+/// A provider-only outage (DNS/TLS for one endpoint) leaves gstatic reachable,
+/// so the generic probe alone sends the next resend straight back into the same
+/// failure and spends the bounded retry budget. `provider_host` comes from the
+/// `endpoint:` line of the error the daemon sent; when it is absent this is the
+/// same check as [`is_probably_online`].
+pub async fn is_provider_reachable(provider_host: Option<&str>) -> bool {
+    if !probe_connectivity().await {
+        return false;
+    }
+    match provider_host {
+        Some(host) if !host.is_empty() => probe_host(host).await,
+        _ => true,
+    }
+}
+
 async fn probe_connectivity() -> bool {
+    probe_host_url("https://www.gstatic.com/generate_204").await
+}
+
+async fn probe_host(host: &str) -> bool {
+    probe_host_url(&format!("https://{host}")).await
+}
+
+async fn probe_host_url(url: &str) -> bool {
     let client = jcode_provider_core::shared_http_client();
-    let request = client
-        .head("https://www.gstatic.com/generate_204")
-        .timeout(Duration::from_secs(5));
-    matches!(request.send().await, Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 204)
+    let request = client.head(url).timeout(Duration::from_secs(5));
+    // Any HTTP response means DNS, TCP and TLS succeeded. A 401/403/404 from a
+    // provider root is expected without credentials and still means reachable.
+    matches!(request.send().await, Ok(_))
 }
 
 async fn wait_for_platform_change_or_delay(delay: Duration) {
@@ -202,6 +261,29 @@ async fn wait_for_command_output(command: &str, args: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_the_failing_provider_host_from_an_endpoint_line() {
+        let error = "Failed to send OpenAI-compatible chat request\n  endpoint: https://api.groq.com/openai/v1/chat/completions\n  model: llama-3.1-8b-instant\n  auth: GROQ_API_KEY";
+        assert_eq!(provider_probe_host(error).as_deref(), Some("api.groq.com"));
+
+        let with_port_and_creds =
+            "endpoint: http://user:pass@localhost:11434/v1/chat/completions";
+        assert_eq!(
+            provider_probe_host(with_port_and_creds).as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(provider_probe_host("no endpoint here"), None);
+    }
+
+    #[test]
+    fn probe_backoff_escalates_without_growing_the_retry_budget() {
+        assert_eq!(probe_backoff_secs(0), 5);
+        assert_eq!(probe_backoff_secs(1), 10);
+        assert_eq!(probe_backoff_secs(2), 20);
+        assert_eq!(probe_backoff_secs(3), 30);
+        assert_eq!(probe_backoff_secs(9), 30);
+    }
 
     #[test]
     fn classifies_common_network_errors() {

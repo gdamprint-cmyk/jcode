@@ -84,8 +84,20 @@ impl App {
         }
 
         let plan = crate::network_retry::wait_plan();
-        let retry_at =
-            Instant::now() + Duration::from_secs(5 * u64::from(pending.retry_attempts.max(1)));
+        // A forced wait starts a NEW provider failure: reset the probe streak.
+        // A free re-wait is another failed connectivity probe: escalate its
+        // delay without touching `retry_attempts` (the bounded resend budget).
+        if force {
+            self.network_probe_failures = 0;
+        } else {
+            self.network_probe_failures = self.network_probe_failures.saturating_add(1);
+        }
+        let retry_at = Instant::now()
+            + Duration::from_secs(if force {
+                5
+            } else {
+                crate::network_retry::probe_backoff_secs(self.network_probe_failures)
+            });
         pending.retry_at = Some(retry_at);
         self.rate_limit_reset = Some(retry_at);
         self.status = ProcessingStatus::WaitingForNetwork {
@@ -671,6 +683,7 @@ impl App {
                 .ok()
                 .and_then(|p| std::fs::metadata(&p).ok())
                 .and_then(|m| m.modified().ok()),
+            network_probe_failures: 0,
             rate_limit_reset: None,
             rate_limit_pending_message: None,
             consecutive_credential_failures: 0,
@@ -1195,6 +1208,7 @@ impl App {
                 .ok()
                 .and_then(|p| std::fs::metadata(&p).ok())
                 .and_then(|m| m.modified().ok()),
+            network_probe_failures: 0,
             rate_limit_reset: None,
             rate_limit_pending_message: None,
             consecutive_credential_failures: 0,

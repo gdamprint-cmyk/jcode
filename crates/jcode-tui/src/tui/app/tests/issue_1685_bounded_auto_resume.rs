@@ -200,6 +200,39 @@ fn issue_1685_offline_probes_do_not_consume_retry_budget() {
 }
 
 #[test]
+fn offline_probe_re_waits_escalate_without_touching_retry_budget() {
+    let mut app = create_test_app();
+    let deadline = |app: &App| {
+        app.rate_limit_reset
+            .unwrap()
+            .saturating_duration_since(std::time::Instant::now())
+    };
+    app.rate_limit_pending_message = Some(issue_1685_user_turn("continue", true, 0));
+
+    // The first provider failure is forced and starts at 5s. Free re-waits
+    // then grow the probe gap without incrementing `retry_attempts`.
+    assert!(app.schedule_pending_remote_network_wait_with_force("provider down", true));
+    assert!(deadline(&app) <= std::time::Duration::from_secs(5));
+    for expected in [10, 20, 30, 30] {
+        assert!(app.schedule_pending_remote_network_wait("network probe still failing"));
+        let wait = deadline(&app);
+        assert!(
+            wait <= std::time::Duration::from_secs(expected)
+                && wait > std::time::Duration::from_secs(expected - 1),
+            "probe {expected}s, got {wait:?}"
+        );
+    }
+    assert_eq!(
+        app.rate_limit_pending_message
+            .as_ref()
+            .unwrap()
+            .retry_attempts,
+        1,
+        "free re-waits must not spend the bounded resend budget"
+    );
+}
+
+#[test]
 fn accepted_stream_timeouts_do_not_restart_provider_retry_budget() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();

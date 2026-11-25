@@ -536,11 +536,18 @@ pub(super) async fn dispatch_due_remote_retry(
     };
     app.rate_limit_reset = None;
     if matches!(app.status, ProcessingStatus::WaitingForNetwork { .. })
-        && !crate::network_retry::is_probably_online().await
+        && !crate::network_retry::is_provider_reachable(
+            app.last_stream_error
+                .as_deref()
+                .and_then(crate::network_retry::provider_probe_host)
+                .as_deref(),
+        )
+        .await
     {
         app.schedule_pending_remote_network_wait("network probe still failing");
         return true;
     }
+    app.network_probe_failures = 0;
     if matches!(app.status, ProcessingStatus::WaitingForNetwork { .. }) {
         app.status = ProcessingStatus::Idle;
         app.status_detail = None;

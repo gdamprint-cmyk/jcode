@@ -1851,6 +1851,11 @@ pub struct App {
     idle_hibernation: idle_hibernation::IdleHibernation,
     // Binary modification time when client started (for smart reload detection)
     client_binary_mtime: Option<std::time::SystemTime>,
+    // Consecutive failed connectivity probes while a turn is held in
+    // WaitingForNetwork. Separate from `retry_attempts` so a long offline
+    // stretch does not consume the user's bounded resend budget, and used to
+    // escalate the probe delay from 5s to at most 30s.
+    network_probe_failures: u8,
     // Rate limit state: when rate limit resets (if rate limited)
     rate_limit_reset: Option<Instant>,
     // Message being sent when rate limit hit (to auto-retry in remote mode)
