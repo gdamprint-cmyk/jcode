@@ -19,8 +19,14 @@ const INHERITED_THEME_ENV: &str = "JCODE_TUI_INHERITED_THEME";
 // be translated into Up/Down keys in the alternate screen. Without this second
 // signal, wheel scrolling can accidentally browse prompt history instead of the
 // chat transcript even though crossterm reports mouse capture as enabled.
+// Mode 1003 (any-event tracking) is deliberately NOT armed: it reports pointer
+// MOTION, and crossterm's Windows backend has no escape-sequence mouse parser at
+// all (the parser lives only in the Unix implementation). Every motion report
+// would arrive as literal text and land in the composer as symbols, which is the
+// reported "mouse movement gets typed into my message" glitch. The wheel modes
+// 1000/1002 carry the wheel translation above without motion noise.
 #[cfg(any(windows, test))]
-const WINDOWS_VT_MOUSE_ENABLE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h";
+const WINDOWS_VT_MOUSE_ENABLE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1015h\x1b[?1006h";
 #[cfg(any(windows, test))]
 const WINDOWS_VT_MOUSE_DISABLE: &[u8] = b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 

@@ -1629,6 +1629,11 @@ const QUEUED_FOLLOWUP_STARVATION_TIMEOUT: Duration = Duration::from_secs(30);
 /// `app.is_processing`, which is false in this variant. So track how long a
 /// queued follow-up has been idle-but-undispatched and re-arm the dispatch past
 /// the timeout, logging it so a recurrence is diagnosable from logs alone.
+// reference: crates/jcode-tui/src/tui/app/remote_followups.rs:156-178 refuses to demote
+//   a resumed turn (`remote_resume_activity.is_none()` is required), and
+//   remote_followups.rs:49-52 returns early while history is unloaded; the
+//   record for this watchdog class is upstream commit 155902eb1 ("stop losing
+//   queued follow-ups across disconnects and reloads", #391).
 fn detect_starved_queued_followup(app: &mut App) -> bool {
     let starved_candidate =
         !app.is_processing && !app.pending_queued_dispatch && app.has_queued_followups();
@@ -1644,12 +1649,20 @@ fn detect_starved_queued_followup(app: &mut App) -> bool {
         return false;
     }
     crate::logging::warn(&format!(
-        "QUEUED_FOLLOWUP_STARVED queued_messages={} hidden_reminders={} interleave={} idle_for_secs={} re-arming dispatch",
+        "QUEUED_FOLLOWUP_STARVED queued_messages={} hidden_reminders={} interleave={} resume_activity={} idle_for_secs={} re-arming dispatch",
         app.queued_messages.len(),
         app.hidden_queued_system_messages.len(),
         app.interleave_message.is_some(),
+        app.remote_resume_activity.is_some(),
         idle_for.as_secs(),
     ));
+    // A resume marker captured from History can outlive its turn: it is cleared
+    // on live stream events, but a reconnect that never delivers them leaves it
+    // set with `is_processing` false, so the synthetic-startup demotion refuses to
+    // run and a queued reload continuation prints "Reload complete - continuing"
+    // and then never sends. The client is provably idle here, so drop the stale
+    // marker instead of parking the follow-up forever.
+    app.remote_resume_activity = None;
     app.queued_followup_starved_since = None;
     app.pending_queued_dispatch = true;
     true

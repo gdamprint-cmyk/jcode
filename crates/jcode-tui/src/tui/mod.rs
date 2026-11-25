@@ -544,20 +544,24 @@ pub(crate) fn reapply_terminal_modes_to(
     }
     if mouse_capture {
         writer.queue(EnableMouseCapture)?;
-        if MOUSE_TRACKING_ENABLED {
+    }
+    if MOUSE_TRACKING_ENABLED {
+        if mouse_capture {
             writer.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h")?;
-        } else {
-            // The VT mouse-tracking modes are NOT enabled on Windows. crossterm
-            // has no escape-sequence mouse parser there, so every SGR report
-            // would arrive as literal text and land in the composer as symbols.
-            // The reset forms are written instead, so a terminal left in
-            // mouse-tracking mode by an earlier run stops reporting the mouse.
-            //
-            // `EnableMouseCapture` above is unaffected: crossterm routes it
-            // through the console API (ENABLE_MOUSE_INPUT) on Windows, which is
-            // the path crossterm can actually parse.
-            writer.write_all(b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l")?;
         }
+    } else {
+        // The VT mouse-tracking modes are NOT enabled on Windows, and they are
+        // reset here unconditionally. crossterm has no escape-sequence mouse
+        // parser there, so a mode left armed by an earlier run (or by this
+        // process's own `sync_windows_vt_mouse_capture`) would report pane
+        // motion as literal text into the composer. Resetting only when mouse
+        // capture is on let that happen after any focus regain that occurred
+        // while capture was off, which is how the reports leaked.
+        //
+        // `EnableMouseCapture` above is unaffected: crossterm routes it
+        // through the console API (ENABLE_MOUSE_INPUT) on Windows, which is
+        // the path crossterm can actually parse.
+        writer.write_all(b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l")?;
     }
     if keyboard_enhanced {
         reapply_keyboard_enhancement_to(writer, inside_tmux())?;
@@ -776,7 +780,16 @@ mod terminal_mode_tests {
     fn reapply_omits_keyboard_protocols_when_disabled() {
         let mut output = Vec::new();
         reapply_terminal_modes_to(&mut output, false, false, false).unwrap();
-        assert_eq!(output, b"\x1b[?2004h");
+        // On a platform that cannot parse escape mouse reports the VT mouse
+        // reset is still written unconditionally (see the mouse-capture test),
+        // so only the keyboard protocols are omitted here.
+        if super::MOUSE_TRACKING_ENABLED {
+            assert_eq!(output, b"\x1b[?2004h");
+        } else {
+            assert!(output.starts_with(b"\x1b[?2004h"));
+            let output = String::from_utf8(output).unwrap();
+            assert!(!output.contains("\x1b[="));
+        }
     }
 
     #[test]
@@ -888,6 +901,12 @@ mod terminal_mode_tests {
                     mouse_capture && super::MOUSE_TRACKING_ENABLED,
                     "the VT mouse-tracking modes must follow the platform capability"
                 );
+                if !super::MOUSE_TRACKING_ENABLED {
+                    // The reset forms are unconditional: a mode left armed while
+                    // mouse capture was off must still be cleared on focus regain.
+                    assert_eq!(output.contains("\x1b[?1006l"), true);
+                    assert_eq!(output.contains("\x1b[?1003l"), true);
+                }
                 if super::KITTY_KEYBOARD_SUPPORTED {
                     assert_eq!(output.contains("\x1b[=7u"), keyboard_enhanced);
                 } else {

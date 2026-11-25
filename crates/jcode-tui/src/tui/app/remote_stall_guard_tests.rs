@@ -82,6 +82,34 @@ fn starved_queued_followup_is_rearmed_after_timeout() {
     );
 }
 
+/// A queued reload continuation must not stay parked behind a resume marker
+/// captured from History: the marker is only cleared by live stream events, so a
+/// reconnect that never delivers them left the continuation printed as
+/// "Reload complete - continuing" and then never sent.
+#[test]
+fn starvation_watchdog_clears_stale_resume_marker_before_rearming() {
+    let mut app = App::new_for_remote(None);
+    app.is_processing = false;
+    app.pending_queued_dispatch = false;
+    app.hidden_queued_system_messages
+        .push("Reload complete. Resuming your task.".to_string());
+    app.remote_resume_activity = Some(RemoteResumeActivity {
+        session_id: "session-stale-resume".to_string(),
+        observed_at: Instant::now(),
+        current_tool_name: None,
+    });
+    app.queued_followup_starved_since =
+        Some(Instant::now() - QUEUED_FOLLOWUP_STARVATION_TIMEOUT - Duration::from_secs(1));
+
+    assert!(detect_starved_queued_followup(&mut app));
+    assert!(
+        app.remote_resume_activity.is_none(),
+        "a stranded follow-up must drop the stale resume marker"
+    );
+    assert!(app.pending_queued_dispatch);
+    assert_eq!(app.hidden_queued_system_messages.len(), 1);
+}
+
 /// A live turn (or an already-armed dispatch) is normal, not starvation.
 #[test]
 fn starvation_watchdog_ignores_healthy_states() {
