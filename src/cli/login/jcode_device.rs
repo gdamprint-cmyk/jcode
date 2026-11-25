@@ -42,6 +42,8 @@ where
     let mut backoff = PollingBackoff::new(base_delay);
     let mut reported_offline = false;
 
+    let mut canceled_while_exchanging = false;
+
     loop {
         let delay = backoff.delay();
         if tokio::time::Instant::now() + delay >= deadline {
@@ -53,7 +55,10 @@ where
             _ = tokio::time::sleep(delay) => {}
             signal = &mut cancel => {
                 signal.context("Failed to listen for Ctrl-C")?;
-                return Ok(KeyPollCompletion::Canceled);
+                // Remember the cancel but do not abort yet: the exchange in
+                // this pass is about to start and must be allowed to finish,
+                // because the credential may already be consumed.
+                canceled_while_exchanging = true;
             }
         }
 
@@ -89,7 +94,20 @@ where
             }
             Err(error) => return Err(anyhow::Error::new(error)),
         }
+
+        // Cancel arrived while the exchange above was in flight. Finish the
+        // exchange first - the credential may already have been consumed -
+        // and only then honour the cancel on the next pass.
+        // reference: https://www.rfc-editor.org/rfc/rfc8628#section-3.5 -
+        // a consumed device_code means "the device authorization session has
+        // concluded"; returning Canceled without completing the exchange
+        // strands an approved key the user can neither see nor revoke.
+        if canceled_while_exchanging {
+            return Ok(KeyPollCompletion::Canceled);
+        }
     }
+
+    Ok(KeyPollCompletion::Canceled)
 }
 
 fn persist_approved_key(approved: &ApprovedAccountKey) -> Result<()> {

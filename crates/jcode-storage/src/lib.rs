@@ -839,6 +839,35 @@ mod env_file_tests {
 mod stamp_tests {
     use super::*;
 
+    /// Rewind a stamp file's mtime by a minute.
+    ///
+    /// MEASURED on this host (probe `probe_setmodified_modes`, 2026-11-25): a
+    /// `.read(true)` handle gets os error 5 from SetFileTime, so "no write
+    /// permission" is not sufficient; FILE_WRITE_ATTRIBUTES is the access right
+    /// SetFileTime requires (nf-fileapi-setfiletime).
+    fn rewind(marker: &std::path::Path) -> std::time::SystemTime {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .open(marker)
+                .and_then(|file| file.set_modified(past))
+                .expect("rewind the marker");
+            past
+        }
+        #[cfg(not(windows))]
+        {
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            std::fs::File::open(marker)
+                .and_then(|file| file.set_modified(past))
+                .expect("rewind the marker");
+            past
+        }
+    }
+
     #[test]
     fn touch_stamp_writes_a_non_empty_payload() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -867,11 +896,14 @@ mod stamp_tests {
         use std::io::Write;
         empty.write_all(b"").expect("empty write");
         drop(empty);
-        let empty_mtime = std::fs::metadata(&marker)
-            .and_then(|meta| meta.modified())
-            .expect("mtime after empty write");
 
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // REWIND, do not sleep. On FAT the write timestamp has two-second
+        // resolution ("write time has a resolution of 2 seconds",
+        // https://learn.microsoft.com/en-us/windows/win32/sysinfo/file-times,
+        // read 2026-11-25), so two writes 1.1s apart compare EQUAL and the strict
+        // assertion fails while the helper actually works. MEASURED 2026-11-17 by
+        // the Greptile review of publish/stamp-nonempty-payload.
+        let empty_mtime = rewind(&marker);
 
         touch_stamp(&marker).expect("touch_stamp should succeed");
         let stamped_mtime = std::fs::metadata(&marker)
@@ -880,7 +912,7 @@ mod stamp_tests {
 
         assert!(
             stamped_mtime > empty_mtime,
-            "touch_stamp must advance the marker mtime (empty write: {empty_mtime:?}, \
+            "touch_stamp must advance the marker mtime (rewound: {empty_mtime:?}, \
              stamped: {stamped_mtime:?})"
         );
     }

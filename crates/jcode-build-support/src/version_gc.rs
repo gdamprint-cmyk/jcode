@@ -235,12 +235,21 @@ mod tests {
     /// On Unix a directory can be opened read-only and `futimens` still sets
     /// its timestamps. On Windows a directory cannot be opened at all without
     /// `FILE_FLAG_BACKUP_SEMANTICS`, and `set_modified` then needs a handle
-    /// with write access - a plain `File::open` returns ERROR_ACCESS_DENIED.
+    /// carrying `FILE_WRITE_ATTRIBUTES` - a plain `File::open` returns
+    /// ERROR_ACCESS_DENIED (MEASURED on this host by probe
+    /// `probe_setmodified_modes`, 2026-11-25: `.read(true)` -> os error 5).
     ///
-    /// reference: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew
-    /// (read 2026-11-17) - `FILE_FLAG_BACKUP_SEMANTICS` is the documented way
-    /// to open a directory as a file handle; verified on this host by a probe
-    /// that opened a temp directory and moved its mtime back by one day.
+    /// reference: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfiletime
+    /// "The handle must have been created using the CreateFile function with
+    /// the FILE_WRITE_ATTRIBUTES access right" (read 2026-11-25);
+    /// https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew
+    /// "You must set this flag to obtain a handle to a directory" (read
+    /// 2026-11-25). A WRITE access mode is avoided even though it happens to work
+    /// on NTFS, because open(2) rejects any write access on a directory with
+    /// EISDIR (man7.org/linux/man-pages/man2/open.2.html, read 2026-11-25).
+    /// Independent implementation of the same shape: Nuitka
+    /// `OnefileBootstrap.c` `setPayloadFileTimeFromCrc` does
+    /// `CreateFileW(filename, FILE_WRITE_ATTRIBUTES, ...)` + `SetFileTime`.
     fn set_dir_mtime(path: &Path, mtime: SystemTime) {
         #[cfg(unix)]
         {
@@ -251,9 +260,10 @@ mod tests {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
             const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
             std::fs::OpenOptions::new()
-                .write(true)
+                .access_mode(FILE_WRITE_ATTRIBUTES)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(path)
                 .and_then(|file| file.set_modified(mtime))
@@ -309,17 +319,39 @@ mod stamp_marker_tests {
     use super::*;
     use std::fs;
 
+    /// Rewind a stamp file's mtime by a minute.
+    ///
+    /// MEASURED on this host (probe `probe_setmodified_modes`, 2026-11-25): a
+    /// `.read(true)` handle gets os error 5 from SetFileTime, so "no write
+    /// permission" is not sufficient; FILE_WRITE_ATTRIBUTES is the access right
+    /// SetFileTime requires.
+    fn rewind(marker: &Path) -> SystemTime {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        let past = SystemTime::now() - Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(marker)
+            .and_then(|file| file.set_modified(past))
+            .expect("rewind the marker");
+        past
+    }
+
     #[test]
     fn mark_pruned_advances_the_marker_mtime() {
         let temp = tempfile::tempdir().unwrap();
         let marker = temp.path().join(PRUNE_MARKER);
 
         mark_pruned(temp.path());
-        let first = fs::metadata(&marker)
-            .and_then(|meta| meta.modified())
-            .expect("marker should exist after mark_pruned");
 
-        std::thread::sleep(Duration::from_millis(1100));
+        // REWIND, do not sleep. On FAT the write timestamp has two-second
+        // resolution ("write time has a resolution of 2 seconds",
+        // https://learn.microsoft.com/en-us/windows/win32/sysinfo/file-times,
+        // read 2026-11-25), so two writes 1.1s apart compare EQUAL and the strict
+        // assertion fails while the helper actually works. MEASURED 2026-11-17 by
+        // the Greptile review of publish/stamp-nonempty-payload, which fixed the
+        // same shape in its own copy of this test.
+        let first = rewind(&marker);
 
         mark_pruned(temp.path());
         let second = fs::metadata(&marker)
