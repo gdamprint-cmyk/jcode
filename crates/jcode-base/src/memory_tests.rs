@@ -6,6 +6,17 @@ use ranking::prefilter_for_jev;
 fn manager_without_project_dir_does_not_use_process_cwd() {
     assert!(MemoryManager::new().get_project_dir().is_none());
 }
+
+#[test]
+fn explicit_memory_attribution_requires_the_prompt_marker() {
+    assert!(has_explicit_memory_attribution(
+        "> 🧠 **From memory** — Jcode is primary"
+    ));
+    assert!(!has_explicit_memory_attribution(
+        "I remember this from memory, but nothing was recalled."
+    ));
+    assert!(!has_explicit_memory_attribution("🧠 From memory — no bold marker"));
+}
 use crate::message::{ContentBlock, Message, Role};
 use serde_json::json;
 use std::fs;

@@ -65,6 +65,14 @@ const LEGACY_NOTE_CATEGORY: &str = "note";
 const MEMORY_RELEVANCE_MAX_CANDIDATES: usize = 30;
 const MEMORY_RELEVANCE_MAX_RESULTS: usize = 10;
 
+/// Exact marker the static memory prompt asks the model to use when it draws
+/// on a recalled fact. Counting this marker is an explicit self-report, not a
+/// semantic proof that memory changed the answer; fuzzy prose matching would
+/// turn ordinary words into false positives.
+pub fn has_explicit_memory_attribution(text: &str) -> bool {
+    text.contains("**From memory**")
+}
+
 /// Producer of synthetic [`MemoryEntry`] values contributed by a higher layer.
 ///
 /// Used to invert the legacy `memory -> skill` dependency: the `skill` layer

@@ -326,6 +326,25 @@ pub fn log_pending_consumed(session_id: &str, count: usize, age_ms: u64, prompt_
     );
 }
 
+/// Log an explicit `From memory` attribution in a final assistant response.
+///
+/// This is NOT semantic proof that a recalled fact changed the answer. It is
+/// the one use signal the static memory prompt asks the model to emit, so it
+/// can be counted honestly without fuzzy prose matching. The event carries a
+/// boolean saying whether a memory payload was delivered in that turn, which
+/// lets an audit distinguish supported attribution from a claim made with no
+/// delivered memory.
+pub fn log_memory_attributed(session_id: &str, had_delivered_memory: bool, text_chars: usize) {
+    write_log(
+        "memory_attributed",
+        Some(serde_json::json!({
+            "target_session": session_id,
+            "had_delivered_memory": had_delivered_memory,
+            "text_chars": text_chars,
+        })),
+    );
+}
+
 /// Log when a pending memory is discarded (stale, duplicate, etc.)
 pub fn log_pending_discarded(session_id: &str, reason: &str) {
     write_log(

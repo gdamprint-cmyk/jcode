@@ -263,6 +263,7 @@ impl Agent {
             // while tokens arrive needlessly multiplies active-session memory.
             drop(stamped);
             drop(messages_with_memory);
+            let had_delivered_memory = memory_pending.is_some();
             drop(memory_pending);
             drop(messages);
             drop(split_prompt);
@@ -1419,6 +1420,15 @@ impl Agent {
                             && let Some(event) = incomplete_turn_stop(stop_reason.as_deref())
                         {
                             let _ = event_tx.send(event);
+                        }
+                        if !text_content.trim().is_empty()
+                            && crate::memory::has_explicit_memory_attribution(&text_content)
+                        {
+                            crate::memory_log::log_memory_attributed(
+                                &self.session.id,
+                                had_delivered_memory,
+                                text_content.chars().count(),
+                            );
                         }
                         // Surface silent guardrail/refusal stops: the provider
                         // ended the turn with no visible output (e.g. Anthropic
