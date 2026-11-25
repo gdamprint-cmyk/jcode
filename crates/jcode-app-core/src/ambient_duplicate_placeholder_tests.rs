@@ -28,11 +28,15 @@ fn duplicates_are_counted_within_the_same_embedding_model() {
     let mut other_model = memory("d", vec![1.0, 0.0]);
     other_model.embedding_model = Some("other-model".into());
     graph.memories.insert("d".into(), other_model);
+    let mut inactive = memory("e", vec![1.0, 0.0]);
+    inactive.active = false;
+    graph.memories.insert("e".into(), inactive);
 
     let count = super::super::ambient::prompt::count_duplicate_candidates(std::slice::from_ref(&graph));
 
     assert_eq!(
         count, 1,
-        "only the near-duplicate pair sharing an embedding model counts"
+        "only the active near-duplicate pair sharing an embedding model counts; \
+         inactive and cross-model copies must not"
     );
 }
