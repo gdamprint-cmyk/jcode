@@ -282,17 +282,49 @@ mod tests {
 mod stamp_marker_tests {
     use super::*;
 
+    /// Rewind a stamp file's mtime by a minute.
+    ///
+    /// MEASURED on this host (probe `probe_setmodified_modes`, 2026-11-25): a
+    /// `.read(true)` handle gets os error 5 from SetFileTime, so "no write
+    /// permission" is not sufficient; FILE_WRITE_ATTRIBUTES is the access right
+    /// SetFileTime requires (nf-fileapi-setfiletime).
+    fn rewind(marker: &std::path::Path) -> std::time::SystemTime {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            let past = std::time::SystemTime::now() - Duration::from_secs(60);
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .open(marker)
+                .and_then(|file| file.set_modified(past))
+                .expect("rewind the marker");
+            past
+        }
+        #[cfg(not(windows))]
+        {
+            let past = std::time::SystemTime::now() - Duration::from_secs(60);
+            std::fs::File::open(marker)
+                .and_then(|file| file.set_modified(past))
+                .expect("rewind the marker");
+            past
+        }
+    }
+
     #[test]
     fn mark_pruned_advances_the_marker_mtime() {
         let temp = tempfile::tempdir().expect("tempdir");
         let marker = temp.path().join(PRUNE_MARKER);
 
         mark_pruned(temp.path());
-        let first = std::fs::metadata(&marker)
-            .and_then(|meta| meta.modified())
-            .expect("marker should exist after mark_pruned");
 
-        std::thread::sleep(Duration::from_millis(1100));
+        // REWIND, do not sleep. On FAT the write timestamp has two-second
+        // resolution ("write time has a resolution of 2 seconds",
+        // https://learn.microsoft.com/en-us/windows/win32/sysinfo/file-times,
+        // read 2026-11-25), so two writes 1.1s apart compare EQUAL and the strict
+        // assertion fails while the helper actually works. MEASURED 2026-11-17 by
+        // the Greptile review of publish/stamp-nonempty-payload.
+        let first = rewind(&marker);
 
         mark_pruned(temp.path());
         let second = std::fs::metadata(&marker)

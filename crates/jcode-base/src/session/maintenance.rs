@@ -192,6 +192,31 @@ mod stamp_marker_tests {
     use std::fs::{self, File};
     use std::time::{Duration as StdDuration, SystemTime};
 
+    /// Set a marker's mtime to `when`.
+    ///
+    /// MEASURED on this host (probe `probe_setmodified_modes`, 2026-11-25): a
+    /// `.read(true)` handle gets os error 5 from SetFileTime, so "no write
+    /// permission" is not sufficient; FILE_WRITE_ATTRIBUTES is the access right
+    /// SetFileTime requires (nf-fileapi-setfiletime).
+    fn set_marker_mtime(marker: &std::path::Path, when: SystemTime) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            File::options()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .open(marker)
+                .and_then(|f| f.set_modified(when))
+                .expect("set marker mtime");
+        }
+        #[cfg(not(windows))]
+        {
+            File::open(marker)
+                .and_then(|f| f.set_modified(when))
+                .expect("set marker mtime");
+        }
+    }
+
     #[test]
     fn claim_prune_slot_marker_mtime_advances() {
         let dir = std::env::temp_dir().join(format!(
@@ -206,20 +231,15 @@ mod stamp_marker_tests {
 
         assert!(claim_prune_slot(&dir), "first claim should win");
         let marker = dir.join("sessions-bak-prune.stamp");
-        let first = fs::metadata(&marker)
-            .and_then(|meta| meta.modified())
-            .expect("marker should exist");
 
-        std::thread::sleep(StdDuration::from_millis(1100));
-
-        // Age the marker past the interval so the next claim is allowed, then
-        // confirm the claim itself refreshed the mtime.
-        let old = SystemTime::now() - StdDuration::from_secs(PRUNE_INTERVAL_SECS + 60);
-        File::options()
-            .write(true)
-            .open(&marker)
-            .and_then(|f| f.set_modified(old))
-            .expect("age the marker");
+        // REWIND, do not sleep. On FAT the write timestamp has two-second
+        // resolution ("write time has a resolution of 2 seconds",
+        // https://learn.microsoft.com/en-us/windows/win32/sysinfo/file-times,
+        // read 2026-11-25), so two writes 1.1s apart compare EQUAL and the strict
+        // assertion fails while the helper actually works. The rewind also ages
+        // the marker past the interval, which is what lets the next claim in.
+        let first = SystemTime::now() - StdDuration::from_secs(PRUNE_INTERVAL_SECS + 60);
+        set_marker_mtime(&marker, first);
         assert!(
             claim_prune_slot(&dir),
             "claim should succeed after interval"

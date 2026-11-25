@@ -109,11 +109,20 @@ async fn polling_timeout_is_deterministic_before_first_request() {
 async fn cancellation_during_consumed_exchange_finishes_and_returns_the_key() {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test server");
     let addr = listener.local_addr().expect("local addr");
+    // A channel makes the response wait for the cancellation signal instead of
+    // racing a wall-clock sleep. MEASURED on this host: the previous shape had
+    // the scripted server answer after 300ms while `cancel` fired at 1100ms, so
+    // the outcome depended on whether the request completed inside that window
+    // and could flake under load.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept exchange");
         let mut buf = [0u8; 4096];
         let _ = stream.read(&mut buf);
-        std::thread::sleep(Duration::from_millis(300));
+        // Hold the socket until the cancel future has resolved. The exchange is
+        // then still in flight, which is exactly the case under test: the loop
+        // must not poll cancellation mid-request, yet must still return the key.
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
         let body = r#"{"api_key":"jck_live_test","account_id":"acct_42","email":"user@example.com","tier":"pro","status":"active"}"#;
         let response = format!(
             "HTTP/1.1 200 Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -124,11 +133,17 @@ async fn cancellation_during_consumed_exchange_finishes_and_returns_the_key() {
             .expect("write exchange");
     });
     let base = format!("http://127.0.0.1:{}/v1", addr.port());
+    // The exchange must finish WELL BEFORE the poll deadline, otherwise the
+    // timeout branch wins instead of the cancellation-under-exchange path this
+    // test is about. MEASURED on this host: expires_in was 5s while a held request
+    // outran it, so the loop returned Err(timeout) at line 47 and never reached
+    // the response - an orphaned key, which is the opposite of the intent.
     let cancel = async {
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = release_tx.send(());
         Ok(())
     };
-    let outcome = poll_for_api_key(&test_client(), &base, "device-secret", 1, 5, cancel)
+    let outcome = poll_for_api_key(&test_client(), &base, "device-secret", 1, 60, cancel)
         .await
         .expect("exchange must finish");
     assert!(matches!(outcome, KeyPollCompletion::Approved(_)));
