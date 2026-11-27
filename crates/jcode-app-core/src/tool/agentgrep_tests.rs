@@ -103,12 +103,21 @@ async fn foreground_budget_promotes_slow_search_without_cancelling_it() {
     assert!(!output.output.contains("Use `bg"));
 
     // The adopted handle must remain alive after the foreground call returns.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // A loaded host can delay the 50 ms task well past the old fixed 100 ms
+    // sleep, so wait for the persisted result instead of assuming it landed.
     let output_path = metadata["output_file"].as_str().expect("output path");
-    let saved = tokio::fs::read_to_string(output_path)
-        .await
-        .expect("background manager should persist the eventual result");
-    assert!(saved.contains("eventual search result"));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(saved) = tokio::fs::read_to_string(output_path).await
+                && saved.contains("eventual search result")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background manager should persist the eventual result");
 }
 
 // Repeat real linked searches until the shared scope rejects work. Unlike a
