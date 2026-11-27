@@ -332,6 +332,7 @@ semantic_state! {
         Uncertain = "uncertain", score: 40,
         Partial = "partial", score: 80,
         Clear = "clear", score: 100,
+        Complete = "complete", score: 100,
     }
 }
 

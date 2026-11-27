@@ -335,7 +335,7 @@ impl AntigravityProvider {
             }
         }
         let request = CodeAssistGenerateRequest {
-            model: resolved_model,
+            model: resolved_model.clone(),
             project,
             user_prompt_id: Uuid::new_v4().to_string(),
             request: VertexGenerateContentRequest {
@@ -362,6 +362,9 @@ impl AntigravityProvider {
                         },
                     })
                 },
+                generation_config: jcode_provider_gemini::build_generation_config_for_thoughts(
+                    &resolved_model,
+                ),
                 session_id: resume_session_id
                     .filter(|value| !value.trim().is_empty())
                     .map(str::to_string),
@@ -501,6 +504,7 @@ mod canonical_input_tests {
                     tool_config: (variant > 0).then_some(GeminiToolConfig {
                         function_calling_config: GeminiFunctionCallingConfig { mode: "AUTO" },
                     }),
+                    generation_config: None,
                     session_id: Some("session".into()),
                 },
             };
@@ -562,6 +566,14 @@ impl Default for AntigravityProvider {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn ensure_account_model(model: &str, ids: &[String]) -> Result<()> {
+    anyhow::ensure!(
+        ids.iter().any(|id| id == model),
+        "Antigravity does not offer '{model}' for this account. Use /model to choose an available route. No generation request was sent."
+    );
+    Ok(())
 }
 
 #[async_trait]

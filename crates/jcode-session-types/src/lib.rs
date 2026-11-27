@@ -285,6 +285,7 @@ pub struct StoredMessage {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StoredDisplayRole {
+    JarvisUser,
     System,
     BackgroundTask,
     FileActivity,
@@ -302,6 +303,10 @@ pub struct StoredTokenUsage {
     pub cache_read_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u64>,
+    /// Wall-clock time for the provider request that produced this usage,
+    /// in milliseconds. Absent for older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_elapsed_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

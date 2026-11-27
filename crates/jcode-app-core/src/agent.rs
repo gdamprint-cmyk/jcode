@@ -373,6 +373,11 @@ pub struct Agent {
     /// is lost either way. What the drain must not lose is the ability to
     /// WAIT for both.
     skill_review_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// True when the user explicitly selected a reasoning effort, which must
+    /// override the Jarvis voice default.
+    reasoning_effort_user_override: bool,
+    /// Whether the low-latency Jarvis default has already been applied.
+    jarvis_default_effort_applied: bool,
     /// Whether memory features are enabled for this session
     memory_enabled: bool,
     /// One-step undo snapshot captured before the most recent rewind.
@@ -524,6 +529,8 @@ impl Agent {
             skill_review_enabled: None,
             suppress_skill_review: false,
             skill_review_tasks: Vec::new(),
+            reasoning_effort_user_override: false,
+            jarvis_default_effort_applied: false,
             memory_enabled: crate::config::config().features.memory,
             rewind_undo_snapshot: None,
             stdin_request_tx: None,

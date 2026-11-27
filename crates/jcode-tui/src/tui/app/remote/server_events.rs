@@ -20,6 +20,42 @@ fn allow_runtime_identity_mismatch() -> bool {
     std::env::var_os("JCODE_ALLOW_SERVER_VERSION_MISMATCH").is_some()
 }
 
+const AUTO_RELOAD_LOOP_GUARD_ENV: &str = "JCODE_AUTO_RELOAD_LOOP_GUARD";
+const AUTO_RELOAD_LOOP_WINDOW_SECS: u64 = 30;
+const AUTO_RELOAD_LOOP_MAX_ATTEMPTS: u32 = 2;
+
+fn parse_auto_reload_loop_guard(raw: &str) -> Option<(u64, u32)> {
+    let (ts, count) = raw.split_once(':')?;
+    Some((ts.parse().ok()?, count.parse().ok()?))
+}
+
+fn format_next_auto_reload_loop_guard(prev: Option<&str>, now_secs: u64) -> String {
+    let next_count = prev
+        .and_then(parse_auto_reload_loop_guard)
+        .filter(|(ts, _)| now_secs.saturating_sub(*ts) <= AUTO_RELOAD_LOOP_WINDOW_SECS)
+        .map(|(_, count)| count.saturating_add(1))
+        .unwrap_or(1);
+    format!("{now_secs}:{next_count}")
+}
+
+fn auto_reload_loop_guard_tripped_at(raw: Option<&str>, now_secs: u64) -> bool {
+    raw.and_then(parse_auto_reload_loop_guard)
+        .is_some_and(|(ts, count)| {
+            now_secs.saturating_sub(ts) <= AUTO_RELOAD_LOOP_WINDOW_SECS
+                && count >= AUTO_RELOAD_LOOP_MAX_ATTEMPTS
+        })
+}
+
+pub(super) fn record_auto_reload_attempt() {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = std::env::var(AUTO_RELOAD_LOOP_GUARD_ENV).ok();
+    let next = format_next_auto_reload_loop_guard(prev.as_deref(), now_secs);
+    crate::env::set_var(AUTO_RELOAD_LOOP_GUARD_ENV, next);
+}
+
 /// Parse a jcode version string into an orderable `(major, minor, patch)`, but
 /// only for *clean release* builds.
 ///
@@ -1168,12 +1204,15 @@ fn handle_server_event_inner(
                 })
             {
                 app.rate_limit_reset = Some(Instant::now() + reset_duration);
-                let rate_limit_line = app.rate_limit_notice_with_nudge(reset_duration.as_secs());
+                let (rate_limit_line, nudged) =
+                    app.rate_limit_notice_with_nudge(reset_duration.as_secs());
                 app.push_display_message(DisplayMessage::system(rate_limit_line));
-                if is_system {
-                    app.set_status_notice("Rate limited; queued system retry");
-                } else {
-                    app.set_status_notice("Rate limited; queued retry");
+                if !nudged {
+                    if is_system {
+                        app.set_status_notice("Rate limited; queued system retry");
+                    } else {
+                        app.set_status_notice("Rate limited; queued retry");
+                    }
                 }
                 app.is_processing = false;
                 app.status = ProcessingStatus::Idle;
@@ -2754,7 +2793,12 @@ fn handle_server_event_inner(
             // redraw happens.
             true
         }
-        ServerEvent::ReasoningEffortChanged { effort, error, .. } => {
+        ServerEvent::ReasoningEffortChanged {
+            effort,
+            model,
+            error,
+            ..
+        } => {
             if let Some(err) = error {
                 app.push_display_message(DisplayMessage::error(format!(
                     "Failed to set effort: {}",
@@ -2762,6 +2806,13 @@ fn handle_server_event_inner(
                 )));
             } else {
                 app.remote_reasoning_effort = effort.clone();
+                if let Some(new_model) = model {
+                    app.remote_provider_model = Some(new_model.clone());
+                    app.session.model = Some(new_model);
+                    app.invalidate_model_picker_cache();
+                    app.persist_remote_header_hint();
+                    crate::tui::ui::prepare::invalidate_header_prep_cache();
+                }
                 let label = effort
                     .as_deref()
                     .map(app_mod::effort_display_label)

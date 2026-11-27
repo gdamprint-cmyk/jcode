@@ -102,6 +102,7 @@ async fn busy_agent_message_acceptance_does_not_wait_for_agent_lock() {
     tokio::time::timeout(Duration::from_millis(500), async {
         start_processing_message(
             ProcessingMessage {
+                jarvis_voice: false,
                 id: 42,
                 content: "must not stall the actor".into(),
                 images: Vec::new(),

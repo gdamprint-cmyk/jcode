@@ -151,6 +151,22 @@ pub fn wait_plan() -> NetworkWaitPlan {
     }
 }
 
+pub const WAITING_FOR_NETWORK_PHASE_PREFIX: &str = "waiting for network";
+
+pub fn waiting_for_network_connection_phase(listener_summary: &str) -> String {
+    format!("{WAITING_FOR_NETWORK_PHASE_PREFIX}: {listener_summary}")
+}
+
+pub fn parse_waiting_for_network_connection_phase(phase: &str) -> Option<String> {
+    phase
+        .strip_prefix(&format!("{WAITING_FOR_NETWORK_PHASE_PREFIX}: "))
+        .map(|listener| listener.to_string())
+}
+
+pub async fn wait_for_connectivity_restoration() {
+    wait_until_probably_online().await;
+}
+
 pub async fn wait_until_probably_online() {
     let mut delay = Duration::from_secs(1);
     loop {

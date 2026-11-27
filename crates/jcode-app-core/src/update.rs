@@ -501,7 +501,14 @@ fn prepare_main_update_blocking() -> Result<PreparedUpdate> {
 }
 
 pub fn prepare_update_blocking() -> Result<PreparedUpdate> {
-    let channel = crate::config::config().features.update_channel;
+    prepare_update_with_channel_blocking(None)
+}
+
+pub fn prepare_update_with_channel_blocking(
+    explicit_channel: Option<crate::config::UpdateChannel>,
+) -> Result<PreparedUpdate> {
+    let channel =
+        explicit_channel.unwrap_or_else(|| crate::config::config().features.update_channel);
     match channel {
         crate::config::UpdateChannel::Main => prepare_main_update_blocking(),
         crate::config::UpdateChannel::Stable => prepare_stable_update_blocking(),
@@ -519,6 +526,13 @@ fn short_update_error(context: &str, error: &anyhow::Error) -> String {
 }
 
 pub fn spawn_background_session_update(session_id: String) {
+    spawn_background_session_update_with_channel(session_id, None);
+}
+
+pub fn spawn_background_session_update_with_channel(
+    session_id: String,
+    explicit_channel: Option<crate::config::UpdateChannel>,
+) {
     std::thread::spawn(move || {
         use crate::bus::{Bus, BusEvent, ClientMaintenanceAction, SessionUpdateStatus};
 
@@ -526,7 +540,7 @@ pub fn spawn_background_session_update(session_id: String) {
 
         let publish = |status| Bus::global().publish(BusEvent::SessionUpdateStatus(status));
 
-        match prepare_update_blocking() {
+        match prepare_update_with_channel_blocking(explicit_channel) {
             Ok(PreparedUpdate::None { current }) => {
                 publish(SessionUpdateStatus::NoUpdate {
                     session_id,

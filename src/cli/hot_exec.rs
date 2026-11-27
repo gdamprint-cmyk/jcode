@@ -420,7 +420,7 @@ pub fn run_auto_update() -> Result<()> {
 
 /// Explicit updates follow the configured channel for release and dev builds alike.
 /// Source rebuilds belong to self-dev and /rebuild, not the stable update path.
-pub fn run_update(channel: Option<&str>) -> Result<()> {
+pub fn run_update(channel: Option<&str>, set_channel_only: bool) -> Result<()> {
     let explicit_channel = channel
         .map(|value| {
             crate::config::UpdateChannel::parse(value)
@@ -429,7 +429,12 @@ pub fn run_update(channel: Option<&str>) -> Result<()> {
         .transpose()?;
     if let Some(channel) = explicit_channel {
         crate::config::Config::set_update_channel(channel)?;
+        if set_channel_only {
+            return Ok(());
+        }
         super::output::print_centered(&format!("Update channel: {channel}"));
+    } else if set_channel_only {
+        anyhow::bail!("--set-channel-only requires --channel, --prerelease, or --stable");
     }
     super::output::print_centered("Checking GitHub for latest release...");
     match update::check_for_update_with_channel_blocking(explicit_channel) {

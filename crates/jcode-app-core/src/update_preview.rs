@@ -28,6 +28,54 @@ pub(super) fn preview_number(tag: &str) -> Option<u64> {
     }
 }
 
+/// Parse the numeric suffix of a `vX.Y.Z-preview.N` tag.
+pub(super) fn semver_preview_version(tag: &str) -> Option<(u64, u64, u64, u64)> {
+    let rest = tag.strip_prefix('v')?;
+    let (core, number) = rest.split_once("-preview.")?;
+    let mut parts = core.split('.');
+    let parse = |part: Option<&str>| -> Option<u64> {
+        let part = part?;
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let version = (parse(parts.next())?, parse(parts.next())?, parse(parts.next())?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let preview = parse(Some(number))?;
+    (preview > 0).then_some((version.0, version.1, version.2, preview))
+}
+
+/// Compatibility wrapper used by upstream tests: evaluates the local stable
+/// release predicate with the same argument shape as the upstream helper.
+pub(super) fn preview_release_is_update_with<F>(
+    release: &GitHubRelease,
+    explicit_preview: bool,
+    current_semver: &str,
+    _current_hash: &str,
+    _current_git_date: &str,
+    release_build: bool,
+    dev_guard: F,
+) -> Result<bool>
+where
+    F: FnOnce(&str) -> Result<bool>,
+{
+    if explicit_preview {
+        return Ok(true);
+    }
+    super::release_is_update_with(
+        &release.tag_name,
+        current_semver,
+        release_build,
+        || dev_guard(&release.tag_name),
+    )
+}
+
 fn preview_is_installable(candidate: &PreviewRelease) -> bool {
     let release = &candidate.release;
     !candidate.draft

@@ -30,6 +30,70 @@ pub const DEEPSEEK_SELECTABLE_EFFORTS: &[&str] = &["none", "low", "medium", "hig
 /// (measured 2026-11-02 against `MiniMax-M3.1-Flash`).
 pub const MINIMAX_SELECTABLE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "swarm"];
 
+/// Ordered Antigravity effort suffixes encoded on sibling model IDs.
+pub const ANTIGRAVITY_EFFORT_SUFFIXES: &[&str] = &["low", "medium", "high", "xhigh"];
+
+/// Split an Antigravity effort-suffixed model ID into `(base_model, effort)`.
+pub fn split_antigravity_model_effort(model: &str) -> Option<(&str, &'static str)> {
+    let trimmed = crate::strip_own_model_prefix(model, "antigravity:");
+    for &effort in ANTIGRAVITY_EFFORT_SUFFIXES {
+        let suffix_len = 1 + effort.len();
+        if trimmed.len() > suffix_len {
+            let split_at = trimmed.len() - suffix_len;
+            if trimmed.is_char_boundary(split_at)
+                && trimmed.as_bytes()[split_at] == b'-'
+                && trimmed[split_at + 1..].eq_ignore_ascii_case(effort)
+            {
+                let base = &trimmed[..split_at];
+                if !base.is_empty() {
+                    return Some((base, effort));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Discover ordered selectable efforts from available Antigravity catalog routes.
+pub fn antigravity_efforts_from_catalog<'a, I>(
+    model: &str,
+    available_model_ids: I,
+) -> Vec<&'static str>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let Some((base, current_effort)) = split_antigravity_model_effort(model) else {
+        return Vec::new();
+    };
+    let mut found = [false; 4];
+    for id in available_model_ids {
+        if let Some((candidate_base, effort)) = split_antigravity_model_effort(id)
+            && candidate_base.eq_ignore_ascii_case(base)
+            && let Some(pos) = ANTIGRAVITY_EFFORT_SUFFIXES
+                .iter()
+                .position(|candidate| *candidate == effort)
+        {
+            found[pos] = true;
+        }
+    }
+    if let Some(pos) = ANTIGRAVITY_EFFORT_SUFFIXES
+        .iter()
+        .position(|candidate| *candidate == current_effort)
+    {
+        found[pos] = true;
+    }
+    let mut efforts: Vec<&'static str> = ANTIGRAVITY_EFFORT_SUFFIXES
+        .iter()
+        .zip(found)
+        .filter_map(|(&effort, present)| present.then_some(effort))
+        .collect();
+    if efforts.len() < 2 {
+        return Vec::new();
+    }
+    efforts.push("swarm");
+    efforts
+}
+
 /// Convert a provider-advertised OpenAI/OpenRouter effort into the canonical
 /// static value used by the provider trait.
 pub fn canonical_reasoning_effort(value: &str) -> Option<&'static str> {

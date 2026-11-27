@@ -812,6 +812,7 @@ impl RemoteConnection {
             system_reminder,
             active_skill,
             no_reply: false,
+            jarvis_voice: false,
         };
         self.next_request_id += 1;
         self.send_request(request).await?;
@@ -1322,12 +1323,24 @@ impl RemoteConnection {
         images: Vec<(String, String)>,
         urgent: bool,
     ) -> Result<u64> {
+        self.soft_interrupt_with_origin(content, images, urgent, false)
+            .await
+    }
+
+    pub(crate) async fn soft_interrupt_with_origin(
+        &mut self,
+        content: String,
+        images: Vec<(String, String)>,
+        urgent: bool,
+        jarvis_voice: bool,
+    ) -> Result<u64> {
         let id = self.next_request_id;
         let request = Request::SoftInterrupt {
             id,
             content,
             images,
             urgent,
+            jarvis_voice,
             // Named so stranded-interrupt recovery can ask the server exactly
             // which interrupts are still queued instead of guessing.
             client_id: Some(soft_interrupt_client_id(id)),

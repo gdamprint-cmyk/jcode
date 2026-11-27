@@ -488,7 +488,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
         }
 
         if trimmed == "/update" {
-            handle_remote_update_command(app, remote).await?;
+            handle_remote_update_command(app, remote, None).await?;
             return Ok(());
         }
 

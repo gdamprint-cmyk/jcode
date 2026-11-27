@@ -645,6 +645,7 @@ fn send_reasoning_effort_result(
             let _ = client_event_tx.send(ServerEvent::ReasoningEffortChanged {
                 id,
                 effort,
+                model: None,
                 error: None,
             });
         }
@@ -652,6 +653,7 @@ fn send_reasoning_effort_result(
             let _ = client_event_tx.send(ServerEvent::ReasoningEffortChanged {
                 id,
                 effort: None,
+                model: None,
                 error: Some(e.to_string()),
             });
         }

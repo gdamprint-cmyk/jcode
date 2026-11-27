@@ -196,6 +196,7 @@ pub(super) async fn start_processing_message(
     swarm: &SwarmStatusRefs<'_>,
 ) {
     let ProcessingMessage {
+        jarvis_voice,
         id,
         content,
         images,
@@ -381,6 +382,7 @@ pub(super) async fn start_processing_message(
                 system_reminder,
                 event_tx,
                 server_failover,
+                jarvis_voice.then_some(crate::session::StoredDisplayRole::JarvisUser),
             ),
         ))
         .catch_unwind()
@@ -787,11 +789,16 @@ pub(super) fn queue_soft_interrupt(
     content: String,
     images: Vec<(String, String)>,
     urgent: bool,
+    jarvis_voice: bool,
     client_id: Option<String>,
     session_control: &SessionControlHandle,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
-    let source = SoftInterruptSource::User;
+    let source = if jarvis_voice {
+        SoftInterruptSource::JarvisUser
+    } else {
+        SoftInterruptSource::User
+    };
     let content_bytes = content.len();
     let content_chars = content.chars().count();
     crate::logging::info(&format!(
