@@ -331,13 +331,15 @@ pub fn build_todo_ownership_continuation_message(todos: &[TodoItem], goals: &[To
 const LEGACY_TODO_OWNERSHIP_CONTINUATION_MESSAGE: &str = "[automated todo completion gate - not a user message] Your end-to-end ownership is not high enough to finish this goal.";
 
 /// Model-facing continuation for private completion-confidence checks.
-pub const TODO_COMPLETION_CONTINUATION_MESSAGE: &str = "[auto] Do more validation on the work below. Keep the todo up to date; do not reply or wait for the user.";
-const PRE_COMPACT_TODO_COMPLETION_CONTINUATION_MESSAGE: &str = "[automated follow-up - not a user message] Do more validation on the work below. Keep the todo up to date; do not reply or wait for the user.";
+/// Revalidation must audit the delivered result against the original request,
+/// not merely re-check the report wording or raise a self-assessment.
+pub const TODO_COMPLETION_CONTINUATION_MESSAGE: &str = "[auto] Audit the items below for completeness against the original request and acceptance checks. List any unaddressed requirement, then do the missing work. Keep the todo up to date; do not reply or wait for the user.";
+const PRE_COMPACT_TODO_COMPLETION_CONTINUATION_MESSAGE: &str = "[automated follow-up - not a user message] Audit the items below for completeness against the original request and acceptance checks. List any unaddressed requirement, then do the missing work. Keep the todo up to date; do not reply or wait for the user.";
 
 /// Model-facing continuation identifying the items whose confidence jumped and
-/// asking for one explicit double-check without exposing scores or thresholds.
-pub const TODO_CONFIDENCE_SPIKE_CONTINUATION_MESSAGE: &str = "[auto] You had a confidence jump in the items below. Double-check that these are correct. Keep the todo up to date; do not reply or wait for the user.";
-const PRE_COMPACT_TODO_CONFIDENCE_SPIKE_CONTINUATION_MESSAGE: &str = "[automated follow-up - not a user message] You had a confidence jump in the items below. Double-check that these are correct. Keep the todo up to date; do not reply or wait for the user.";
+/// asking for one explicit completeness audit without exposing scores or thresholds.
+pub const TODO_CONFIDENCE_SPIKE_CONTINUATION_MESSAGE: &str = "[auto] The items below need a completeness audit. Check each against the original request and its acceptance checks before confirming it. Keep the todo up to date; do not reply or wait for the user.";
+const PRE_COMPACT_TODO_CONFIDENCE_SPIKE_CONTINUATION_MESSAGE: &str = "[automated follow-up - not a user message] The items below need a completeness audit. Check each against the original request and its acceptance checks before confirming it. Keep the todo up to date; do not reply or wait for the user.";
 
 /// Final synthetic turn after no more automatic checks are needed. Gate
 /// continuations tell the model not to reply, so without this handoff a cycle

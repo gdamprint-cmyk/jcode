@@ -294,10 +294,10 @@ fn quality_continuations_are_actionable_without_private_calibration() {
             "understand the user's intent better",
         ),
         (TODO_OWNERSHIP_CONTINUATION_MESSAGE, "continue the work"),
-        (TODO_COMPLETION_CONTINUATION_MESSAGE, "more validation"),
+        (TODO_COMPLETION_CONTINUATION_MESSAGE, "completeness"),
         (
             TODO_CONFIDENCE_SPIKE_CONTINUATION_MESSAGE,
-            "confidence jump",
+            "completeness audit",
         ),
     ] {
         let lower = message.to_ascii_lowercase();
@@ -607,13 +607,13 @@ fn real_user_prompts_are_not_detected_as_pokes() {
 fn synthetic_continuations_are_classified_without_user_authorship() {
     // Every known synthetic producer marker.
     assert!(is_synthetic_user_message(
-        "[auto] Do more validation on the work below. Keep the todo up to date; do not reply or wait for the user."
+        "[auto] Audit the items below for completeness against the original request and acceptance checks. List any unaddressed requirement, then do the missing work. Keep the todo up to date; do not reply or wait for the user."
     ));
     assert!(is_synthetic_user_message(
-        "[auto]\nDo more validation on the work below."
+        "[auto]\nAudit the items below for completeness."
     ));
     assert!(is_synthetic_user_message(
-        "[automated follow-up - not a user message] Do more validation on the work below."
+        "[automated follow-up - not a user message] Audit the items below for completeness."
     ));
     assert!(is_synthetic_user_message(
         "[SYSTEM: The previous turn was interrupted]"
@@ -945,7 +945,11 @@ fn ownership_message_names_the_field_that_must_be_raised() {
             && !TODO_OWNERSHIP_CONTINUATION_MESSAGE.contains("unchanged"),
         "the turn-finish nudge must not claim the already-saved write was discarded"
     );
-    assert!(TODO_COMPLETION_CONTINUATION_MESSAGE.contains("more validation"));
+    assert!(TODO_COMPLETION_CONTINUATION_MESSAGE.contains("completeness"));
+    assert!(
+        TODO_CONFIDENCE_SPIKE_CONTINUATION_MESSAGE.contains("completeness audit"),
+        "spike gate must demand a completeness audit, not a confidence check"
+    );
 }
 
 #[test]
