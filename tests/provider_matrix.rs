@@ -26,6 +26,8 @@ async fn provider_matrix_account_switch_rebinds_real_runtime_without_changing_mo
     use jcode::provider::{RouteSelection, RuntimeKey};
     let env = TestEnv::new()?;
     env.clear_profile_keys();
+    jcode::config::Config::set_default_model_only(Some("gpt-5.2"))?;
+    jcode::config::invalidate_config_cache();
     let previous_override = jcode::auth::codex::get_active_account_override();
     struct RestoreOverride(Option<String>);
     impl Drop for RestoreOverride {
@@ -100,6 +102,11 @@ fn tracked_env_vars() -> Vec<String> {
     let mut keys: HashSet<String> = [
         muse::EXPERIMENTAL_ENV_VAR,
         "JCODE_HOME",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "JCODE_CONFIG_DIR",
         "XDG_CONFIG_HOME",
         "JCODE_OPENROUTER_API_BASE",
         "JCODE_OPENROUTER_API_KEY_NAME",
@@ -108,9 +115,12 @@ fn tracked_env_vars() -> Vec<String> {
         "JCODE_OPENROUTER_PROVIDER_FEATURES",
         "JCODE_OPENROUTER_ALLOW_NO_AUTH",
         "JCODE_OPENROUTER_PROVIDER",
+        "JCODE_OPENROUTER_TRANSPORT_STATE",
         "JCODE_OPENROUTER_NO_FALLBACK",
         "JCODE_OPENROUTER_MODEL",
         "JCODE_OPENROUTER_MODEL_CATALOG",
+        "TRIUM_JCODE_MODEL",
+        "JCODE_MODEL",
         "JCODE_OPENROUTER_STATIC_MODELS",
         "JCODE_OPENROUTER_AUTH_HEADER",
         "JCODE_OPENROUTER_AUTH_HEADER_NAME",
@@ -125,14 +135,23 @@ fn tracked_env_vars() -> Vec<String> {
         "JCODE_NAMED_PROVIDER_PROFILE",
         "JCODE_PROVIDER_PROFILE_ACTIVE",
         "JCODE_PROVIDER_PROFILE_NAME",
+        "JCODE_RUNTIME_PROVIDER",
+        "JCODE_ACTIVE_PROVIDER",
+        "JCODE_INITIAL_PROVIDER_EXPLICIT",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
+        "AZURE_OPENAI_ENDPOINT",
+        "AZURE_OPENAI_MODEL",
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_USE_ENTRA",
+        "GOOGLE_API_KEY",
         "COPILOT_GITHUB_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
-        "CURSOR_API_KEY",
         "GEMINI_API_KEY",
+        "CURSOR_API_KEY",
+        "BEDROCK_API_KEY",
     ]
     .into_iter()
     .map(ToString::to_string)
@@ -174,6 +193,10 @@ impl TestEnv {
         let config_root = temp.path().join("config").join("jcode");
         std::fs::create_dir_all(&config_root)?;
         jcode::env::set_var("JCODE_HOME", temp.path());
+        jcode::env::set_var("HOME", temp.path());
+        jcode::env::set_var("USERPROFILE", temp.path());
+        jcode::env::set_var("APPDATA", temp.path());
+        jcode::env::set_var("LOCALAPPDATA", temp.path());
         jcode::config::invalidate_config_cache();
         apply_openai_compatible_profile_env(None);
         AuthStatus::invalidate_cache();
