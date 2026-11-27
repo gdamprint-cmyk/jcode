@@ -252,7 +252,7 @@ mod update_preview;
 mod update_stable;
 pub use update_preview::{check_for_update_with_channel_blocking, fetch_latest_preview_blocking};
 use update_preview::{
-    prepare_preview_update_blocking, prepare_stable_update_blocking, preview_number,
+    is_prerelease_tag, prepare_preview_update_blocking, prepare_stable_update_blocking,
 };
 
 fn github_api_request(
@@ -307,7 +307,7 @@ fn platform_asset(release: &GitHubRelease) -> Result<&GitHubAsset> {
         .assets
         .iter()
         .find(|a| {
-            if preview_number(&release.tag_name).is_some() {
+            if is_prerelease_tag(&release.tag_name) {
                 (a.name == asset_name || a.name == format!("{asset_name}.tar.gz"))
                     && a._size > 0
                     && !a.browser_download_url.is_empty()
@@ -329,7 +329,7 @@ fn verify_asset_checksum_if_available(
     bytes: &[u8],
 ) -> Result<()> {
     let Some(checksum_asset) = checksum_asset(release) else {
-        if preview_number(&release.tag_name).is_some() {
+        if is_prerelease_tag(&release.tag_name) {
             anyhow::bail!("Preview release is missing SHA256SUMS");
         }
         crate::logging::info(&format!(
@@ -497,7 +497,7 @@ fn prepare_main_update_blocking() -> Result<PreparedUpdate> {
     }
 
     crate::logging::info("Main channel: cargo not found, falling back to latest release");
-    prepare_stable_update_blocking()
+    prepare_stable_update_blocking(false)
 }
 
 pub fn prepare_update_blocking() -> Result<PreparedUpdate> {
@@ -511,8 +511,12 @@ pub fn prepare_update_with_channel_blocking(
         explicit_channel.unwrap_or_else(|| crate::config::config().features.update_channel);
     match channel {
         crate::config::UpdateChannel::Main => prepare_main_update_blocking(),
-        crate::config::UpdateChannel::Stable => prepare_stable_update_blocking(),
-        crate::config::UpdateChannel::Preview => prepare_preview_update_blocking(),
+        crate::config::UpdateChannel::Stable => {
+            prepare_stable_update_blocking(explicit_channel.is_some())
+        }
+        crate::config::UpdateChannel::Preview => {
+            prepare_preview_update_blocking(explicit_channel.is_some())
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+// reference: upstream 1jehuang/jcode crates/jcode-app-core/src/update_preview.rs (master)
 //! Opt-in preview discovery and explicit release-channel selection.
 
 use super::*;
@@ -14,66 +15,115 @@ struct PreviewRelease {
     prerelease: bool,
 }
 
-pub(super) fn preview_number(tag: &str) -> Option<u64> {
-    let number = tag.strip_prefix("v1.0.0-preview.")?;
-    if number.is_empty()
-        || !number.bytes().all(|b| b.is_ascii_digit())
-        || (number.len() > 1 && number.starts_with('0'))
+pub(super) fn selfdev_prerelease_sha(tag: &str) -> Option<&str> {
+    let rest = tag.strip_prefix("selfdev-")?;
+    let (platform, sha) = rest.split_once('-')?;
+    if platform.is_empty()
+        || !platform
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     {
         return None;
     }
-    match number.parse::<u64>() {
-        Ok(number) if number > 0 => Some(number),
-        _ => None,
+    if sha.len() != 40 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
     }
+    Some(sha)
 }
 
-/// Parse the numeric suffix of a `vX.Y.Z-preview.N` tag.
+fn parse_non_negative_no_leading_zeros(part: &str) -> Option<u64> {
+    if part.is_empty()
+        || !part.bytes().all(|b| b.is_ascii_digit())
+        || (part.len() > 1 && part.starts_with('0'))
+    {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
 pub(super) fn semver_preview_version(tag: &str) -> Option<(u64, u64, u64, u64)> {
     let rest = tag.strip_prefix('v')?;
     let (core, number) = rest.split_once("-preview.")?;
     let mut parts = core.split('.');
-    let parse = |part: Option<&str>| -> Option<u64> {
-        let part = part?;
-        if part.is_empty()
-            || !part.bytes().all(|b| b.is_ascii_digit())
-            || (part.len() > 1 && part.starts_with('0'))
-        {
-            return None;
-        }
-        part.parse().ok()
-    };
-    let version = (parse(parts.next())?, parse(parts.next())?, parse(parts.next())?);
+    let major = parse_non_negative_no_leading_zeros(parts.next()?)?;
+    let minor = parse_non_negative_no_leading_zeros(parts.next()?)?;
+    let patch = parse_non_negative_no_leading_zeros(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
-    let preview = parse(Some(number))?;
-    (preview > 0).then_some((version.0, version.1, version.2, preview))
+    let preview = parse_non_negative_no_leading_zeros(number)?;
+    if preview == 0 {
+        return None;
+    }
+    Some((major, minor, patch, preview))
 }
 
-/// Compatibility wrapper used by upstream tests: evaluates the local stable
-/// release predicate with the same argument shape as the upstream helper.
-pub(super) fn preview_release_is_update_with<F>(
+pub(super) fn is_prerelease_tag(tag: &str) -> bool {
+    selfdev_prerelease_sha(tag).is_some() || semver_preview_version(tag).is_some()
+}
+
+fn parse_release_timestamp(value: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .ok()
+}
+
+fn parse_git_commit_timestamp(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let raw = value.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    chrono::DateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S %z")
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(raw))
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .ok()
+}
+
+fn commit_matches_current(release_sha: &str, current_hash: &str) -> bool {
+    let current = current_hash.trim();
+    current.len() >= 7
+        && current.bytes().all(|b| b.is_ascii_hexdigit())
+        && release_sha.len() >= current.len()
+        && release_sha[..current.len()].eq_ignore_ascii_case(current)
+}
+
+fn preview_release_is_update_with<F>(
     release: &GitHubRelease,
     explicit_preview: bool,
     current_semver: &str,
-    _current_hash: &str,
-    _current_git_date: &str,
+    current_hash: &str,
+    current_git_date: &str,
     release_build: bool,
     dev_guard: F,
 ) -> Result<bool>
 where
     F: FnOnce(&str) -> Result<bool>,
 {
-    if explicit_preview {
+    if let Some(release_sha) = selfdev_prerelease_sha(&release.tag_name) {
+        if commit_matches_current(release_sha, current_hash) {
+            return Ok(false);
+        }
+        if explicit_preview {
+            return Ok(true);
+        }
+        if !release_build {
+            return dev_guard(&release.tag_name);
+        }
+        if let (Some(published_at), Some(current_date)) = (
+            parse_release_timestamp(release._published_at.as_deref()),
+            parse_git_commit_timestamp(current_git_date),
+        ) {
+            return Ok(published_at > current_date);
+        }
         return Ok(true);
     }
-    super::release_is_update_with(
-        &release.tag_name,
-        current_semver,
-        release_build,
-        || dev_guard(&release.tag_name),
-    )
+    release_is_update_with(&release.tag_name, current_semver, release_build, || {
+        dev_guard(&release.tag_name)
+    })
 }
 
 fn preview_is_installable(candidate: &PreviewRelease) -> bool {
@@ -84,7 +134,7 @@ fn preview_is_installable(candidate: &PreviewRelease) -> bool {
             ._published_at
             .as_ref()
             .is_some_and(|s| !s.is_empty())
-        && preview_number(&release.tag_name).is_some()
+        && is_prerelease_tag(&release.tag_name)
         && release.assets.iter().any(|asset| {
             (asset.name == get_asset_name() || asset.name == format!("{}.tar.gz", get_asset_name()))
                 && asset._size > 0
@@ -94,13 +144,25 @@ fn preview_is_installable(candidate: &PreviewRelease) -> bool {
             .is_some_and(|asset| asset._size > 0 && !asset.browser_download_url.is_empty())
 }
 
+type PreviewSortKey = (
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<(u64, u64, u64, u64)>,
+);
+
+fn preview_sort_key(release: &GitHubRelease) -> PreviewSortKey {
+    (
+        parse_release_timestamp(release._published_at.as_deref()),
+        semver_preview_version(&release.tag_name),
+    )
+}
+
 fn select_latest_preview(
     latest: &mut Option<GitHubRelease>,
     releases: impl IntoIterator<Item = PreviewRelease>,
 ) {
     for candidate in releases.into_iter().filter(preview_is_installable) {
         if latest.as_ref().is_none_or(|previous| {
-            preview_number(&candidate.release.tag_name) > preview_number(&previous.tag_name)
+            preview_sort_key(&candidate.release) > preview_sort_key(previous)
         }) {
             *latest = Some(candidate.release);
         }
@@ -140,9 +202,23 @@ pub fn fetch_latest_preview_blocking() -> Result<Option<GitHubRelease>> {
     Ok(latest)
 }
 
-pub(super) fn prepare_preview_update_blocking() -> Result<PreparedUpdate> {
+fn preview_release_is_update(release: &GitHubRelease, explicit_preview: bool) -> Result<bool> {
+    preview_release_is_update_with(
+        release,
+        explicit_preview,
+        current_update_semver(),
+        jcode_build_meta::git_hash(),
+        jcode_build_meta::git_date(),
+        is_release_build(),
+        update_dev_guard::should_install_release,
+    )
+}
+
+pub(super) fn prepare_preview_update_blocking(explicit_preview: bool) -> Result<PreparedUpdate> {
     match fetch_latest_preview_blocking()? {
-        Some(release) if release_is_update(&release)? => prepare_release_update(release),
+        Some(release) if preview_release_is_update(&release, explicit_preview)? => {
+            prepare_release_update(release)
+        }
         _ => Ok(PreparedUpdate::None {
             current: jcode_build_meta::version().to_string(),
         }),
@@ -181,14 +257,27 @@ pub fn check_for_update_with_channel_blocking(
         }
         crate::config::UpdateChannel::Stable => check_for_stable_update_blocking(),
         crate::config::UpdateChannel::Preview => match fetch_latest_preview_blocking()? {
-            Some(release) if release_is_update(&release)? => Ok(Some(release)),
+            Some(release) if preview_release_is_update(&release, explicit_channel.is_some())? => {
+                Ok(Some(release))
+            }
             _ => Ok(None),
         },
     }
 }
 
-pub(super) fn prepare_stable_update_blocking() -> Result<PreparedUpdate> {
-    match super::update_stable::find_stable_update_blocking()? {
+pub(super) fn prepare_stable_update_blocking(explicit_stable: bool) -> Result<PreparedUpdate> {
+    let release = if explicit_stable {
+        super::update_stable::find_stable_update_with(|release| {
+            Ok(explicit_stable_is_update(
+                &release.tag_name,
+                current_update_semver(),
+                is_release_build(),
+            ))
+        })?
+    } else {
+        super::update_stable::find_stable_update_blocking()?
+    };
+    match release {
         Some(release) => prepare_release_update(release),
         None => Ok(PreparedUpdate::None {
             current: jcode_build_meta::version().to_string(),
