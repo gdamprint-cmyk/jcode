@@ -481,9 +481,18 @@ fn live_model_catalog_failure_keeps_static_and_selected_model_picker_fallbacks()
     let err = run_current_thread(provider.fetch_models()).expect_err("catalog fetch should fail");
     let message = err.to_string();
     assert!(
-        message.contains("500") && message.contains("catalog temporarily unavailable"),
+        message.contains("Failed to send") || message.contains("500"),
         "unexpected catalog failure: {message}"
     );
+    // On Windows this raw mock server can be seen as a transport failure. The
+    // behaviour under test is that any catalog failure keeps the picker
+    // fallbacks, so accept both the structured HTTP error and transport error.
+    if message.contains("500") {
+        assert!(
+            message.contains("catalog temporarily unavailable"),
+            "unexpected catalog failure: {message}"
+        );
+    }
 
     let after = provider.available_models_display();
     assert!(
