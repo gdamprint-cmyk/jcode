@@ -182,7 +182,7 @@ pub fn stores_reasoning_content_for_context(provider_name: &str) -> bool {
     }
     matches!(
         provider_name.to_ascii_lowercase().as_str(),
-        "openrouter" | "anthropic" | "openai"
+        "openrouter" | "anthropic" | "claude" | "openai"
     )
 }
 
@@ -2103,15 +2103,19 @@ impl Provider for MultiProvider {
     }
 
     fn supports_deferred_tools(&self) -> bool {
-        // Only first-party Anthropic and OpenAI Responses paths implement
-        // provider-native deferred loading. Every other route receives an
-        // eager-only tool list (see `complete_with_failover`).
+        // Anthropic, OpenAI Responses, and the Gemini Developer API
+        // Interactions path (tool retrieval) implement provider-native
+        // deferred loading. Every other route receives an eager-only tool
+        // list (see `complete_with_failover`).
         match self.active_provider() {
             ActiveProvider::Claude => self
                 .anthropic_provider()
                 .is_some_and(|provider| provider.supports_deferred_tools()),
             ActiveProvider::OpenAI => self
                 .openai_provider()
+                .is_some_and(|provider| provider.supports_deferred_tools()),
+            ActiveProvider::Gemini => self
+                .gemini_provider()
                 .is_some_and(|provider| provider.supports_deferred_tools()),
             _ => false,
         }
@@ -2479,6 +2483,9 @@ impl Provider for MultiProvider {
                 .anthropic_provider()
                 .and_then(|provider| provider.reasoning_effort()),
             ActiveProvider::OpenAI => self.openai_provider().and_then(|o| o.reasoning_effort()),
+            ActiveProvider::Antigravity => self
+                .antigravity_provider()
+                .and_then(|a| a.reasoning_effort()),
             ActiveProvider::Copilot => self.copilot_provider().and_then(|o| o.reasoning_effort()),
             ActiveProvider::OpenRouter => self
                 .active_openrouter_execution_provider()
@@ -2497,6 +2504,10 @@ impl Provider for MultiProvider {
                 .openai_provider()
                 .ok_or_else(|| anyhow::anyhow!("OpenAI provider not available"))?
                 .set_reasoning_effort(effort),
+            ActiveProvider::Antigravity => self
+                .antigravity_provider()
+                .ok_or_else(|| anyhow::anyhow!("Antigravity provider not available"))?
+                .set_reasoning_effort(effort),
             ActiveProvider::Copilot => self
                 .copilot_provider()
                 .ok_or_else(|| anyhow::anyhow!("Copilot provider not available"))?
@@ -2506,7 +2517,7 @@ impl Provider for MultiProvider {
                 .ok_or_else(|| anyhow::anyhow!("OpenAI-compatible provider not available"))?
                 .set_reasoning_effort(effort),
             _ => Err(anyhow::anyhow!(
-                "Reasoning effort is only supported for OpenAI, Anthropic, and compatible reasoning models"
+                "Reasoning effort is only supported for OpenAI, Anthropic, Antigravity, and compatible reasoning models"
             )),
         }
     }
@@ -2520,6 +2531,10 @@ impl Provider for MultiProvider {
             ActiveProvider::OpenAI => self
                 .openai_provider()
                 .map(|o| o.available_efforts())
+                .unwrap_or_default(),
+            ActiveProvider::Antigravity => self
+                .antigravity_provider()
+                .map(|a| a.available_efforts())
                 .unwrap_or_default(),
             ActiveProvider::OpenRouter => self
                 .active_openrouter_execution_provider()

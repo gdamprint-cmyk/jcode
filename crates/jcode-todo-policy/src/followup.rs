@@ -78,6 +78,9 @@ pub struct TodoSnapshot {
     /// or terminal task IDs must not suppress actionable work.
     #[serde(default)]
     pub running_background_tasks: Vec<String>,
+    /// Assigned worker sessions confirmed to have a live turn, never the root itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_workers: Vec<String>,
 }
 
 /// A dependency blocks a todo only while the referenced task is running.
@@ -299,6 +302,10 @@ impl FollowUpPolicy {
             .copied()
             .filter(|todo| {
                 !todo_requires_user_auth(todo)
+                    && !todo
+                        .assigned_to
+                        .as_ref()
+                        .is_some_and(|id| snapshot.running_workers.contains(id))
                     && !todo_goal_cannot_complete(todo, goals)
                     && !todo_waits_on_running_task(todo, |id| {
                         snapshot
@@ -479,8 +486,8 @@ impl FollowUpPolicy {
 /// Completion-confidence summary over the completed todos.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfidenceSummary {
-    /// Priority-weighted average of recorded completion confidence (0-100).
-    pub average: Option<u8>,
+    /// Priority-weighted average of recorded completion confidence.
+    pub average: Option<ConfidenceState>,
     pub needs_validation: bool,
     pub spike_detected: bool,
 }
@@ -503,11 +510,11 @@ impl ConfidenceSummary {
         for todo in &completed {
             if let Some(state) = todo.completion_confidence {
                 let w = priority_weight(&todo.priority);
-                sum += u32::from(state.legacy_score()) * w;
+                sum += u32::from(state.level()) * w;
                 weight += w;
             }
         }
-        let average = (weight > 0).then(|| ((sum + weight / 2) / weight) as u8);
+        let average = (weight > 0).then(|| ConfidenceState::from_level(((sum + weight / 2) / weight) as u8));
         let needs_validation = !completed.is_empty()
             && completed.iter().any(|todo| {
                 todo.completion_confidence.is_none()
@@ -522,7 +529,6 @@ impl ConfidenceSummary {
 
     pub fn label(&self) -> String {
         self.average
-            .map(ConfidenceState::from_legacy_score)
             .map(|state| state.as_str().to_string())
             .unwrap_or_else(|| "unknown".to_string())
     }

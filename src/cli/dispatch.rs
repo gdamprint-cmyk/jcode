@@ -295,6 +295,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             api_base,
             api_key,
             api_key_env,
+            region,
         }) => {
             let mut options = login::LoginOptions {
                 no_browser,
@@ -311,6 +312,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 openai_compatible_api_key: api_key,
                 openai_compatible_api_key_env: api_key_env,
                 openai_compatible_default_model: args.model.clone(),
+                region,
                 ..Default::default()
             };
             google.apply(&mut options)?;
@@ -337,8 +339,20 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             let mut agent = agent::Agent::new(provider, registry);
             agent.repl().await?;
         }
-        Some(Command::Update { channel }) => {
-            hot_exec::run_update(channel.as_deref())?;
+        Some(Command::Update {
+            channel,
+            prerelease,
+            stable,
+            set_channel_only,
+        }) => {
+            let resolved_channel = if prerelease {
+                Some("preview")
+            } else if stable {
+                Some("stable")
+            } else {
+                channel.as_deref()
+            };
+            hot_exec::run_update(resolved_channel, set_channel_only)?;
         }
         Some(Command::Version { json }) => {
             commands::run_version_command(json)?;
@@ -819,17 +833,23 @@ async fn run_default_command(args: Args) -> Result<()> {
         .await;
     }
 
-    if server_running && explicit_provider_or_model {
+    let initial_model_spec = if server_running {
+        client_initial_model_spec(
+            &args.provider,
+            args.model.as_deref(),
+            args.provider_profile.as_deref(),
+        )
+    } else {
+        None
+    };
+
+    if server_running && explicit_provider_or_model && initial_model_spec.is_none() {
         output::stderr_info(
-            "Server already running; provider/model flags only apply when starting a new server.",
+            "Server already running; provider-only flags without --model only apply when starting a new server.",
         );
         output::stderr_info(format!(
-            "Current server settings control `/model`. Restart server to apply: --provider {}{}",
+            "Current server settings control `/model`. Pass `--model <id>` or restart server to apply: --provider {}",
             args.provider.as_arg_value(),
-            args.model
-                .as_ref()
-                .map(|m| format!(" --model {}", m))
-                .unwrap_or_default()
         ));
     }
 
@@ -877,10 +897,29 @@ async fn run_default_command(args: Args) -> Result<()> {
         args.remote_working_dir,
         args.onboarding_sim,
         args.update_sim,
+        initial_model_spec,
     )
     .await?;
 
     Ok(())
+}
+
+fn client_initial_model_spec(
+    provider: &ProviderChoice,
+    model: Option<&str>,
+    provider_profile: Option<&str>,
+) -> Option<String> {
+    let model = model.map(str::trim).filter(|m| !m.is_empty())?;
+    if model.contains(':') {
+        return Some(model.to_string());
+    }
+    if let Some(profile) = provider_profile.map(str::trim).filter(|p| !p.is_empty()) {
+        return Some(format!("{profile}:{model}"));
+    }
+    if *provider != ProviderChoice::Auto {
+        return Some(format!("{}:{model}", provider.as_arg_value()));
+    }
+    Some(model.to_string())
 }
 
 fn print_provider_test_coverage_report(report: &str, colorize: bool) {

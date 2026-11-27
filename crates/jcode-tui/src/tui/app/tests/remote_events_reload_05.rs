@@ -178,6 +178,7 @@ fn test_disconnect_recovers_inflight_queued_continuation_to_queue() {
     app.status = ProcessingStatus::Streaming;
     app.current_message_id = Some(12);
     app.rate_limit_pending_message = Some(PendingRemoteMessage {
+        jarvis_voice: false,
         content: "queued follow-up in flight".to_string(),
         images: vec![],
         is_system: true,
@@ -211,6 +212,7 @@ fn test_disconnect_still_clears_pending_for_non_queued_shapes() {
     // clear it rather than re-queueing as a system continuation.
     app.is_processing = true;
     app.rate_limit_pending_message = Some(PendingRemoteMessage {
+        jarvis_voice: false,
         content: "user retry message".to_string(),
         images: vec![],
         is_system: false,
@@ -238,6 +240,7 @@ fn test_save_input_for_reload_persists_inflight_queued_continuation() {
     // already dequeued into the in-flight pending slot.
     app.queued_messages.push("still queued".to_string());
     app.rate_limit_pending_message = Some(PendingRemoteMessage {
+        jarvis_voice: false,
         content: "dispatched but unfinished".to_string(),
         images: vec![],
         is_system: true,
@@ -287,14 +290,14 @@ fn test_reload_preserves_completed_confidence_spike_challenge() {
                 content: "Validate release result".to_string(),
                 status: "completed".to_string(),
                 priority: "high".to_string(),
-                confidence: Some(crate::todo::ConfidenceState::from_legacy_score(100)),
-                completion_confidence: Some(crate::todo::ConfidenceState::from_legacy_score(100)),
+                confidence: Some(crate::todo::ConfidenceState::Verified),
+                completion_confidence: Some(crate::todo::ConfidenceState::Verified),
                 waiting_reason: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
                 confidence_history: vec![
                     crate::todo::ConfidenceState::Speculative,
-                    crate::todo::ConfidenceState::from_legacy_score(100),
+                    crate::todo::ConfidenceState::Verified,
                 ],
                 ..Default::default()
             }],
@@ -346,12 +349,12 @@ fn test_completion_gate_nudges_stop_after_budget_exhausted() {
                 content: "Ship the fix".to_string(),
                 status: "completed".to_string(),
                 priority: "high".to_string(),
-                confidence: Some(crate::todo::ConfidenceState::from_legacy_score(50)),
-                completion_confidence: Some(crate::todo::ConfidenceState::from_legacy_score(50)),
+                confidence: Some(crate::todo::ConfidenceState::Speculative),
+                completion_confidence: Some(crate::todo::ConfidenceState::Speculative),
                 waiting_reason: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
-                confidence_history: vec![crate::todo::ConfidenceState::from_legacy_score(50)],
+                confidence_history: vec![crate::todo::ConfidenceState::Speculative],
                 ..Default::default()
             }],
         )
@@ -413,12 +416,12 @@ fn low_ownership_is_gated_after_the_completed_todo_was_saved() {
                 status: "completed".to_string(),
                 priority: "high".to_string(),
                 group: Some("release".to_string()),
-                confidence: Some(crate::todo::ConfidenceState::from_legacy_score(100)),
-                completion_confidence: Some(crate::todo::ConfidenceState::from_legacy_score(100)),
+                confidence: Some(crate::todo::ConfidenceState::Verified),
+                completion_confidence: Some(crate::todo::ConfidenceState::Verified),
                 waiting_reason: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
-                confidence_history: vec![crate::todo::ConfidenceState::from_legacy_score(100)],
+                confidence_history: vec![crate::todo::ConfidenceState::Verified],
                 ..Default::default()
             }],
         )
@@ -429,7 +432,7 @@ fn low_ownership_is_gated_after_the_completed_todo_was_saved() {
             &[crate::todo::TodoGoal {
                 group: Some("release".to_string()),
                 delivery_state: Some(crate::todo::DeliveryState::Integrated),
-                closed_feedback_loop: Some(crate::todo::FeedbackLoopState::from_legacy_score(100)),
+                closed_feedback_loop: Some(crate::todo::FeedbackLoopState::Closed),
                 feedback_loop: Some("run the end-to-end release check".to_string()),
                 feedback_loop_relevance: Some(crate::todo::FeedbackLoopRelevance::Representative),
                 feedback_loop_coverage: Some(crate::todo::FeedbackLoopCoverage::MainPaths),
@@ -948,14 +951,14 @@ fn test_gate_digest_is_disabled_at_turn_end() {
                 content: "Speed up the parser".to_string(),
                 status: "completed".to_string(),
                 priority: "high".to_string(),
-                confidence: Some(crate::todo::ConfidenceState::from_legacy_score(100)),
-                completion_confidence: Some(crate::todo::ConfidenceState::from_legacy_score(100)),
+                confidence: Some(crate::todo::ConfidenceState::Verified),
+                completion_confidence: Some(crate::todo::ConfidenceState::Verified),
                 waiting_reason: None,
                 requires_user_auth: None,
                 waiting_on: Vec::new(),
                 confidence_history: vec![
-                    crate::todo::ConfidenceState::from_legacy_score(97),
-                    crate::todo::ConfidenceState::from_legacy_score(100),
+                    crate::todo::ConfidenceState::Validated,
+                    crate::todo::ConfidenceState::Verified,
                 ],
                 ..Default::default()
             }],
@@ -983,7 +986,7 @@ fn test_gate_digest_is_disabled_at_turn_end() {
                 kind: crate::todo::GateObservationKind::IntentUnderstanding,
                 group: None,
                 state: Some(
-                    crate::todo::IntentUnderstanding::from_legacy_score(70)
+                    crate::todo::IntentUnderstanding::Partial
                         .as_str()
                         .to_string(),
                 ),
