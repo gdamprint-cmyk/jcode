@@ -117,6 +117,7 @@ mod tests {
 
     #[test]
     fn response_limits_recover_bars_without_bypassing_endpoint_backoff() {
+        crate::usage::remote_accounts::clear_remote_account_usage_for_cache_tests();
         with_home(|runtime| {
             runtime.block_on(async {
                 let key = "label:passive-recovery";

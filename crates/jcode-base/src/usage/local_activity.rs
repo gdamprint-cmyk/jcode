@@ -31,6 +31,7 @@ mod tests {
     #[test]
     fn cached_oauth_reports_refresh_local_totals_without_refetching_quota() {
         let _lock = crate::storage::lock_test_env();
+        crate::usage::remote_accounts::clear_remote_account_usage_for_cache_tests();
         let home = tempfile::tempdir().unwrap();
         let cache = PROVIDER_USAGE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         struct Restore {

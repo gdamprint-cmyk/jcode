@@ -7,6 +7,10 @@ use std::time::Instant;
 struct RemoteAccounts {
     generation: u64,
     received: Option<Instant>,
+    /// Set by tests that seed the local usage cache directly: the daemon mirror
+    /// is inactive, so `cached()` must fall through instead of masking local data.
+    #[cfg(any(test, feature = "test-support"))]
+    local_cache_only: bool,
     anthropic: Vec<jcode_protocol::AccountUsageSnapshot>,
     openai: Vec<jcode_protocol::AccountUsageSnapshot>,
 }
@@ -26,12 +30,27 @@ fn try_remote_lock(
     }
 }
 
+/// Test-only: restore the initial "no daemon snapshot yet" state.
+/// Unlike `clear_remote_account_usage` this makes `cached()` return `None`, so
+/// local usage caches remain visible to tests that seed them directly.
+#[cfg(any(test, feature = "test-support"))]
+pub fn clear_remote_account_usage_for_cache_tests() {
+    if let Ok(mut state) = REMOTE.get_or_init(Mutex::default).lock() {
+        state.received = None;
+        state.local_cache_only = true;
+        state.anthropic.clear();
+        state.openai.clear();
+    }
+}
+
 /// Enter daemon-only mode without claiming that a response has arrived.
 pub fn clear_remote_account_usage() -> u64 {
     if let Ok(mut state) = REMOTE.get_or_init(Mutex::default).lock() {
         let generation = state.generation.wrapping_add(1);
         *state = RemoteAccounts {
             generation,
+            #[cfg(any(test, feature = "test-support"))]
+            local_cache_only: false,
             ..Default::default()
         };
         generation
@@ -76,6 +95,8 @@ pub(super) fn set_remote_account_usage_with_age(
         *state = RemoteAccounts {
             generation: state.generation.wrapping_add(1),
             received: Instant::now().checked_sub(age),
+            #[cfg(any(test, feature = "test-support"))]
+            local_cache_only: false,
             anthropic,
             openai,
         };
@@ -144,6 +165,10 @@ pub(super) fn cached(
     let Ok(state) = remote.try_lock() else {
         return Some(None);
     };
+    #[cfg(any(test, feature = "test-support"))]
+    if state.local_cache_only {
+        return None;
+    }
     Some(state.lookup(provider, label, Instant::now()))
 }
 

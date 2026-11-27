@@ -211,6 +211,12 @@ pub fn checked_path(base: &Path, relative: &Path) -> Result<PathBuf> {
     let mut path = PathBuf::new();
     for part in base.components().chain(relative.components()) {
         path.push(part.as_os_str());
+        // A bare Windows prefix such as `\\?\C:` is not a filesystem object;
+        // querying it returns ERROR_INVALID_FUNCTION. Only Normal components can
+        // be symlinks, so skip the prefix/root inside the fully-qualified path.
+        if !matches!(part, Component::Normal(_)) {
+            continue;
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(m) => ensure!(!m.file_type().is_symlink(), "symlink denied"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -447,21 +453,36 @@ fn lock_private(base: &Path, relative: &Path) -> Result<std::fs::File> {
             .open(path)?;
         ensure!(file.metadata()?.is_file(), "invalid private lock");
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        let acquired = unsafe {
-            LockFileEx(
-                file.as_raw_handle() as _,
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                1,
-                0,
-                &mut overlapped,
-            )
-        };
-        ensure!(
-            acquired != 0,
-            "private state lock busy for {}",
-            base.join(relative).display()
-        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let acquired = unsafe {
+                LockFileEx(
+                    file.as_raw_handle() as _,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if acquired != 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            ensure!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) || error.raw_os_error() == Some(33), // ERROR_LOCK_VIOLATION
+                "cannot lock private state: {error}"
+            );
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "private state lock timed out for {}",
+                base.join(relative).display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         Ok(file)
     }
     #[cfg(not(any(unix, windows)))]

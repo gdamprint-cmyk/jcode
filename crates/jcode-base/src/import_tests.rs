@@ -610,11 +610,15 @@ fn test_list_claude_code_sessions_uses_live_transcripts_when_index_is_stale() {
 
     let sessions = list_claude_code_sessions().unwrap();
 
+    let indexed_session_path = project_dir.join("live-session-1.jsonl");
+    // The fallback path is built with `project_dir.join(format!("{}.jsonl", id))`,
+    // so on Windows it can contain a mix of `/` and `\`. Compare through Path
+    // instead of raw strings.
     let indexed = sessions
         .iter()
         .find(|session| session.session_id == "live-session-1")
         .expect("indexed live transcript should be discovered");
-    assert_eq!(indexed.full_path, indexed_session_path.to_string_lossy());
+    assert_eq!(Path::new(&indexed.full_path), indexed_session_path.as_path());
     assert_eq!(
         indexed.summary.as_deref(),
         Some("Investigate the login bug")
@@ -625,7 +629,7 @@ fn test_list_claude_code_sessions_uses_live_transcripts_when_index_is_stale() {
         .iter()
         .find(|session| session.session_id == "orphan-session-2")
         .expect("orphan live transcript should be discovered");
-    assert_eq!(orphan.full_path, orphan_session_path.to_string_lossy());
+    assert_eq!(Path::new(&orphan.full_path), orphan_session_path.as_path());
     assert_eq!(orphan.first_prompt, "Summarize the deployment issue");
     assert_eq!(orphan.message_count, 2);
 }
