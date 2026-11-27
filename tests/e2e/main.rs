@@ -11,6 +11,7 @@ mod binary_integration;
 mod burst_spawn;
 mod disconnect;
 mod provider_behavior;
+#[cfg(unix)]
 mod reload_multiclient;
 mod safety;
 mod session_flow;

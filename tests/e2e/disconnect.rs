@@ -621,6 +621,7 @@ async fn native_ping_ping_subscribe_history_keeps_one_socket() -> Result<()> {
 /// Desktop hot reload attaches the new UI before retiring the old busy bridge.
 /// Neither attachment opts into remote continuation. The original lifecycle must
 /// nevertheless retain its turn and completion receiver for the live successor.
+#[cfg(unix)]
 #[tokio::test]
 async fn desktop_busy_owner_disconnect_with_successor_finishes_original_turn() -> Result<()> {
     let _env = setup_test_env()?;

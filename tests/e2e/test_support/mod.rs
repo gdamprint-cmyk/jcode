@@ -63,6 +63,7 @@ pub(crate) struct TestEnvGuard {
     prev_runtime_provider: Option<OsString>,
     prev_active_provider: Option<OsString>,
     prev_openrouter_cache_namespace: Option<OsString>,
+    prev_socket: Option<OsString>,
     _temp_home: tempfile::TempDir,
 }
 
@@ -82,6 +83,7 @@ impl TestEnvGuard {
         let prev_runtime_provider = std::env::var_os("JCODE_RUNTIME_PROVIDER");
         let prev_active_provider = std::env::var_os("JCODE_ACTIVE_PROVIDER");
         let prev_openrouter_cache_namespace = std::env::var_os("JCODE_OPENROUTER_CACHE_NAMESPACE");
+        let prev_socket = std::env::var_os("JCODE_SOCKET");
         let runtime_dir = temp_home.path().join("runtime");
         std::fs::create_dir_all(&runtime_dir)?;
 
@@ -92,6 +94,7 @@ impl TestEnvGuard {
         jcode::env::remove_var("JCODE_RUNTIME_PROVIDER");
         jcode::env::remove_var("JCODE_ACTIVE_PROVIDER");
         jcode::env::remove_var("JCODE_OPENROUTER_CACHE_NAMESPACE");
+        jcode::env::remove_var("JCODE_SOCKET");
         // Disable the memory sidecar/extraction in e2e runs. Its background
         // extraction makes its own provider `complete()` call, which would steal
         // a queued mock response from the scenario under test and make turn
@@ -108,6 +111,7 @@ impl TestEnvGuard {
             prev_runtime_provider,
             prev_active_provider,
             prev_openrouter_cache_namespace,
+            prev_socket,
             _temp_home: temp_home,
         })
     }
@@ -158,6 +162,12 @@ impl Drop for TestEnvGuard {
             );
         } else {
             jcode::env::remove_var("JCODE_OPENROUTER_CACHE_NAMESPACE");
+        }
+
+        if let Some(prev_socket) = &self.prev_socket {
+            jcode::env::set_var("JCODE_SOCKET", prev_socket);
+        } else {
+            jcode::env::remove_var("JCODE_SOCKET");
         }
     }
 }
