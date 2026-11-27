@@ -369,17 +369,14 @@ mod tests {
 
     #[test]
     fn ephemeral_config_is_isolated_and_never_uses_persistent_proxy() {
-        let text = ssh_config(
-            ID,
-            Path::new("/private/with space"),
-            Path::new("/bin/jcode"),
-        )
-        .unwrap();
+        let dir = Path::new("/private/with space");
+        let text = ssh_config(ID, dir, Path::new("/bin/jcode")).unwrap();
         assert!(text.contains(&format!("cloud ephemeral proxy {ID}")));
         assert!(text.contains("ControlPath none"));
         assert!(text.contains("ForwardAgent no"));
         assert!(text.contains("StrictHostKeyChecking yes"));
-        assert!(text.contains("\"/private/with space/id_ed25519\""));
+        let key = cloud_managed::ssh_quote(&dir.join("id_ed25519").to_string_lossy());
+        assert!(text.contains(&format!("IdentityFile {key}")), "{text}");
         assert!(!text.contains("cloud proxy\n"));
         assert!(!text.contains("Host jcode-cloud\n"));
     }

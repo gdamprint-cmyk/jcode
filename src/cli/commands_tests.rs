@@ -1150,14 +1150,14 @@ async fn auth_test_choice_plan_discovers_model_for_hosted_custom_compat_endpoint
     // needs no API key by default. A configured key must still be sent, so
     // this checks model discovery with a key against a bare-IP endpoint.
     let api_base = spawn_single_response_http_server_on_host(
-        "0.0.0.0",
+        "127.0.0.1",
         200,
         r#"{"data":[{"id":"hosted-compatible-model"}]}"#,
     );
     crate::env::set_var("JCODE_OPENAI_COMPAT_API_BASE", &api_base);
     crate::env::set_var("OPENAI_COMPAT_API_KEY", "test-key");
-    crate::env::set_var("NO_PROXY", "0.0.0.0,127.0.0.1,localhost");
-    crate::env::set_var("no_proxy", "0.0.0.0,127.0.0.1,localhost");
+    crate::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    crate::env::set_var("no_proxy", "127.0.0.1,localhost");
     crate::env::remove_var("JCODE_OPENAI_COMPAT_DEFAULT_MODEL");
     crate::env::remove_var("JCODE_OPENAI_COMPAT_LOCAL_ENABLED");
     crate::provider_catalog::apply_openai_compatible_profile_env(None);

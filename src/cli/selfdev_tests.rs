@@ -275,7 +275,16 @@ fn test_launcher_dir_ignores_blank_overrides_and_uses_home_default() {
     set_var("JCODE_INSTALL_DIR", "   ");
     set_var("JCODE_HOME", "\t");
 
-    let expected = default_launcher_dir(temp.path());
+    let expected = if cfg!(windows) {
+        // Blank JCODE_HOME falls through to LOCALAPPDATA on Windows, which is
+        // intentionally outside this test's temp HOME isolation.
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("jcode").join("bin"))
+            .unwrap_or_else(|| default_launcher_dir(temp.path()))
+    } else {
+        default_launcher_dir(temp.path())
+    };
     assert_eq!(build::launcher_dir().expect("launcher dir"), expected);
 }
 
@@ -296,6 +305,13 @@ fn test_selfdev_build_command_prefers_repo_wrapper_when_present() {
         .expect("write wrapper");
 
     let build = build::selfdev_build_command(temp.path());
+    if cfg!(windows) {
+        // Native Windows builds invoke Cargo directly to avoid WSL and POSIX
+        // path translation ambiguity; the wrapper is a Unix-only path.
+        assert_eq!(build.program, "cargo");
+        assert!(build.display.contains("-p jcode --bin jcode"));
+        return;
+    }
     assert_eq!(build.program, "bash");
     assert_eq!(build.args.first().map(String::as_str), Some("-lc"));
     let command = build.args.get(1).expect("shell command");
@@ -309,6 +325,11 @@ fn test_selfdev_build_command_prefers_repo_wrapper_when_present() {
 fn test_selfdev_build_command_falls_back_to_cargo_when_wrapper_missing() {
     let temp = tempfile::tempdir().expect("tempdir");
     let build = build::selfdev_build_command(temp.path());
+    if cfg!(windows) {
+        assert_eq!(build.program, "cargo");
+        assert!(build.display.contains("-p jcode --bin jcode"));
+        return;
+    }
     assert_eq!(build.program, "bash");
     assert_eq!(build.args.first().map(String::as_str), Some("-lc"));
     let command = build.args.get(1).expect("shell command");

@@ -1047,10 +1047,17 @@ fn write_return_state(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    // A Windows rename cannot replace an existing file, and the delete/rename
+    // pair races with an Antivirus scanner holding the old path. Opening the
+    // destination in place is retry-safe and keeps the printed content stable.
+    let mut persisted = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    persisted.write_all(bytes)?;
+    persisted.sync_all()?;
+    #[cfg(unix)]
     std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }

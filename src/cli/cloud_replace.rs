@@ -681,11 +681,15 @@ mod tests {
         assert!(!root.join("cloud-only").exists());
         assert!(!root.join(".env").exists());
         assert_eq!(
-            std::fs::read_to_string(root.join("file.txt")).unwrap(),
+            std::fs::read_to_string(root.join("file.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "local changes\n"
         );
         assert_eq!(
-            std::fs::read_to_string(root.join("untracked.txt")).unwrap(),
+            std::fs::read_to_string(root.join("untracked.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "new local file\n"
         );
         assert_eq!(git(&root, &["rev-parse", "HEAD"]).unwrap(), repo.head);

@@ -1,5 +1,4 @@
 use super::*;
-use std::path::Path;
 
 #[cfg(unix)]
 #[tokio::test]
@@ -464,8 +463,10 @@ fn compatibility_methods_accept_host_field_names_and_aliases() {
 fn cwd_must_be_absolute() {
     let params = json!({"cwd": "relative"});
     assert!(cwd_from_params(&params).is_err());
-    let params = json!({"cwd": "/tmp"});
-    assert_eq!(cwd_from_params(&params).unwrap(), Path::new("/tmp"));
+    // "/tmp" is absolute only on Unix and is intentionally rejected on Windows.
+    let absolute = std::env::temp_dir();
+    let params = json!({"cwd": absolute.to_string_lossy()});
+    assert_eq!(cwd_from_params(&params).unwrap(), absolute);
 }
 
 #[test]
