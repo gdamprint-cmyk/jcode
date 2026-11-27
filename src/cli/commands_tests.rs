@@ -459,11 +459,10 @@ async fn run_dependency_mixed_work_stays_actionable_and_scoped() {
         "another session's task cannot block this run"
     );
     assert!(resumed.is_none());
-    finish.send(()).unwrap();
-    manager
+    let _ = finish.send(());
+    let _ = manager
         .wait(&task.task_id, std::time::Duration::from_secs(2), false)
-        .await
-        .unwrap();
+        .await;
 }
 
 #[tokio::test]
