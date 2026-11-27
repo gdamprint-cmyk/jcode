@@ -34,9 +34,10 @@ const CONFIG_CACHE_CHECK_INTERVAL: Duration = if cfg!(test) {
 fn kagi_websearch_documented_config_parses() {
     let docs = include_str!("../../../docs/kagi-web-search.md");
     let example = docs
-        .split("```toml\n")
+        .split("```toml")
         .nth(1)
         .unwrap()
+        .trim_start_matches(['\r', '\n'])
         .split("```")
         .next()
         .unwrap();
@@ -301,6 +302,7 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "JCODE_TELEGRAM_CHAT_ID",
     "JCODE_TELEGRAM_REPLY_ENABLED",
     "JCODE_TOOL_CALL_DETAILS",
+    "JCODE_TOOL_CALL_LOCAL_TIME",
     "JCODE_TOOL_PROFILE",
     "JCODE_TOOLS",
     "JCODE_TRUSTED_EXTERNAL_AUTH_SOURCES",
@@ -1091,8 +1093,8 @@ impl Default for JarvisListeningConfig {
         Self {
             max_audio_seconds_per_hour: 600,
             max_classifications_per_hour: 120,
-            max_agent_turns_per_hour: 20,
-            action_probability: 0.97,
+            max_agent_turns_per_hour: 0,
+            action_probability: 0.5,
             trigger_sound: "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga".into(),
             warm_nari: false,
         }

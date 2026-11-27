@@ -192,11 +192,28 @@ mod tests {
 
     fn age(path: &Path, by: Duration) {
         let when = SystemTime::now() - by;
-        File::options()
-            .read(true)
-            .open(path)
-            .and_then(|file| file.set_modified(when))
-            .expect("set mtime");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            // Directories need BACKUP_SEMANTICS; SetFileTime needs WRITE_ATTRIBUTES.
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .share_mode(0x07)
+                .open(path)
+                .and_then(|file| file.set_modified(when))
+                .expect("set mtime");
+        }
+        #[cfg(not(windows))]
+        {
+            File::options()
+                .read(true)
+                .open(path)
+                .and_then(|file| file.set_modified(when))
+                .expect("set mtime");
+        }
     }
 
     #[test]

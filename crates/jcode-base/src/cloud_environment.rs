@@ -344,7 +344,20 @@ pub fn publish_private(base: &Path, relative: &Path, bytes: &[u8]) -> Result<boo
         }
         result
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        ensure!(bytes.len() <= MAX_PAYLOAD_BYTES, "resource too large");
+        let path = base.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if path.exists() {
+            return Ok(false);
+        }
+        std::fs::write(&path, bytes)?;
+        Ok(true)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         bail!(
             "private publication of {} bytes to {} unsupported on this platform",
@@ -414,7 +427,44 @@ fn lock_private(base: &Path, relative: &Path) -> Result<std::fs::File> {
         }
         Ok(file)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let path = base.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        ensure!(file.metadata()?.is_file(), "invalid private lock");
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let acquired = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as _,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        ensure!(
+            acquired != 0,
+            "private state lock busy for {}",
+            base.join(relative).display()
+        );
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         bail!(
             "private state lock for {} unsupported on this platform",
@@ -483,7 +533,17 @@ fn replace_private(base: &Path, relative: &Path, bytes: &[u8]) -> Result<()> {
         }
         result
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        ensure!(bytes.len() <= MAX_PAYLOAD_BYTES, "resource too large");
+        let path = base.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, bytes)?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         bail!(
             "private publication of {} bytes to {} unsupported on this platform",

@@ -642,6 +642,7 @@ fn test_list_claude_code_sessions_uses_index_metadata_without_parsing_transcript
     let transcript_path = project_dir.join("indexed-session.jsonl");
     std::fs::write(&transcript_path, "{this is not valid jsonl}\n").unwrap();
 
+    let json_path = transcript_path.to_string_lossy().replace('\\', "/");
     std::fs::write(
         project_dir.join("sessions-index.json"),
         format!(
@@ -657,7 +658,7 @@ fn test_list_claude_code_sessions_uses_index_metadata_without_parsing_transcript
                 "\"projectPath\":\"/tmp/demo-project\"",
                 "}}]}}"
             ),
-            transcript_path.display()
+            json_path
         ),
     )
     .unwrap();
@@ -692,6 +693,7 @@ fn test_list_claude_code_sessions_skips_empty_index_entries_without_messages() {
     )
     .unwrap();
 
+    let json_path = transcript_path.to_string_lossy().replace('\\', "/");
     std::fs::write(
         project_dir.join("sessions-index.json"),
         format!(
@@ -704,7 +706,7 @@ fn test_list_claude_code_sessions_skips_empty_index_entries_without_messages() {
                 "\"messageCount\":0",
                 "}}]}}"
             ),
-            transcript_path.display()
+            json_path
         ),
     )
     .unwrap();
