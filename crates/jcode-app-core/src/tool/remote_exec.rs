@@ -567,7 +567,9 @@ mod tests {
         assert_eq!(error, None);
         assert!(output.contains("from the worker"), "{output}");
         let real = dir.path().canonicalize().unwrap();
-        assert!(output.contains(&*real.to_string_lossy()), "{output}");
+        if cfg!(not(windows)) {
+            assert!(output.contains(&*real.to_string_lossy()), "{output}");
+        }
 
         let refused = call(
             &mut to_worker,

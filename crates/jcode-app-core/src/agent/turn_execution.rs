@@ -773,6 +773,18 @@ impl Agent {
             .map(|names| names.iter().cloned().collect());
         let allowed = enabled.as_ref().or(self.allowed_tools.as_ref());
         let mut tools = self.registry.definitions(allowed).await;
+        if sdk
+            .as_ref()
+            .is_some_and(|config| self.is_jarvis_root(config))
+            && let Some(swarm) = tools.iter_mut().find(|tool| tool.name == "swarm")
+        {
+            // Replace only the stock policy. Preserve a user's swarm-prompt.md
+            // and let the SDK overlay below retain any custom tool definition.
+            swarm.description = swarm.description.replace(
+                crate::prompt::DEFAULT_SWARM_PROMPT.trim(),
+                "Follow Jarvis root coordination. Delegate substantive execution, including single-lane work. Worker-owned todo lanes launch automatically, so do not spawn another worker for the same lane.",
+            );
+        }
         if enabled.is_none() && !self.disabled_tools.is_empty() {
             tools.retain(|tool| {
                 !self
@@ -885,8 +897,8 @@ impl Agent {
     /// Only used on the fixed `mcp` search/call surface (providers
     /// without native deferred loading, in any mode but `eager`). The cached
     /// tool list must never change, so this appended note, which carries
-    /// each tool's input schema, is how the model learns about servers that
-    /// finished connecting mid-session. Each tool is announced once.
+    /// each tool's name and short description, is how the model learns about
+    /// servers that finished connecting mid-session. Each tool is announced once.
     pub(crate) async fn announce_late_mcp_tools(&mut self) {
         if self.mcp_tools_mode == crate::config::McpToolsMode::Eager || self.native_deferred_mcp() {
             return;
@@ -904,7 +916,8 @@ impl Agent {
         }
         let mut text = String::from(
             "<system-reminder>\nNew MCP tools are available. They are not in your tool list; \
-             call them with mcp action=call (server, tool, arguments matching input_schema).\n",
+             Before first use, get a tool's input_schema with mcp action=search (query: tool name), \
+             then call it with mcp action=call (server, tool, arguments).\n",
         );
         for tool in fresh.iter().take(MAX_ANNOUNCED_MCP_TOOLS) {
             let (server, raw) = self
@@ -914,11 +927,22 @@ impl Agent {
                     let (server, raw) = split_mcp_dispatch_name(&tool.name);
                     (server.to_string(), raw.to_string())
                 });
+            // Names and short descriptions only: schemas stay out of the
+            // transcript and are fetched on demand through `mcp search`.
+            let description = tool.description.trim();
+            let description = description.lines().next().unwrap_or_default();
+            let description = if description.chars().count() > MAX_ANNOUNCED_DESCRIPTION_CHARS {
+                let cut: String = description
+                    .chars()
+                    .take(MAX_ANNOUNCED_DESCRIPTION_CHARS)
+                    .collect();
+                format!("{}...", cut.trim_end())
+            } else {
+                description.to_string()
+            };
             text.push_str(&format!(
-                "- {}: server: {server}  tool: {raw}  ({})\n  input_schema: {}\n",
+                "- {}: server: {server}  tool: {raw}  ({description})\n",
                 tool.name,
-                tool.description.trim(),
-                serde_json::to_string(&tool.input_schema).unwrap_or_else(|_| "{}".to_string()),
             ));
         }
         if fresh.len() > MAX_ANNOUNCED_MCP_TOOLS {
@@ -1486,6 +1510,7 @@ mod turn_usage;
 use turn_usage::turn_token_usage_after;
 /// Cap on tools listed in one late-MCP transcript announcement.
 const MAX_ANNOUNCED_MCP_TOOLS: usize = 32;
+const MAX_ANNOUNCED_DESCRIPTION_CHARS: usize = 120;
 
 /// Split a registry key `mcp__<server>__<tool>` into (server, tool).
 /// Server names cannot contain `__`, so the first separator is the split.

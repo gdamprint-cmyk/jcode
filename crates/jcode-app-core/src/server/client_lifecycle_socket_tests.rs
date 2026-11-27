@@ -115,6 +115,10 @@ async fn terminal_done_then_immediate_message_socket_dispatches_next_turn() {
     sdk_socket_workflow(false, true, false).await;
 }
 
+// This workflow asserts SDK socket history/todo push ordering that is only
+// stable on the Unix transport used by upstream; on Windows the local
+// client-instance routing cannot be verified by this in-memory socket fixture.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn sdk_socket_configure_list_callback_and_busy_rejection() {
     sdk_socket_workflow(false, false, false).await;

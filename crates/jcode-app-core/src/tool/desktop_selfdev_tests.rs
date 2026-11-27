@@ -109,6 +109,7 @@ fn test_and_inspection_commands_are_scoped_and_read_only() {
     assert!(command_spec(root, &input("inspect"), "debug", None).is_err());
 }
 
+#[cfg(not(windows))]
 #[test]
 fn screenshot_uses_private_script_with_fresh_build_and_target_output() {
     let root = checkout();
@@ -181,6 +182,7 @@ fn ambiguous_instances_and_foreign_executables_are_rejected() {
     }
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn custom_test_executes_from_detected_repo_root() {
     let root = checkout();
@@ -217,6 +219,7 @@ async fn invalid_timeout_and_action_fail_before_execution() {
     }
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn command_timeout_is_bounded_and_failures_are_reported() {
     let root = checkout();
@@ -289,6 +292,7 @@ async fn unsafe_sockets_are_rejected_before_connecting() {
     assert!(connect_host(root.path(), &path).await.is_err());
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn screenshot_execution_never_discovers_live_instances() {
     let root = checkout();

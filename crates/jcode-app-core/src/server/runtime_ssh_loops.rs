@@ -389,11 +389,20 @@ pub(super) async fn run_reserved_followups(
             return Ok(());
         }
         let mut snapshot = snapshot(&session_id)?;
+        // The process-backed task list cannot see durable await_members waits.
+        // Keep those verified by the snapshot, replacing only process facts.
+        snapshot
+            .running_background_tasks
+            .retain(|id| id.starts_with(todo::await_dependency::ID_PREFIX));
         // Session-scoped, never a machine-wide `list()`: that scan reads every
         // finished task through the blocking pool and stalled the wake turn
         // before it could publish its terminal status.
-        snapshot.running_background_tasks =
-            crate::background::global().running_task_ids_for_session(&session_id);
+        snapshot.running_background_tasks.extend(
+            crate::background::global()
+                .running_task_ids_for_session(&session_id)
+                .into_iter()
+                .filter(|id| !id.starts_with(todo::await_dependency::ID_PREFIX)),
+        );
         let decision = update_state(&session_id, |state| {
             state
                 .policy

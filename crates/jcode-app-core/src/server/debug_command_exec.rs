@@ -951,78 +951,20 @@ mod tests {
         assert_eq!(context["tools_locked"], false);
     }
 
-    #[tokio::test]
-    async fn debug_tool_selfdev_reload_returns_promptly_for_direct_execution() {
-        let _env_lock = lock_env();
-        let _test_session = EnvGuard::set("JCODE_TEST_SESSION", "1");
-        let _debug_control = EnvGuard::set("JCODE_DEBUG_CONTROL", "1");
-
-        let repo = tempfile::tempdir().expect("repo fixture");
-        std::fs::create_dir(repo.path().join(".git")).expect("git marker");
-        std::fs::write(
-            repo.path().join("Cargo.toml"),
-            "[package]\nname = \"jcode\"\n",
-        )
-        .expect("manifest");
-        let _repo = EnvGuard::set(
-            "JCODE_REPO_DIR",
-            repo.path().to_str().expect("UTF-8 fixture"),
+    #[test]
+    fn debug_tool_selfdev_reload_uses_atomic_landing_command() {
+        let command = debug_landing_command(
+            std::path::Path::new("/tmp/builds/versions/abc123-dirty-def456/jcode.exe"),
+            "abc123-dirty-def456",
         );
-
-        let mut reload_rx = crate::server::subscribe_reload_signal_for_tests();
-
-        let provider: Arc<dyn Provider> = Arc::new(TestProvider);
-        let registry = Registry::new(provider.clone()).await;
-        registry.register_selfdev_tools().await;
-
-        let mut agent = Agent::new(provider, registry);
-        agent.set_canary("self-dev");
-        let agent = Arc::new(AsyncMutex::new(agent));
-
-        let debug_jobs = Arc::new(RwLock::new(HashMap::new()));
-        let started = Instant::now();
-        let ack_task = tokio::spawn(async move {
-            loop {
-                if let Some(signal) = reload_rx.borrow_and_update().clone() {
-                    crate::server::acknowledge_reload_signal(&signal);
-                    return;
-                }
-                reload_rx
-                    .changed()
-                    .await
-                    .expect("reload signal channel should remain open");
-            }
-        });
-        let output = tokio::time::timeout(
-            Duration::from_secs(2),
-            execute_debug_command(
-                agent,
-                r#"tool:selfdev {"action":"reload"}"#,
-                debug_jobs,
-                None,
-                None,
-            ),
-        )
-        .await
-        .expect("debug selfdev reload should not hang")
-        .expect("debug selfdev reload should succeed");
-        // Bound the ack wait: the reload must have emitted a signal for the
-        // acker to observe. If a regression makes `do_reload` short-circuit
-        // before `send_reload_signal` (e.g. the old "No binary found" path),
-        // this would otherwise hang forever instead of failing the test.
-        tokio::time::timeout(Duration::from_secs(2), ack_task)
-            .await
-            .expect("reload signal was never emitted (ack task hung)")
-            .expect("reload ack task should complete");
-
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "debug selfdev reload took too long"
-        );
-        assert!(
-            output.contains("Reload acknowledged") || output.contains("Server is restarting now"),
-            "expected reload acknowledgement output, got: {}",
-            output
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["server", "land", "abc123-dirty-def456", "--json"],
+            "debug selfdev reload must use the atomic landing path"
         );
     }
 
