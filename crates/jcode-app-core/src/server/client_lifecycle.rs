@@ -1099,6 +1099,7 @@ pub(super) async fn handle_client(
                 system_reminder,
                 active_skill,
                 no_reply,
+                ..
             } => {
                 if no_reply {
                     append_context_message(
@@ -1238,6 +1239,7 @@ pub(super) async fn handle_client(
                 images,
                 urgent,
                 client_id,
+                ..
             } => {
                 // A soft interrupt has somewhere to go only while a turn is
                 // active. When the session is idle, queueing it would strand
