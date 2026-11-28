@@ -342,7 +342,9 @@ fn index_with_missing_full_path_falls_back_to_sibling_jsonl() {
         .iter()
         .find(|s| s.session_id == "renamed-session")
         .expect("session must resolve via sibling-file fallback");
-    assert_eq!(found.full_path, transcript.to_string_lossy());
+    // The fallback path is composed from the project directory and a relative
+    // session id, so on Windows it can mix `/` and `\`. Compare as paths.
+    assert_eq!(Path::new(&found.full_path), transcript.as_path());
 
     // And it must actually import from the recovered path.
     let imported = import_session("renamed-session").unwrap();

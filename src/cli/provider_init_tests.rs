@@ -1017,6 +1017,8 @@ async fn auto_provider_noninteractive_skips_untrusted_external_auth_instead_of_b
             .env_remove("JCODE_SUBSCRIPTION_ACTIVE")
             .env_remove("JCODE_ACTIVE_PROVIDER")
             .env_remove("JCODE_INITIAL_PROVIDER_EXPLICIT")
+            .env_remove("JCODE_PROVIDER_PROFILE_NAME")
+            .env_remove("JCODE_OPENROUTER_MODEL_CATALOG")
             .env_remove("JCODE_OPENROUTER_API_BASE")
             .env_remove("JCODE_OPENROUTER_API_KEY_NAME")
             .env_remove("JCODE_OPENROUTER_ENV_FILE")
@@ -1061,6 +1063,8 @@ async fn auto_provider_noninteractive_skips_untrusted_external_auth_instead_of_b
         "JCODE_SUBSCRIPTION_ACTIVE",
         "JCODE_ACTIVE_PROVIDER",
         "JCODE_INITIAL_PROVIDER_EXPLICIT",
+        "JCODE_PROVIDER_PROFILE_NAME",
+        "JCODE_OPENROUTER_MODEL_CATALOG",
     ]
     .iter()
     .map(|k| (k.to_string(), std::env::var(k).ok()))
@@ -1083,6 +1087,8 @@ async fn auto_provider_noninteractive_skips_untrusted_external_auth_instead_of_b
         "JCODE_OPENROUTER_STATIC_MODELS",
         "JCODE_ACTIVE_PROVIDER",
         "JCODE_INITIAL_PROVIDER_EXPLICIT",
+        "JCODE_PROVIDER_PROFILE_NAME",
+        "JCODE_OPENROUTER_MODEL_CATALOG",
         "JCODE_SUBSCRIPTION_ACTIVE",
         "JCODE_OPENROUTER_API_BASE",
         "JCODE_OPENROUTER_API_KEY_NAME",
