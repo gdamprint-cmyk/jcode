@@ -50,6 +50,7 @@ fn test_provider_choice_arg_values() {
         ProviderChoice::MuseSubscription.as_arg_value(),
         "muse-subscription"
     );
+    assert_eq!(ProviderChoice::NousOauth.as_arg_value(), "nous-oauth");
     assert_eq!(ProviderChoice::Celeris.as_arg_value(), "celeris");
     assert_eq!(ProviderChoice::Lmstudio.as_arg_value(), "lmstudio");
     assert_eq!(ProviderChoice::Ollama.as_arg_value(), "ollama");

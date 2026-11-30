@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod login_diagnostics;
 pub mod login_ui;
 pub mod muse;
+pub mod nous;
 pub mod oauth;
 pub(crate) mod refresh_coordinator;
 pub mod refresh_state;
@@ -749,6 +750,21 @@ impl AuthStatus {
                 AuthRefreshSupport::Automatic,
                 AuthValidationMethod::PresenceCheck,
             ),
+            crate::provider_catalog::LoginProviderTarget::OpenAiCompatible(profile)
+                if profile.id == "nous-oauth" =>
+            {
+                (
+                    if state == AuthState::Available {
+                        AuthCredentialSource::JcodeManagedFile
+                    } else {
+                        AuthCredentialSource::None
+                    },
+                    "Jcode-managed Nous Portal device login (subscription billing)".to_string(),
+                    AuthExpiryConfidence::Unknown,
+                    AuthRefreshSupport::Automatic,
+                    AuthValidationMethod::PresenceCheck,
+                )
+            }
             crate::provider_catalog::LoginProviderTarget::OpenAiCompatible(profile)
                 if profile.id == "muse-subscription" =>
             {

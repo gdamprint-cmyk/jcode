@@ -229,6 +229,20 @@ fn logout(args: &[String]) -> Result<(Value, String)> {
             crate::auth::azure::API_KEY_ENV,
             crate::auth::azure::ENV_FILE,
         ),
+        LoginProviderTarget::OpenAiCompatible(profile) if profile.id == "nous-oauth" => {
+            let had_login = crate::auth::nous::credentials_path()
+                .map(|path| path.exists())
+                .unwrap_or(false);
+            match crate::auth::nous::clear_credentials() {
+                Ok(()) => {
+                    cleared_api_key = had_login;
+                    removed_oauth_accounts = usize::from(had_login);
+                }
+                Err(error) => {
+                    errors.push(format!("Nous Portal device-login removal failed: {error}"))
+                }
+            }
+        }
         LoginProviderTarget::OpenAiCompatible(profile) if profile.id == "muse-subscription" => {
             let had_login = crate::auth::muse::credentials_path()
                 .map(|path| path.exists())

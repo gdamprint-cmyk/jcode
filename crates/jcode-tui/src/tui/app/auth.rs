@@ -508,6 +508,8 @@ impl App {
             crate::provider_catalog::LoginProviderTarget::OpenAiCompatible(profile) => {
                 if auth_muse::is_muse_subscription_profile(profile) {
                     self.start_muse_subscription_login();
+                } else if profile.id == crate::provider_catalog::NOUS_OAUTH_PROFILE.id {
+                    self.start_nous_oauth_login();
                 } else {
                     self.start_openai_compatible_profile_login(profile)
                 }
@@ -1649,6 +1651,14 @@ impl App {
         }
 
         self.start_openai_compatible_key_login(profile);
+    }
+
+    fn start_nous_oauth_login(&mut self) {
+        self.push_display_message(DisplayMessage::system(
+            "Nous Portal subscription login runs a browser device flow. Run `jcode login --provider nous-oauth` in a terminal, then return here; jcode picks up the stored login automatically."
+                .to_string(),
+        ));
+        self.set_status_notice("Login: run `jcode login --provider nous-oauth` in a terminal");
     }
 
     fn start_openai_compatible_key_login(

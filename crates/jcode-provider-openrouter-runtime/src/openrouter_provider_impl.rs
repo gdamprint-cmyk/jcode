@@ -65,6 +65,9 @@ impl Provider for OpenRouterProvider {
             let client = jcode_base::auth::muse::http_client()?;
             jcode_base::auth::muse::refresh_if_needed(&client).await?;
         }
+        if self.profile_id.as_deref() == Some("nous-oauth") {
+            jcode_base::auth::nous::refresh_if_needed(&self.client).await?;
+        }
         if self.builtin_azure {
             return self.complete_azure_responses(messages, tools, system).await;
         }

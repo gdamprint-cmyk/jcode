@@ -112,6 +112,10 @@ pub enum ProviderChoice {
     /// Muse installation is required.
     #[value(name = "muse-subscription", alias = "muse-sub")]
     MuseSubscription,
+    /// Native Nous Portal OAuth subscription (device flow). Distinct from any
+    /// user-defined API-key provider; no Hermes installation is required.
+    #[value(name = "nous-oauth", alias = "nous", alias = "nous-portal")]
+    NousOauth,
     #[value(alias = "celeris-ai", alias = "celeris1", alias = "celeris-1")]
     Celeris,
     #[value(alias = "venice-ai", alias = "veniceai", alias = "venice.ai")]
@@ -194,6 +198,7 @@ impl ProviderChoice {
             Self::XiaomiMimo => "xiaomi-mimo",
             Self::MetaMuse => "meta-muse",
             Self::MuseSubscription => "muse-subscription",
+            Self::NousOauth => "nous-oauth",
             Self::Celeris => "celeris",
             Self::Venice => "venice",
             Self::YoloAuto => "yolo-auto",
@@ -373,6 +378,10 @@ const PROVIDER_CHOICE_LOGIN_PROVIDERS: &[(ProviderChoice, LoginProviderDescripto
     (
         ProviderChoice::MuseSubscription,
         crate::provider_catalog::MUSE_SUBSCRIPTION_LOGIN_PROVIDER,
+    ),
+    (
+        ProviderChoice::NousOauth,
+        crate::provider_catalog::NOUS_OAUTH_LOGIN_PROVIDER,
     ),
     (
         ProviderChoice::Celeris,
@@ -1700,6 +1709,7 @@ async fn init_provider_with_model_policy(
         | ProviderChoice::AlibabaCodingPlan
         | ProviderChoice::GeminiApi
         | ProviderChoice::MuseSubscription
+        | ProviderChoice::NousOauth
         | ProviderChoice::OpenaiCompatible => {
             super::compatible_runtime::init_compatible_runtime(choice, &init_notice).await?
         }

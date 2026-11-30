@@ -145,6 +145,7 @@ pub struct ResolvedOpenAiCompatibleProfile {
 mod api_key_detect;
 mod catalog;
 mod muse;
+mod nous;
 
 pub use api_key_detect::{
     AMBIGUOUS_SK_CANDIDATES, ApiKeyDetection, detect_api_key_provider, format_api_key_candidates,
@@ -157,6 +158,7 @@ pub use muse::{
     META_MUSE_LOGIN_PROVIDER, META_MUSE_PROFILE, MUSE_SUBSCRIPTION_LOGIN_PROVIDER,
     MUSE_SUBSCRIPTION_PROFILE,
 };
+pub use nous::{NOUS_OAUTH_LOGIN_PROVIDER, NOUS_OAUTH_PROFILE};
 
 pub fn openai_compatible_profiles() -> &'static [OpenAiCompatibleProfile] {
     &OPENAI_COMPAT_PROFILES
@@ -516,6 +518,40 @@ mod tests {
             assert_eq!(
                 resolve_login_selection("muse-subscription", &providers),
                 Some(MUSE_SUBSCRIPTION_LOGIN_PROVIDER)
+            );
+        }
+    }
+
+    #[test]
+    fn nous_oauth_login_is_device_code_and_pins_the_subscription_profile() {
+        let provider = resolve_login_provider("nous-oauth").expect("nous-oauth");
+        assert_eq!(provider, NOUS_OAUTH_LOGIN_PROVIDER);
+        assert_eq!(provider.auth_kind, LoginProviderAuthKind::DeviceCode);
+        assert_eq!(
+            resolve_login_provider("nous").map(|provider| provider.id),
+            Some("nous-oauth")
+        );
+        let LoginProviderTarget::OpenAiCompatible(profile) = provider.target else {
+            panic!("nous-oauth must share the OpenAiCompatible target");
+        };
+        assert_eq!(profile, NOUS_OAUTH_PROFILE);
+        assert_eq!(
+            profile.api_base,
+            "https://inference-api.nousresearch.com/v1"
+        );
+        assert_eq!(profile.api_key_env, "JCODE_NOUS_OAUTH_ACCESS_TOKEN");
+        assert_eq!(profile.env_file, "nous-portal.env");
+        assert!(openai_compatible_profiles().contains(&NOUS_OAUTH_PROFILE));
+        for providers in [
+            cli_login_providers(),
+            tui_login_providers(),
+            server_bootstrap_login_providers(),
+            auto_init_login_providers(),
+            auth_status_login_providers(),
+        ] {
+            assert_eq!(
+                resolve_login_selection("nous-oauth", &providers),
+                Some(NOUS_OAUTH_LOGIN_PROVIDER)
             );
         }
     }

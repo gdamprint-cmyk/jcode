@@ -27,6 +27,11 @@ impl OpenRouterProvider {
                         label: "local endpoint (no auth)".to_string(),
                     },
                     None => {
+                        if resolver_profile.id == "nous-oauth" {
+                            anyhow::bail!(
+                                "Nous Portal subscription login unavailable. Run `jcode login --provider nous-oauth`. No API-key fallback was attempted."
+                            );
+                        }
                         if resolver_profile.id == "muse-subscription" {
                             anyhow::bail!(
                                 "Muse subscription login unavailable. Run `jcode login --provider muse-subscription`. No pay-as-you-go key fallback was attempted."

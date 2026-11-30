@@ -406,6 +406,13 @@ pub async fn run_login_provider(
                 login_azure_flow(&options).map(|_| LoginFlowOutcome::Completed)
             }
             LoginProviderTarget::OpenAiCompatible(profile)
+                if profile.id == crate::provider_catalog::NOUS_OAUTH_PROFILE.id =>
+            {
+                device_login::login_nous_oauth_flow(options.no_browser)
+                    .await
+                    .map(|_| LoginFlowOutcome::Completed)
+            }
+            LoginProviderTarget::OpenAiCompatible(profile)
                 if profile.id == crate::provider_catalog::MUSE_SUBSCRIPTION_PROFILE.id =>
             {
                 device_login::login_muse_subscription_flow(options.no_browser)
@@ -534,6 +541,7 @@ fn target_accepts_api_key(target: LoginProviderTarget) -> bool {
         | LoginProviderTarget::Gemini => true,
         LoginProviderTarget::OpenAiCompatible(profile) => {
             profile.id != crate::provider_catalog::MUSE_SUBSCRIPTION_PROFILE.id
+                && profile.id != crate::provider_catalog::NOUS_OAUTH_PROFILE.id
         }
         _ => false,
     }

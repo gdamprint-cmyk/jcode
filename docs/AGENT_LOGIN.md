@@ -30,15 +30,21 @@ Exporting the provider env var (for example `ANTHROPIC_API_KEY`) or writing
 
 ## OAuth / device providers (agent hands a URL to the human)
 
-`claude`, `openai`, `gemini`, `antigravity`, `google`, `copilot`, `muse-subscription`:
+`claude`, `openai`, `gemini`, `antigravity`, `google`, `copilot`, `muse-subscription`,
+`nous-oauth`:
 
 ```sh
 jcode login --provider claude --print-auth-url --json --flow-id a1     # -> {"status":"pending","auth_url":...}
 jcode login --provider claude --callback-url "$URL" --flow-id a1 --json  # or --auth-code CODE, or `-` for stdin
 jcode login --provider copilot --complete --flow-id a1 --json            # device-code flows
 jcode login --provider openai --device-code --json                       # OpenAI device code
+jcode login --provider nous-oauth                                        # Nous Portal subscription device code
 jcode login --provider claude --cancel --flow-id a1
 ```
 
 When stdin is not a terminal, OAuth providers switch to this flow automatically.
 A running jcode server is notified of new credentials after every login.
+
+`nous-oauth` is interactive-only for now: it prints the Portal device code and
+polls, but does not implement `--print-auth-url` / `--json` resume. It talks to
+portal.nousresearch.com directly and does not require Hermes.

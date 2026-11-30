@@ -1,3 +1,5 @@
+// reference: https://github.com/TerrifiedBug/omp-nous-portal-provider (extensions/nous-portal/auth.ts device flow)
+
 //! Interactive device-flow logins (GitHub Copilot, native Muse subscription).
 //!
 //! These flows show a verification URL + user code, optionally open a browser,
@@ -89,6 +91,70 @@ pub(super) async fn login_muse_subscription_flow(no_browser: bool) -> Result<Log
     );
     crate::telemetry::record_auth_success("muse-subscription", "oauth_device_code");
     Ok(LoginFlowOutcome::Completed)
+}
+
+/// Native Nous Portal OAuth subscription login (device flow).
+///
+/// Uses the Portal directly with the public Hermes CLI client id; no Hermes
+/// installation is required and no pay-as-you-go key is involved.
+pub(super) async fn login_nous_oauth_flow(no_browser: bool) -> Result<LoginFlowOutcome> {
+    eprintln!("Starting Nous Portal subscription login...");
+    eprintln!(
+        "jcode talks to portal.nousresearch.com directly; no Hermes installation is required."
+    );
+    let client = auth::nous::http_client()?;
+    let challenge = auth::nous::begin_login(&client).await?;
+    let url = challenge
+        .verification_uri_complete
+        .as_deref()
+        .unwrap_or(&challenge.verification_uri);
+    eprintln!();
+    eprintln!("  Open: {url}");
+    eprintln!("  Code: {}", challenge.user_code);
+    eprintln!();
+    maybe_open_browser(url, no_browser);
+    eprintln!("Waiting for Nous Portal authorization...");
+
+    let credentials = poll_nous_until_decided(&client, &challenge).await?;
+    auth::nous::save_credentials(&credentials)?;
+    eprintln!("Nous Portal login complete.");
+    eprintln!(
+        "Credentials saved to {}",
+        auth::nous::credentials_path()?.display()
+    );
+    crate::telemetry::record_auth_success("nous-oauth", "oauth_device_code");
+    Ok(LoginFlowOutcome::Completed)
+}
+
+async fn poll_nous_until_decided(
+    client: &reqwest::Client,
+    challenge: &auth::nous::DeviceChallenge,
+) -> Result<auth::nous::NousCredentials> {
+    let mut interval = challenge.interval.max(1);
+    let expires_secs = u64::try_from(challenge.expires_in)
+        .unwrap_or(600)
+        .clamp(60, 3600);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(expires_secs);
+    loop {
+        match auth::nous::poll_login_by_code(client, &challenge.device_code, interval).await? {
+            auth::nous::PollOutcome::Approved(credentials) => return Ok(credentials),
+            auth::nous::PollOutcome::Denied => {
+                anyhow::bail!("Nous Portal login was denied or cancelled in the browser.")
+            }
+            auth::nous::PollOutcome::Expired => {
+                anyhow::bail!("The Nous Portal device code expired. Start a new login.")
+            }
+            auth::nous::PollOutcome::Pending => {}
+            auth::nous::PollOutcome::SlowDown { retry_after } => {
+                interval = retry_after.max(interval.saturating_add(1));
+            }
+        }
+        let wait = std::time::Duration::from_secs(interval);
+        if std::time::Instant::now() + wait >= deadline {
+            anyhow::bail!("Timed out waiting for Nous Portal browser authorization.");
+        }
+        sleep_step(wait).await;
+    }
 }
 
 /// Drive shark's single-attempt `auth::muse::poll_login` to a terminal outcome.

@@ -6,6 +6,15 @@ use super::*;
 pub fn load_openai_compatible_profile_api_key(
     profile: &ResolvedOpenAiCompatibleProfile,
 ) -> Option<String> {
+    if profile.id == "nous-oauth" {
+        if profile.api_base != crate::auth::nous::INFERENCE_BASE_URL
+            || profile.api_key_env != "JCODE_NOUS_OAUTH_ACCESS_TOKEN"
+            || profile.env_file != "nous-portal.env"
+        {
+            return None;
+        }
+        return crate::auth::nous::current_access_token();
+    }
     if profile.id == "muse-subscription" {
         if profile.api_base != "https://api.meta.ai/v1"
             || profile.api_key_env != "JCODE_MUSE_SUBSCRIPTION_API_KEY"
@@ -29,6 +38,9 @@ pub fn load_runtime_api_key(key_name: &str, env_file: &str) -> Option<String> {
     if let Some(key) = load_api_key_from_env_or_config(key_name, env_file) {
         return Some(key);
     }
+    if key_name == "JCODE_NOUS_OAUTH_ACCESS_TOKEN" && env_file == "nous-portal.env" {
+        return crate::auth::nous::current_access_token();
+    }
     if key_name == "JCODE_MUSE_SUBSCRIPTION_API_KEY" && env_file == "muse-subscription.env" {
         crate::auth::muse::ensure_enabled().ok()?;
         return crate::auth::muse::load_credentials()
@@ -39,6 +51,9 @@ pub fn load_runtime_api_key(key_name: &str, env_file: &str) -> Option<String> {
 }
 
 pub fn openai_compatible_profile_is_configured(profile: OpenAiCompatibleProfile) -> bool {
+    if profile.id == "nous-oauth" {
+        return crate::auth::nous::current_access_token().is_some();
+    }
     // A named profile or unrelated Meta API key must not make this native
     // subscription route appear configured.
     if profile.id == "muse-subscription" {
