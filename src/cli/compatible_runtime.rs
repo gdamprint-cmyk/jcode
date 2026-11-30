@@ -29,6 +29,18 @@ pub(super) async fn init_compatible_runtime(
     if matches!(choice, ProviderChoice::MuseSubscription) {
         return init_muse_subscription_runtime(choice, notify).await;
     }
+    // An explicit native-subscription choice must win over the named provider
+    // profile inherited from the daemon (e.g. `nous-paid`); otherwise the
+    // pay-as-you-go key would silently serve the subscription route.
+    if matches!(choice, ProviderChoice::NousOauth) {
+        for var in [
+            "JCODE_NAMED_PROVIDER_PROFILE",
+            "JCODE_PROVIDER_PROFILE_ACTIVE",
+            "JCODE_PROVIDER_PROFILE_NAME",
+        ] {
+            crate::env::remove_var(var);
+        }
+    }
     disable_subscription_runtime_mode();
     let profile = profile_for_choice(choice)
         .ok_or_else(|| anyhow::anyhow!("missing provider profile for choice"))?;
