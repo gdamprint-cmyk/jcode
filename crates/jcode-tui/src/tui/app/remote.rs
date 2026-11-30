@@ -242,6 +242,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     needs_redraw |= app.refresh_completed_todo_report(false);
     needs_redraw |= app.refresh_pinned_todos_if_needed();
     needs_redraw |= app.refresh_justrust_status();
+    needs_redraw |= app.sync_wait_ratio.sample(&app.status);
     needs_redraw |= app.prune_irrelevant_background_tasks();
     needs_redraw |= app.refresh_side_panel_linked_content_if_due();
     needs_redraw |= app.poll_model_picker_load();
@@ -1205,17 +1206,15 @@ pub(super) async fn handle_remote_event<B: Backend>(
             Ok((RemoteEventOutcome::Continue, command.trim() == "hibernate"))
         }
         RemoteRead::Event(ServerEvent::Transcript { text, mode }) => {
-            let mut needs_redraw = false;
             if let Err(error) = apply_remote_transcript_event(app, remote, text, mode).await {
                 app.push_display_message(DisplayMessage::error(format!(
                     "Failed to apply transcript: {}",
                     error
                 )));
                 app.set_status_notice("Transcript failed");
-                needs_redraw = true;
             }
             process_remote_followups(app, remote).await;
-            Ok((RemoteEventOutcome::Continue, needs_redraw))
+            Ok((RemoteEventOutcome::Continue, true))
         }
         RemoteRead::Event(server_event) => {
             if ssh_sessions::handle_event(app, remote, &server_event).await? {

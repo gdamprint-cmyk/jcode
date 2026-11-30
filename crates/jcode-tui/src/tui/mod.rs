@@ -6,6 +6,7 @@ pub mod account_picker;
 pub(crate) mod app;
 pub mod jarvis;
 pub mod justrust_status;
+pub mod sync_wait_ratio;
 pub(crate) mod screen_context;
 
 #[derive(Clone)]
@@ -1031,6 +1032,10 @@ pub trait TuiState {
     fn justrust_status(&self) -> Option<&justrust_status::StatusRow> {
         None
     }
+    /// Synchronous wait-to-think/edit warning displayed below the pinned todo band when high.
+    fn sync_wait_ratio_row(&self) -> Option<&sync_wait_ratio::SyncWaitRow> {
+        None
+    }
     /// Running and recently completed background tasks for the session.
     fn background_task_rows(&self) -> &[BackgroundTaskRow] {
         &[]
@@ -1168,6 +1173,10 @@ pub trait TuiState {
     /// Progress of a currently-running batch tool call.
     fn batch_progress(&self) -> Option<crate::bus::BatchProgress>;
     fn time_since_activity(&self) -> Option<Duration>;
+    /// Time elapsed since the last assistant response was completed, if any.
+    fn time_since_last_response(&self) -> Option<Duration> {
+        None
+    }
     /// Whether the client terminal currently has focus. Decorative animations and
     /// periodic idle redraws pause while unfocused so backgrounded windows/tabs do
     /// not burn CPU. Defaults to true for state impls that do not track focus.

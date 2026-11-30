@@ -702,6 +702,10 @@ impl crate::tui::TuiState for App {
         self.justrust_status.row()
     }
 
+    fn sync_wait_ratio_row(&self) -> Option<&crate::tui::sync_wait_ratio::SyncWaitRow> {
+        self.sync_wait_ratio.row()
+    }
+
     fn background_task_rows(&self) -> &[crate::tui::BackgroundTaskRow] {
         self.background_task_rows_ref()
     }
@@ -936,6 +940,11 @@ impl crate::tui::TuiState for App {
         }
 
         Some(self.app_started.elapsed())
+    }
+
+    fn time_since_last_response(&self) -> Option<std::time::Duration> {
+        self.last_response_at
+            .and_then(|ts| std::time::SystemTime::now().duration_since(ts).ok())
     }
 
     fn client_focused(&self) -> bool {

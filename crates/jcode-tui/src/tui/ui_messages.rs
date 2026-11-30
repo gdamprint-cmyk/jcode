@@ -6,7 +6,7 @@ mod tool_rendering;
 pub(crate) use tool_rendering::render_tool_message;
 
 #[path = "ui_messages/todo_completion.rs"]
-mod todo_completion;
+pub(crate) mod todo_completion;
 #[cfg(test)]
 #[path = "ui_messages/todo_payload_cache_tests.rs"]
 mod todo_payload_cache_tests;
@@ -1335,6 +1335,9 @@ fn render_todos_message_with_cap(
                     base_indent,
                     inner_width,
                 ));
+                if goals.len() > 1 && let Some(goal) = goal {
+                    push_todo_outcome_states(&mut lines, std::slice::from_ref(goal), base_indent, inner_width);
+                }
                 push_todo_goal_details(&mut lines, goal, base_indent, inner_width, compact_details);
                 push_todo_item_lines(
                     &mut lines,
@@ -1758,6 +1761,14 @@ fn wrap_todo_detail(value: &str, width: usize) -> Vec<String> {
     chunks
 }
 
+fn delivery_color(state: crate::todo::DeliveryState) -> Color {
+    match state {
+        crate::todo::DeliveryState::Undelivered => todo_failure_color(),
+        crate::todo::DeliveryState::PartiallyDelivered => todo_warning_color(),
+        crate::todo::DeliveryState::Delivered => todo_score_color(),
+    }
+}
+
 /// Plan-level assessment lines shown once above the todo groups.
 fn push_todo_plan_details(
     lines: &mut Vec<Line<'static>>,
@@ -1801,13 +1812,17 @@ fn push_todo_plan_details(
             compact_details,
         );
     }
+    push_todo_outcome_states(lines, goals, base_indent, inner_width);
+}
+
+fn push_todo_outcome_states(
+    lines: &mut Vec<Line<'static>>,
+    goals: &[crate::todo::TodoGoal],
+    base_indent: &str,
+    inner_width: usize,
+) {
     if let Some(state) = goals.iter().filter_map(|goal| goal.delivery_state).min() {
-        let state_color = match state {
-            crate::todo::DeliveryState::ChangeMade => todo_meta_color(),
-            crate::todo::DeliveryState::Integrated => todo_warning_color(),
-            crate::todo::DeliveryState::WorkflowValidated
-            | crate::todo::DeliveryState::OutcomeDelivered => todo_score_color(),
-        };
+        let state_color = delivery_color(state);
         lines.push(todo_card_line(
             vec![
                 Span::styled("Delivery ", Style::default().fg(todo_label_color())),
@@ -2117,8 +2132,9 @@ fn render_todo_goal_updates(
                     base_indent,
                     inner_width,
                 ),
-                crate::todo::TodoGoalField::DeliveryState => push_todo_score_update(
+                crate::todo::TodoGoalField::DeliveryState => push_colored_todo_score_update(
                     &mut lines,
+                    update.after.as_ref().and_then(|goal| goal.delivery_state).map(delivery_color).unwrap_or_else(todo_meta_color),
                     "Delivery",
                     update
                         .before
@@ -2133,6 +2149,7 @@ fn render_todo_goal_updates(
                     base_indent,
                     inner_width,
                 ),
+                crate::todo::TodoGoalField::VerificationState => continue,
                 crate::todo::TodoGoalField::Autonomy => push_todo_score_update(
                     &mut lines,
                     "Autonomy",
@@ -2195,6 +2212,18 @@ fn push_todo_score_update(
     base_indent: &str,
     inner_width: usize,
 ) {
+    push_colored_todo_score_update(lines, todo_score_color(), label, before, after, base_indent, inner_width);
+}
+
+fn push_colored_todo_score_update(
+    lines: &mut Vec<Line<'static>>,
+    after_color: Color,
+    label: &str,
+    before: Option<String>,
+    after: Option<String>,
+    base_indent: &str,
+    inner_width: usize,
+) {
     let mut spans = vec![
         Span::raw("  "),
         Span::styled(
@@ -2206,10 +2235,10 @@ fn push_todo_score_update(
         (Some(before), Some(after)) => {
             spans.push(Span::styled(before, Style::default().fg(todo_meta_color())));
             spans.push(Span::styled(" → ", Style::default().fg(todo_label_color())));
-            spans.push(Span::styled(after, Style::default().fg(todo_score_color())));
+            spans.push(Span::styled(after, Style::default().fg(after_color)));
         }
         (None, Some(after)) => {
-            spans.push(Span::styled(after, Style::default().fg(todo_score_color())))
+            spans.push(Span::styled(after, Style::default().fg(after_color)))
         }
         (_, None) => spans.push(Span::styled(
             "cleared",
@@ -3989,6 +4018,29 @@ fn swarm_notification_token_count(content: &str) -> usize {
     crate::util::estimate_tokens(body.trim())
 }
 
+fn style_swarm_await_token(token: &str) -> Style {
+    let trimmed = token.trim();
+    if trimmed == "timed out" || trimmed.ends_with(" timed out") || trimmed.ends_with(" blocked") {
+        Style::default().fg(todo_warning_color())
+    } else if trimmed.ends_with(" failed") || trimmed.ends_with(" cancelled") {
+        Style::default().fg(todo_failure_color())
+    } else if trimmed.ends_with(" completed") || trimmed.ends_with(" ready") {
+        Style::default().fg(todo_score_color())
+    } else if let Some((done, total)) = trimmed
+        .strip_suffix(" matched")
+        .and_then(|counts| counts.split_once('/'))
+        .and_then(|(done, total)| Some((done.parse::<usize>().ok()?, total.parse::<usize>().ok()?)))
+    {
+        if total > 0 && done == total {
+            Style::default().fg(todo_score_color())
+        } else {
+            Style::default().fg(todo_meta_color())
+        }
+    } else {
+        Style::default().fg(todo_meta_color())
+    }
+}
+
 fn render_compact_swarm_await(
     title: &str,
     content: &str,
@@ -4007,10 +4059,21 @@ fn render_compact_swarm_await(
     } else {
         content
     };
-    let line = Line::from(vec![
-        Span::styled("🐝 Swarm await · ", Style::default().fg(rgb(255, 200, 100))),
-        Span::styled(content, Style::default().fg(rgb(225, 225, 235))),
-    ]);
+    let sep_style = Style::default().fg(dim_color());
+    let mut spans = vec![
+        Span::styled("🐝 ", Style::default().fg(todo_warning_color())),
+        Span::styled("Swarm await", Style::default().fg(todo_label_color())),
+    ];
+    for segment in content.split(" · ") {
+        spans.push(Span::styled(" · ", sep_style));
+        for (idx, part) in segment.split(", ").enumerate() {
+            if idx > 0 {
+                spans.push(Span::styled(", ", sep_style));
+            }
+            spans.push(Span::styled(part.to_string(), style_swarm_await_token(part)));
+        }
+    }
+    let line = Line::from(spans);
     let mut lines = vec![super::truncate_line_with_ellipsis_to_width(
         &line,
         width as usize,

@@ -178,6 +178,18 @@ impl App {
         }
     }
 
+    /// Record this client PID's active session without overwriting the global
+    /// last-focused session marker (safe for unfocused background clients).
+    pub(super) fn note_client_session_only(&self) {
+        if crate::tui::is_ssh_remote() {
+            return;
+        }
+        let Some(session_id) = self.active_client_session_id() else {
+            return;
+        };
+        let _ = crate::client_focus::remember_current_client_session(session_id);
+    }
+
     pub(super) fn note_client_interaction(&mut self) {
         self.wake_idle_hibernation();
         // Every key/mouse/paste event routes through here, which makes this the
@@ -197,8 +209,11 @@ impl App {
         }
         if !self.client_focused {
             self.set_client_focused(true);
-        }
-        if !crate::perf::tui_policy().enable_focus_change {
+        } else {
+            // Keep the last-focused session file aligned with active input
+            // (debounced by CLIENT_FOCUS_RECORD_DEBOUNCE) so a missed
+            // FocusGained or external write cannot break push-to-talk routing
+            // until the user focuses away and returns.
             self.note_client_focus(false);
         }
     }
@@ -280,6 +295,8 @@ impl App {
     /// conditions, minus the purely decorative idle donut (gated off when unfocused).
     pub(crate) fn unfocused_redraw_warranted(&self) -> bool {
         crate::tui::periodic_redraw_required(self)
+            || self.voice_input.is_some()
+            || self.external_voice.is_some()
     }
 
     pub fn display_messages(&self) -> &[DisplayMessage] {
@@ -1702,6 +1719,54 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
             DisplayMessage::system(build_skills_report(app)).with_title("Skills"),
         );
         app.set_status_notice("Skills");
+        return true;
+    }
+
+    if trimmed == "/id" {
+        use crate::tui::TuiState;
+
+        let client_name = TuiState::session_display_name(app)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unnamed".to_string());
+        let session_id = TuiState::current_session_id(app)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let server_name = if app.is_remote {
+            TuiState::server_display_name(app).unwrap_or_else(|| "connected server".to_string())
+        } else {
+            "local (in-process)".to_string()
+        };
+        let mode = if crate::tui::is_ssh_remote() {
+            "ssh-remote"
+        } else if app.is_remote {
+            "remote/shared-server"
+        } else {
+            "local/in-process"
+        };
+        let client_version = jcode_build_meta::version();
+
+        let mut clipboard_text = format!(
+            "client: {client_name}\nsession_id: {session_id}\nserver: {server_name}\nmode: {mode}\nclient_version: {client_version}"
+        );
+        if app.is_remote
+            && let Some(server_version) = app.remote_server_version.as_deref()
+        {
+            clipboard_text.push_str(&format!("\nserver_version: {server_version}"));
+        }
+
+        let copied = super::helpers::copy_to_clipboard(&clipboard_text);
+        let content = if copied {
+            format!("{clipboard_text}\n(copied to clipboard)")
+        } else {
+            clipboard_text
+        };
+
+        app.push_display_message(DisplayMessage::system(content).with_title("Identity"));
+        app.set_status_notice(if copied {
+            "Copied ID info to clipboard"
+        } else {
+            "Session ID info"
+        });
         return true;
     }
 
