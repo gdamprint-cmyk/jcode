@@ -32,6 +32,35 @@ use std::path::Path;
 /// first work tool runs.
 pub const PLAN_DECLARATION_REMINDER_MESSAGE: &str = "New request: the first pass is yours - read and analyse before committing to a plan. Declare the todo plan for this request as soon as you start acting on it, and before the first work tool call. If analysis shows the request needs no work items, declare that plan anyway and then finish.";
 
+/// Compose the model-facing reminder at the turn boundary. Older clients
+/// may already send the declaration notice in their reminder payload.
+pub fn with_plan_declaration_reminder(reminder: Option<String>, awaiting: bool) -> Option<String> {
+    if !awaiting {
+        return reminder;
+    }
+    let notice = PLAN_DECLARATION_REMINDER_MESSAGE;
+    let Some(mut text) = reminder.filter(|text| !text.trim().is_empty()) else {
+        return Some(notice.to_string());
+    };
+    let copies = text.lines().filter(|line| line.trim() == notice).count();
+    match copies {
+        0 => {
+            text.push_str("\n\n");
+            text.push_str(notice);
+        }
+        1 => {}
+        _ => {
+            let mut seen = false;
+            text = text
+                .lines()
+                .filter(|line| line.trim() != notice || !std::mem::replace(&mut seen, true))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    Some(text)
+}
+
 /// The message returned to the model when a work tool runs before the plan
 /// for the current request was declared.
 pub const PLAN_DECLARATION_REQUIRED_MESSAGE: &str = "Declare the plan for this request first: call the todo tool, add the new items for this request and declare them. Then continue with the work.";

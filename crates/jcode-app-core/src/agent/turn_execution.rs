@@ -243,17 +243,19 @@ impl Agent {
         // The system prompt precedes every message, so changing it for one turn
         // invalidated the whole cached conversation on that turn and again on
         // the next turn when it disappeared.
+        let awaiting_plan = display_role.is_none()
+            && !user_message.trim().is_empty()
+            && !crate::todo::declaration::is_synthetic_request(&user_message)
+            && crate::tool::plan_declaration::plan_declaration_state(&self.session.id)
+                == crate::tool::plan_declaration::PlanDeclarationState::AwaitingDeclaration;
+        let system_reminder = crate::todo::declaration::with_plan_declaration_reminder(
+            system_reminder,
+            awaiting_plan,
+        );
         if let Some(reminder) = system_reminder {
             let reminder_start = self.session.messages.len();
             self.append_turn_system_reminder(&reminder)?;
             self.emit_context_messages_since(reminder_start, &event_tx);
-        }
-        // A real request that reached this turn armed the gate in the caller.
-        // Ask for the declaration after the analysis, not before it.
-        if crate::tool::plan_declaration::plan_declaration_state(&self.session.id)
-            == crate::tool::plan_declaration::PlanDeclarationState::AwaitingDeclaration
-        {
-            self.append_turn_system_reminder(crate::tool::plan_declaration::plan_declaration_reminder())?;
         }
         crate::telemetry::record_turn();
         let turn_started_at = Instant::now();

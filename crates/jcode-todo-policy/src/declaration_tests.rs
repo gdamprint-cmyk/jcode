@@ -13,6 +13,38 @@ use crate::{
     TODO_LONG_SESSION_REVIEW_MESSAGE,
 };
 
+#[test]
+fn pending_request_injects_one_reminder_and_keeps_recovery_context() {
+    let notice = PLAN_DECLARATION_REMINDER_MESSAGE;
+    let recovery = "Resume the sandboxed build.";
+    assert_eq!(
+        with_plan_declaration_reminder(None, true).as_deref(),
+        Some(notice)
+    );
+    assert_eq!(
+        with_plan_declaration_reminder(Some(recovery.to_string()), true),
+        Some(format!("{recovery}\n\n{notice}")),
+    );
+    let legacy = format!("{recovery}\n\n{notice}\r\n\r\n{notice}");
+    let merged = with_plan_declaration_reminder(Some(legacy), true).unwrap();
+    assert_eq!(merged.matches(notice).count(), 1);
+    assert!(merged.starts_with(recovery));
+    assert_eq!(
+        with_plan_declaration_reminder(Some(merged.clone()), true),
+        Some(merged)
+    );
+}
+
+#[test]
+fn unarmed_plan_does_not_modify_other_reminders() {
+    let recovery = Some("Retry a queued tool result.\r\n\r\nKeep state.".to_string());
+    assert_eq!(
+        with_plan_declaration_reminder(recovery.clone(), false),
+        recovery
+    );
+    assert_eq!(with_plan_declaration_reminder(None, false), None);
+}
+
 /// MEASURED 2026-11-05 over 27 673 real user requests in saved sessions: the
 /// `todo` tool was never called in 77.54% of them, so the "declare the plan
 /// first" rule was not enforced by anything but prompt text.

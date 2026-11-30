@@ -62,26 +62,11 @@ pub(in crate::tui::app) async fn begin_remote_send_with_origin(
     // fallback resends and same-route retries behave identically.
     const EXECUTION_RETRY_PREFIX: &str = "<system-reminder>Retry the interrupted execution of the previous turn. Continue from the current conversation and completed tool results without repeating completed work.</system-reminder>\n\n";
     let recovery = app.cloud_recovery_reminder();
-    let mut system_reminder = match (system_reminder, recovery.as_ref()) {
+    let system_reminder = match (system_reminder, recovery.as_ref()) {
         (Some(reminder), Some(recovery)) => Some(format!("{reminder}\n\n{recovery}")),
         (None, Some(recovery)) => Some(recovery.clone()),
         (reminder, None) => reminder,
     };
-    // The reminder travels with the turn, so the first analysis pass is not
-    // blocked by the gate and the declaration is still asked for before the
-    // first work tool.
-    if !is_system
-        && crate::tool::plan_declaration::plan_declaration_state(&app.session.id)
-            == crate::tool::plan_declaration::PlanDeclarationState::AwaitingDeclaration
-    {
-        let reminder = crate::tool::plan_declaration::plan_declaration_reminder();
-        system_reminder = Some(match system_reminder {
-            Some(existing) if !existing.trim().is_empty() => {
-                format!("{existing}\n\n{reminder}")
-            }
-            _ => reminder.to_string(),
-        });
-    }
     // Classify the final wire reminder, including cloud recovery context. A
     // cloud-only continuation otherwise bypasses the execution-retry marker.
     let system_reminder = system_reminder.map(|reminder| {
