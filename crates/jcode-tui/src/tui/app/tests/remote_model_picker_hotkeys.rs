@@ -177,3 +177,31 @@ fn test_local_model_picker_preview_ctrl_c_closes_picker_without_quitting() {
         );
     });
 }
+
+// A reload disconnects every client, and Ctrl+C is exactly what a user presses
+// while the pane looks stuck. The disconnected handler reached quit directly,
+// so the picker open across a reload made that press arm a quit.
+#[test]
+fn test_disconnected_ctrl_c_closes_picker_instead_of_arming_quit() {
+    with_temp_jcode_home(|| {
+        let mut app = create_test_app();
+        app.inline_interactive_state = Some(remote_model_picker_preview_state());
+
+        crate::tui::app::remote::handle_disconnected_key(
+            &mut app,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )
+        .expect("Ctrl+C should be handled while disconnected");
+
+        assert!(
+            app.inline_interactive_state.is_none(),
+            "Ctrl+C must close the open picker instead of arming a quit"
+        );
+        assert!(
+            app.quit_pending.is_none(),
+            "closing a picker must not arm the quit window"
+        );
+        assert!(!app.should_quit);
+    });
+}
