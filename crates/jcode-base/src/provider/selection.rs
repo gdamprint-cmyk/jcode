@@ -986,5 +986,13 @@ mod tests {
             Some(ActiveProvider::OpenRouter)
         );
         assert!(MultiProvider::resolve_config_provider_selection("unknown", &cfg).is_none());
+        // The saved default from the model picker must classify as a catalog
+        // profile: that classification is what stops a fresh session from
+        // rotating onto another pool login (see
+        // `config_default_allows_pool_selection`).
+        assert!(matches!(
+            MultiProvider::resolve_config_provider_selection("nous-oauth", &cfg),
+            Some(ConfigProviderSelection::OpenAiCompatibleProfile(id)) if id == "nous-oauth"
+        ));
     }
 }
