@@ -1862,6 +1862,25 @@ async fn init_provider_with_model_policy(
 
             if availability.has_any_provider() {
                 let multi = provider::MultiProvider::from_auth_status(availability.auth_status);
+                // A saved `[provider] default_model` is the user's chosen start
+                // state. The daemon applies it inside `new_with_auth_status`, but
+                // auto-detection marks its provider as an explicit selection
+                // before construction, which suppresses that default here. Apply
+                // it explicitly so a bare `jcode` opens on the saved default
+                // instead of the auto-detected provider's own model.
+                if model.is_none() {
+                    let cfg = crate::config::config();
+                    if let Some(default_model) = cfg.provider.default_model.as_deref()
+                        && let Err(error) = multi.set_config_default_model(
+                            default_model,
+                            cfg.provider.default_provider.as_deref(),
+                        )
+                    {
+                        crate::logging::warn(&format!(
+                            "Failed to apply default model '{default_model}' from config: {error}"
+                        ));
+                    }
+                }
                 init_notice(&format!(
                     "Using {} (use /model to switch models)",
                     multi.name()
