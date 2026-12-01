@@ -579,6 +579,20 @@ impl Provider for OpenRouterProvider {
             } else {
                 vec!["swarm"]
             }
+        } else if Self::profile_speaks_openai_effort_vocabulary(self.profile_id.as_deref()) {
+            // The Nous and OpenCode Go endpoints take the plain OpenAI
+            // vocabulary (measured 2026-12-01: 200 for none..max), so the dial
+            // must offer every rung the DeepSeek ladder leaves out. Models
+            // whose reasoning is mandatory keep `none` off the ladder.
+            if self.reasoning_effort_support == Some(false) {
+                vec!["swarm"]
+            } else {
+                let mut ladder = jcode_provider_core::OPENAI_SELECTABLE_EFFORTS.to_vec();
+                if Self::model_requires_reasoning(&self.model_snapshot()) {
+                    ladder.retain(|effort| *effort != "none");
+                }
+                ladder
+            }
         } else if self.supports_deepseek_reasoning_effort() {
             jcode_provider_core::DEEPSEEK_SELECTABLE_EFFORTS.to_vec()
         } else if self.supports_openai_reasoning_effort() {

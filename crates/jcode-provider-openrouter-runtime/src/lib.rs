@@ -866,6 +866,18 @@ impl OpenRouterProvider {
             // everything else with HTTP 400, so clamp instead of forwarding a
             // value the API would refuse.
             request["reasoning_effort"] = serde_json::json!(Self::clamp_minimax_effort(effort));
+        } else if Self::profile_speaks_openai_effort_vocabulary(self.profile_id.as_deref()) {
+            // Forward the chosen level verbatim. The DeepSeek clamp below is
+            // for the dedicated `deepseek` profile's own API; the Nous and
+            // OpenCode Go endpoints accept `minimal`, `xhigh` and `max` as
+            // measured on 2026-12-01, and rewriting them would make the dial
+            // lie about what it sent.
+            if self.reasoning_effort_support == Some(false)
+                || self.model_reasoning_support() == Some(false)
+            {
+                return false;
+            }
+            request["reasoning_effort"] = serde_json::json!(effort);
         } else if self.supports_deepseek_reasoning_effort() {
             let effort = match effort {
                 "minimal" => "low",
@@ -944,6 +956,34 @@ impl OpenRouterProvider {
     /// thinking"), so it must never reach the wire.
     fn profile_supports_minimax_reasoning_effort(profile_id: Option<&str>) -> bool {
         matches!(profile_id, Some(id) if id.eq_ignore_ascii_case("minimax"))
+    }
+
+    /// Nous Portal profiles (`nous-free`, `nous-paid`, `nous-oauth`) and the
+    /// OpenCode Go gateway speak the plain OpenAI `reasoning_effort`
+    /// vocabulary. Measured 2026-12-01 on the live Nous endpoint: HTTP 200 for
+    /// every level `none`..`max` on `deepseek/deepseek-v4.1-flash-1017`,
+    /// `upstage/solar-mini4:free` and `tencent/hy4-flash`, so the DeepSeek
+    /// branch's `minimal -> low` / `xhigh -> high` clamp must not apply here.
+    /// Reference: https://hermes-agent.nousresearch.com/docs/integrations/nous-portal
+    /// (Portal is an OpenAI-compatible gateway; OpenRouter-only extensions are
+    /// explicitly outside its contract, `reasoning_effort` is not).
+    fn profile_speaks_openai_effort_vocabulary(profile_id: Option<&str>) -> bool {
+        matches!(
+            profile_id,
+            Some(id) if id.eq_ignore_ascii_case("nous-free")
+                || id.eq_ignore_ascii_case("nous-paid")
+                || id.eq_ignore_ascii_case("nous-oauth")
+                || id.eq_ignore_ascii_case("opencode-go")
+        )
+    }
+
+    /// Models whose reasoning cannot be turned off, so `none` must be dropped
+    /// from their ladder instead of being offered and rejected. Measured
+    /// 2026-12-01: `stepfun/step-3.7-flash:free` answers HTTP 400
+    /// "Reasoning is mandatory" for `reasoning_effort: none`, while the same
+    /// model accepts the other levels.
+    fn model_requires_reasoning(model: &str) -> bool {
+        model.trim().to_ascii_lowercase().contains("step-3.7-flash")
     }
 
     /// A named profile can turn reasoning effort off explicitly. The MiniMax
@@ -1091,7 +1131,16 @@ impl OpenRouterProvider {
     }
 
     pub(crate) fn normalize_reasoning_effort_for_self(&self, effort: &str) -> Option<String> {
-        if Self::profile_supports_minimax_reasoning_effort(self.profile_id.as_deref()) {
+        if Self::profile_speaks_openai_effort_vocabulary(self.profile_id.as_deref()) {
+            // Full OpenAI vocabulary, minus `none` for models whose reasoning is
+            // mandatory. Without this branch the DeepSeek normalizer would drop
+            // `xhigh` on these profiles even though the endpoint accepts it.
+            let normalized = Self::normalize_openai_reasoning_effort(effort)?;
+            if normalized == "none" && Self::model_requires_reasoning(&self.model_snapshot()) {
+                return None;
+            }
+            Some(normalized)
+        } else if Self::profile_supports_minimax_reasoning_effort(self.profile_id.as_deref()) {
             // Before the DeepSeek check on purpose: see
             // `apply_resolved_reasoning_effort` for why the MiniMax profile
             // has to own its vocabulary.

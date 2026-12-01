@@ -1396,6 +1396,63 @@ fn direct_deepseek_profile_exposes_max_reasoning_effort() {
     assert_eq!(provider.reasoning_effort().as_deref(), Some("max"));
 }
 
+/// Measured 2026-12-01 against the live Nous endpoint: every level from `none`
+/// to `max` returns HTTP 200 for `deepseek/deepseek-v4.1-flash-1017`,
+/// `upstage/solar-mini4:free` and `tencent/hy4-flash`. The Nous profiles and
+/// OpenCode Go therefore expose the full OpenAI ladder and send the chosen
+/// rung verbatim instead of the DeepSeek profile's `minimal -> low` /
+/// `xhigh -> high` clamp. `stepfun/step-3.7-flash` rejects `none` with HTTP 400
+/// "Reasoning is mandatory", so that rung stays out of its ladder.
+#[test]
+fn nous_and_opencode_profiles_expose_full_openai_effort_ladder() {
+    for profile in ["nous-free", "nous-paid", "nous-oauth", "opencode-go"] {
+        let provider = OpenRouterProvider {
+            profile_id: Some(profile.to_string()),
+            supports_provider_features: false,
+            ..make_custom_compatible_provider()
+        };
+        provider
+            .set_model("deepseek/deepseek-v4.1-flash-1017")
+            .expect("model switch should succeed on a compat profile");
+        assert_eq!(
+            provider.available_efforts(),
+            vec!["none", "minimal", "low", "medium", "high", "xhigh", "max", "swarm"],
+            "{profile} should expose the full OpenAI reasoning vocabulary"
+        );
+        provider
+            .set_reasoning_effort("xhigh")
+            .unwrap_or_else(|error| panic!("{profile} should accept xhigh: {error}"));
+        assert_eq!(provider.reasoning_effort().as_deref(), Some("xhigh"));
+
+        let mut body = serde_json::json!({});
+        assert!(
+            provider.apply_resolved_reasoning_effort(&mut body, "minimal", false),
+            "{profile} should put the effort on the wire"
+        );
+        assert_eq!(
+            body["reasoning_effort"],
+            serde_json::json!("minimal"),
+            "{profile} must forward the level unchanged"
+        );
+    }
+
+    let step = OpenRouterProvider {
+        profile_id: Some("nous-free".to_string()),
+        supports_provider_features: false,
+        ..make_custom_compatible_provider()
+    };
+    step.set_model("stepfun/step-3.7-flash:free").unwrap();
+    let ladder = step.available_efforts();
+    assert!(
+        !ladder.contains(&"none"),
+        "step-3.7-flash rejects none with 400: {ladder:?}"
+    );
+    assert!(
+        ladder.contains(&"xhigh") && ladder.contains(&"max"),
+        "step-3.7-flash still accepts the other rungs: {ladder:?}"
+    );
+}
+
 #[test]
 fn direct_zai_profile_exposes_openai_reasoning_effort_ladder() {
     let provider = OpenRouterProvider {
