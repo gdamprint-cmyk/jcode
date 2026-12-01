@@ -239,6 +239,15 @@ pub fn wait_for_client_exit(target: &SupervisorTarget) -> SupervisorExit {
         let console_has_client =
             crate::platform_reparent::console_has_other_process_with_name(&target.exe_name);
         if !should_keep_waiting(successor_alive, console_has_client) {
+            // Carry the two signals that decided it. Without them a released
+            // pane cannot be told apart from a pane whose client really died,
+            // and the console scan has been wrong before (measured
+            // 2026-12-02: ClientGone 4.6 s after a handoff while the clients
+            // were alive and kept working).
+            crate::logging::info(&format!(
+                "exec supervisor: no client left in the console (successor_alive={successor_alive}, console_has_client={console_has_client:?}, exe={})",
+                target.exe_name
+            ));
             return SupervisorExit::ClientGone;
         }
         if Instant::now() >= deadline {
