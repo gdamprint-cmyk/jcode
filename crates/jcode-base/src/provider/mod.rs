@@ -1540,7 +1540,13 @@ impl MultiProvider {
         crate::logging::auth_event("auth_changed_completed", "multi-provider", &[]);
     }
 
-    pub(super) fn set_config_default_model(
+    /// Apply a saved `[provider] default_model` (plus its optional
+    /// `default_provider` route) to this provider.
+    ///
+    /// The daemon calls this from `new_with_auth_status`. A CLI or standalone
+    /// client that named no model must reach the same answer instead of the
+    /// auto-detected provider's own default model.
+    pub fn set_config_default_model(
         &self,
         model: &str,
         default_provider: Option<&str>,
