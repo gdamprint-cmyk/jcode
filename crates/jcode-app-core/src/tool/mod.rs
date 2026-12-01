@@ -36,7 +36,6 @@ pub mod mcp;
 mod memory;
 pub mod memory_write_gate;
 mod name_suggestions;
-mod open;
 mod panel;
 mod patch;
 pub mod plan_declaration;
@@ -498,7 +497,6 @@ impl Registry {
             );
             Self::insert_tool_timed(&mut m, &mut timings, "bash", bash::BashTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "browser", browser::BrowserTool::new);
-            Self::insert_tool_timed(&mut m, &mut timings, "open", open::OpenTool::new);
             Self::insert_tool_timed(
                 &mut m,
                 &mut timings,
