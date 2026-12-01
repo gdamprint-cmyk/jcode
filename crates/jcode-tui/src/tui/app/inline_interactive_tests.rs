@@ -139,6 +139,39 @@ fn model_picker_hotkey_char_matching_is_case_insensitive() {
     assert!(!key_char_eq_ignore_ascii_case(KeyCode::Char('x'), 'f'));
 }
 
+fn model_picker_entry_sort_prefix(
+    entry: &PickerEntry,
+    recent: bool,
+) -> (bool, bool, bool, bool) {
+    super::model_picker_entry_sort_prefix(entry, recent)
+}
+
+/// The four-row ranking contract for the model picker. Kept as a pure helper so
+/// the ordering is testable without a 6k-row catalog: current model, saved
+/// default, favorites, recent auth. Usage/recommendation only break ties.
+#[test]
+fn model_picker_default_and_favorites_rank_ahead_of_unrelated_models() {
+    let mut current = picker_entry("current", "OpenCode Go", 0);
+    current.is_current = true;
+    let mut default = picker_entry("default", "Nous", 0);
+    default.is_default = true;
+    let mut favorite = picker_entry("favorite", "MiniMax", 9999);
+    favorite.is_favorite = true;
+    let mut recent = picker_entry("recent", "Z.AI", 9999);
+    let mut unrelated = picker_entry("unrelated", "OpenRouter", 100000);
+    recent.options[0].detail = "recently added".to_string();
+
+    let mut rows = vec![unrelated.clone(), favorite.clone(), recent.clone(), default.clone(), current.clone()];
+    rows.sort_by_key(|entry| {
+        model_picker_entry_sort_prefix(entry, entry.options[0].detail.contains("recently added"))
+    });
+
+    assert_eq!(
+        rows.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+        ["current", "default", "favorite", "recent", "unrelated"]
+    );
+}
+
 #[test]
 fn runtime_model_picker_scope_excludes_agent_model_picker() {
     let runtime = InlineInteractiveState {

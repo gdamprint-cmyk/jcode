@@ -195,6 +195,19 @@ fn model_picker_usage_key(model_name: &str, route: &PickerOption, effort: Option
     )
 }
 
+/// Ranking prefix for the model picker: current model, saved default,
+/// favorites, recently authenticated routes. Usage and recommendation only
+/// break ties inside a prefix. Kept as a helper so the contract is testable
+/// without materializing a 6k-row catalog.
+fn model_picker_entry_sort_prefix(entry: &PickerEntry, recent: bool) -> (bool, bool, bool, bool) {
+    (
+        !entry.is_current,
+        !entry.is_default,
+        !entry.is_favorite,
+        !recent,
+    )
+}
+
 fn load_model_picker_usage_store() -> ModelPickerUsageStore {
     let Some(path) = model_picker_usage_path() else {
         return ModelPickerUsageStore::default();
@@ -1763,8 +1776,13 @@ impl App {
         // owned (model, provider, api_method) lookup key for both sides of
         // every comparison, which dominated picker open time on large
         // catalogs (~11k entries => ~1M String allocations).
+        // Prefix order is deliberate: current model, then the saved default,
+        // then favorites, then recently authenticated routes. Those are the
+        // rows the user opens the picker to reach; usage/recommendation only
+        // break ties inside a prefix. The default bit adds a separate rung
+        // without consuming the favorite bit.
         struct EntrySortKey<'u, U> {
-            prefix: (u8, u8, u8),
+            prefix: (bool, bool, bool, bool),
             usage: Option<&'u U>,
             rest: (std::cmp::Reverse<u64>, u8, usize, u8, u8),
         }
@@ -1788,11 +1806,7 @@ impl App {
                     .any(|option| option.detail.contains("recently added"));
                 let avail = entry.options.first().map(|r| r.available).unwrap_or(false);
                 EntrySortKey {
-                    prefix: (
-                        u8::from(!entry.is_current),
-                        u8::from(!entry.is_favorite),
-                        u8::from(!recent),
-                    ),
+                    prefix: model_picker_entry_sort_prefix(entry, recent),
                     usage,
                     rest: (
                         std::cmp::Reverse(entry.usage_score as u64),
