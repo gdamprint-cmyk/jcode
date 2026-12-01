@@ -638,7 +638,7 @@ fn startup_pool_claude_default_distinguishes_api_only_auto_from_oauth_alias() {
 }
 
 #[test]
-fn startup_pool_compatible_aliases_rotate_only_enrolled_saved_logins() {
+fn startup_pool_configured_compatible_default_is_never_rotated() {
     for hint in [
         "openai-compatible",
         "compat",
@@ -660,27 +660,21 @@ fn startup_pool_compatible_aliases_rotate_only_enrolled_saved_logins() {
                 }
                 pool.save().unwrap();
                 let router = MultiProvider::new_fast();
-                assert_eq!(
-                    router.oauth_account_label().as_deref(),
-                    enrolled.then_some("openai-otter"),
-                    "{hint}"
-                );
-                assert_eq!(
-                    router
-                        .fork_for_new_session()
-                        .oauth_account_label()
-                        .as_deref(),
-                    enrolled.then_some("openai-otter"),
-                    "{hint}"
-                );
-                if !enrolled {
-                    assert_eq!(
-                        ProviderRegistry::new(&router)
-                            .active_compatible_profile_id()
-                            .as_deref(),
-                        Some("openai-compatible")
-                    );
+                // A configured profile is the user's chosen route, not a pool
+                // identity: enrolling it must not rotate a fresh session onto
+                // another saved login. That rotation is how a configured
+                // nous-oauth default used to start on OpenAI or Claude instead.
+                for provider in [router.fork(), router.fork_for_new_session()] {
+                    assert_eq!(provider.oauth_account_label(), None, "{hint}");
+                    assert_eq!(provider.model(), "gpt-5.5", "{hint}");
                 }
+                assert_eq!(
+                    ProviderRegistry::new(&router)
+                        .active_compatible_profile_id()
+                        .as_deref(),
+                    Some("openai-compatible"),
+                    "{hint} enrolled={enrolled}"
+                );
             });
         }
     }

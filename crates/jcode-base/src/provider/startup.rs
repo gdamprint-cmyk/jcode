@@ -405,9 +405,8 @@ impl MultiProvider {
         result
     }
 
-    /// Classify only a successfully applied default. Explicit model specs take
-    /// precedence over provider hints, just as in `set_config_default_model`.
-    /// Named profiles and API keys are deliberate routes, not pool identities.
+    /// Classify only a successfully applied default. Named profiles and API
+    /// keys are deliberate routes, not pool identities.
     fn config_default_allows_pool_selection(
         &self,
         model: &str,
@@ -417,19 +416,21 @@ impl MultiProvider {
         if Self::named_provider_profile_model_prefix(model).is_some() {
             return false;
         }
-        let explicit = explicit_model_provider_prefix(model).is_some()
-            || model.split_once(':').is_some_and(|(method, _)| {
-                jcode_provider_core::oauth_account_label(method).is_some()
-            })
-            || Self::openai_compatible_model_prefix(model).is_some();
         // Never resolve the active provider name as a config hint: an unused
         // [providers.openai] must not shadow a native bare-model selection.
-        if !explicit
-            && let Some(selection::ConfigProviderSelection::NamedProfile(..)) = default_provider
-                .and_then(|hint| {
-                    Self::resolve_config_provider_selection(hint, crate::config::config())
-                })
-        {
+        //
+        // A named profile is a deliberate route, not a pool identity: the user
+        // picked one gateway, so a fresh session must not be rotated onto a
+        // different saved login (e.g. a configured nous-oauth default replaced
+        // by the OpenAI or Claude login that happens to head the pool). This
+        // holds even when the saved model carries its own profile prefix.
+        if matches!(
+            default_provider.and_then(|hint| {
+                Self::resolve_config_provider_selection(hint, crate::config::config())
+            }),
+            Some(selection::ConfigProviderSelection::NamedProfile(..))
+                | Some(selection::ConfigProviderSelection::OpenAiCompatibleProfile(..))
+        ) {
             return false;
         }
 
