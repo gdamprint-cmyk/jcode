@@ -254,6 +254,59 @@ fn configured_swarm_root_effort_covers_all_wire_formats() {
     }
 }
 
+/// End-to-end check for the Nous / opencode-go ladder: a full `complete()` call
+/// must put the selected rung on the streaming `chat/completions` body exactly
+/// as chosen, instead of running it through the DeepSeek sub-ladder
+/// (`minimal` -> `low`) or dropping it (`xhigh` had no DeepSeek rung).
+///
+/// The rung list itself is asserted in `openrouter_tests.rs`; this test binds it
+/// to the real request path so a future clamp cannot come back unnoticed.
+#[test]
+fn nous_and_opencode_profiles_forward_the_selected_rung_end_to_end() {
+    for profile in ["nous-free", "nous-paid", "nous-oauth", "opencode-go"] {
+        for selected in ["minimal", "xhigh", "max"] {
+            let (api_base, captured) = spawn_single_response_chat_server();
+            let provider = OpenRouterProvider {
+                api_base,
+                profile_id: Some(profile.to_string()),
+                supports_provider_features: false,
+                supports_model_catalog: false,
+                ..make_custom_compatible_provider()
+            };
+            provider
+                .set_model("deepseek/deepseek-v4.1-flash-1017")
+                .expect("model switch should succeed on a compat profile");
+            provider
+                .set_reasoning_effort(selected)
+                .unwrap_or_else(|error| panic!("{profile} must accept '{selected}': {error}"));
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut stream = provider
+                    .complete(&[Message::user("hello")], &[], "test", None)
+                    .await
+                    .unwrap();
+                while let Some(event) = stream.next().await {
+                    event.unwrap();
+                }
+            });
+
+            let raw = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(raw.starts_with("POST /v1/chat/completions "), "{raw}");
+            let body: serde_json::Value =
+                serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(
+                body.get("reasoning_effort").and_then(|value| value.as_str()),
+                Some(selected),
+                "profile={profile} selected={selected} reached the wire as {body}"
+            );
+        }
+    }
+}
+
 /// The MiniMax profile must put a DOCUMENTED effort level on the wire.
 ///
 /// MiniMax accepts `low | medium | high | xhigh | max` and answers HTTP 400
