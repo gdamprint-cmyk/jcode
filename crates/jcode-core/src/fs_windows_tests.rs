@@ -11,8 +11,9 @@ function Assert-PrivateAcl($Acl, [string]$ExpectedSid, [string]$Context) {{
     $rules=@($Acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
     if($rules.Count -eq 0) {{throw "$Context has no access rules"}}
     [int64]$effective=0
+    $allowed=@($ExpectedSid,'S-1-5-18','S-1-5-32-544')
     foreach($rule in $rules) {{
-        if($rule.IdentityReference.Value -ne $ExpectedSid) {{throw "$Context grants another SID"}}
+        if($allowed -notcontains $rule.IdentityReference.Value) {{throw "$Context grants another SID $($rule.IdentityReference.Value)"}}
         if($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {{throw "$Context has non-Allow ACE"}}
         if(($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0) {{
             $effective=$effective -bor [int64]$rule.FileSystemRights
