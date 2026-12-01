@@ -49,7 +49,8 @@ fn set_windows_acl_owner_only(
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+        ConvertStringSidToSidW, EXPLICIT_ACCESS_W, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID,
+        TRUSTEE_IS_USER, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, GetTokenInformation, InitializeSecurityDescriptor,
@@ -104,8 +105,44 @@ fn set_windows_acl_owner_only(
             grfInheritance: inheritance,
             Trustee: trustee,
         };
+
+        // SYSTEM and Administrators are trusted operating-system principals on
+        // Windows: neither is a confidentiality boundary (an administrator can
+        // take ownership of any file, and SYSTEM can debug any process). Denying
+        // them gains nothing and silently breaks every Scheduled Task that runs
+        // a script out of the hardened directory - measured 2026-12-01: a task
+        // launched by pythonw under SYSTEM could not open ~/.jcode/bin/run-hidden.py
+        // and exited 2, while the DACL was re-applied by this function within 30 s
+        // of any manual repair. Keep them alongside the owner.
+        const SYSTEM_SID: &str = "S-1-5-18";
+        const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+        let mut entries = vec![access];
+        let mut extra_sids: Vec<*mut c_void> = Vec::new();
+        for sid_text in [SYSTEM_SID, ADMINISTRATORS_SID] {
+            let wide: Vec<u16> = sid_text.encode_utf16().chain(Some(0)).collect();
+            let mut sid = null_mut();
+            let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+            if ok == 0 || sid.is_null() {
+                continue;
+            }
+            extra_sids.push(sid);
+            entries.push(EXPLICIT_ACCESS_W {
+                grfAccessPermissions: GENERIC_ALL,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: inheritance,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: null_mut(),
+                    MultipleTrusteeOperation: 0,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_USER,
+                    ptstrName: sid.cast::<u16>(),
+                },
+            });
+        }
+
         let mut acl = null_mut();
-        let acl_status = unsafe { SetEntriesInAclW(1, &access, null(), &mut acl) };
+        let acl_status =
+            unsafe { SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), null(), &mut acl) };
         if acl_status != 0 {
             return Err(std::io::Error::from_raw_os_error(acl_status as i32));
         }
@@ -149,6 +186,9 @@ fn set_windows_acl_owner_only(
         })();
         unsafe {
             LocalFree(acl.cast::<c_void>());
+            for sid in extra_sids {
+                LocalFree(sid);
+            }
         }
         apply_result
     })();
