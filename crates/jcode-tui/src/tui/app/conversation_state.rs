@@ -599,6 +599,16 @@ impl App {
     pub(super) fn handle_quit_request(&mut self) -> bool {
         const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 
+        // An open picker owns Ctrl+C: closing it is what the user means, and
+        // falling through to quit ended the client and dropped the terminal
+        // pane back to its shell (measured 2026-12-02: a fresh session was
+        // closed 19 s after start while the model picker preview was open).
+        if self.inline_interactive_state.take().is_some() {
+            self.input.clear();
+            self.cursor_pos = 0;
+            return false;
+        }
+
         if let Some(pending_time) = self.quit_pending
             && pending_time.elapsed() < QUIT_TIMEOUT
         {

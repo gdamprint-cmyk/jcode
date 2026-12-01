@@ -2324,6 +2324,17 @@ impl App {
                 self.cursor_pos = 0;
                 Ok(true)
             }
+            // Ctrl+C cancels the preview, exactly like Esc. It used to fall
+            // through to the global Ctrl shortcut handler, where the second
+            // press quit the client and took the terminal pane away.
+            KeyCode::Char('c') | KeyCode::Char('d')
+                if modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.inline_interactive_state = None;
+                self.input.clear();
+                self.cursor_pos = 0;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }

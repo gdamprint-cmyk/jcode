@@ -121,3 +121,59 @@ fn test_remote_model_picker_preview_ctrl_o_sets_default() {
         );
     });
 }
+
+// Ctrl+C in the picker preview used to reach the global Ctrl handler, which
+// arms quit and then quits the whole client on the second press. That closed
+// the pane's client and gave the terminal pane back to its shell (measured
+// 2026-12-02: a fresh session was closed 19 s after start with the model
+// picker open). The preview owns Ctrl+C now, like Esc.
+#[test]
+fn test_remote_model_picker_preview_ctrl_c_closes_picker_without_quitting() {
+    with_temp_jcode_home(|| {
+        let mut app = create_test_app();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let mut remote = crate::tui::backend::RemoteConnection::dummy();
+
+        app.is_remote = true;
+        app.inline_interactive_state = Some(remote_model_picker_preview_state());
+
+        for _ in 0..2 {
+            rt.block_on(app.handle_remote_key(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                &mut remote,
+            ))
+            .expect("Ctrl+C should be handled in the remote path");
+        }
+
+        assert!(
+            app.inline_interactive_state.is_none(),
+            "Ctrl+C must close the picker preview"
+        );
+        assert!(
+            !app.should_quit,
+            "Ctrl+C over a picker preview must not quit the client"
+        );
+    });
+}
+
+#[test]
+fn test_local_model_picker_preview_ctrl_c_closes_picker_without_quitting() {
+    with_temp_jcode_home(|| {
+        let mut app = create_test_app();
+        app.inline_interactive_state = Some(remote_model_picker_preview_state());
+
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            .expect("Ctrl+C should be handled locally");
+
+        assert!(
+            app.inline_interactive_state.is_none(),
+            "Ctrl+C must close the picker preview"
+        );
+        assert!(
+            !app.should_quit,
+            "Ctrl+C over a picker preview must not quit the client"
+        );
+    });
+}

@@ -233,7 +233,7 @@ pub fn should_keep_waiting(successor_alive: bool, console_has_client: Option<boo
 /// shell), so it cannot be waited on with a `Child` handle. The state is
 /// therefore polled: the successor's PID, and the console's process list.
 pub fn wait_for_client_exit(target: &SupervisorTarget) -> SupervisorExit {
-    let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
+    let mut deadline = Instant::now() + SUPERVISOR_TIMEOUT;
     loop {
         let successor_alive = crate::platform::is_process_running(target.successor_pid);
         let console_has_client =
@@ -242,6 +242,15 @@ pub fn wait_for_client_exit(target: &SupervisorTarget) -> SupervisorExit {
             return SupervisorExit::ClientGone;
         }
         if Instant::now() >= deadline {
+            // Only give up when the console cannot be scanned. A client the
+            // console still shows must keep the pane held: the previous
+            // unconditional release woke the pane shell in the middle of a
+            // session (measured 2026-12-01: `supervisor finished (TimedOut);
+            // releasing the pane` 12 h after the handoff).
+            if console_has_client.is_some() {
+                deadline = Instant::now() + SUPERVISOR_TIMEOUT;
+                continue;
+            }
             return SupervisorExit::TimedOut;
         }
         std::thread::sleep(SUPERVISOR_POLL_INTERVAL);
