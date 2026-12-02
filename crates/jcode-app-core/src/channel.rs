@@ -403,7 +403,28 @@ impl MessageChannel for TelegramChannel {
                     }
                 }
                 Err(e) => {
-                    logging::error(&format!("Telegram poll error: {}", e));
+                    // MEASURED 2026-12-02: a leftover throwaway server kept
+                    // long-polling the same bot. Telegram answers every other
+                    // poller with `409 Conflict`, the reply loop logged one
+                    // identical line every 10s among hundreds of others, and
+                    // the owner's message was silently consumed by the other
+                    // process. Name that cause instead of repeating it as a
+                    // generic poll error.
+                    let text = e.to_string();
+                    if duplicate_poller_error(&text) {
+                        if !DUPLICATE_POLLER_WARNED.swap(
+                            true,
+                            std::sync::atomic::Ordering::Relaxed,
+                        ) {
+                            logging::warn(&format!(
+                                "telegram: another jcode process is polling this bot; \
+                                 inbound updates can be lost until it exits ({})",
+                                text
+                            ));
+                        }
+                    } else {
+                        logging::error(&format!("Telegram poll error: {}", text));
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 }
             }
@@ -898,6 +919,17 @@ Send any text to talk to the agent.
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
 
+/// True once this process has warned about a competing poller, so a conflict
+/// storm does not turn into a warning storm.
+static DUPLICATE_POLLER_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Telegram answers every competing long-poller with this text. The cause is a
+/// second process on the same bot, not a transient network failure.
+fn duplicate_poller_error(message: &str) -> bool {
+    message.contains("Conflict") && message.contains("getUpdates")
+}
+
 /// `/queue`: the scheduled items, capped so the message stays readable on a phone.
 fn telegram_queue_text(queue_json: &str) -> String {
     let items: Vec<serde_json::Value> = match serde_json::from_str(queue_json) {
@@ -1190,6 +1222,18 @@ mod tests {
         assert!(queue_reply.contains("nightly audit"), "{queue_reply}");
         assert!(queue_reply.contains("! 2026-12-03T01:00:00Z"), "{queue_reply}");
         assert!(queue_reply.contains("fallback text"), "{queue_reply}");
+    }
+
+    #[test]
+    fn duplicate_poller_error_names_only_the_conflict_case() {
+        // Measured on this host 2026-12-02: Telegram answers a second
+        // long-poller with exactly this text.
+        assert!(duplicate_poller_error(
+            "Telegram getUpdates error: Conflict: terminated by other getUpdates request; \
+             make sure that only one bot instance is running"
+        ));
+        assert!(!duplicate_poller_error("Telegram getUpdates error: timed out"));
+        assert!(!duplicate_poller_error("Conflict"));
     }
 
     /// The owner requires the telegram surface and ambient to stay independent
