@@ -924,7 +924,7 @@ jcode on this machine.
 Send any text to talk to the agent.
 /status - ambient loop, queue and session counts
 /queue - scheduled items
-/cwd - where the chat session runs; `/cwd <path>` moves it
+/cwd - where the chat session runs; `/cwd <path>` moves it and starts a new session there
 /help - this message
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
@@ -1141,6 +1141,17 @@ fn telegram_cwd_reply(
     }
 }
 
+/// A stored session keeps the directory it was created with, so moving the
+/// chat to another directory cannot move that session: it is dropped and the
+/// next message starts a new one where asked.
+fn cwd_moved_reply(reply: &str, had_session: bool) -> String {
+    if had_session {
+        format!("{reply}\nnext message starts a new session there")
+    } else {
+        reply.to_string()
+    }
+}
+
 /// `/cwd` and `/cwd <path>`: where the chat session runs, so a chat can be
 /// pointed at one project before work is sent into it.
 fn telegram_cwd_command(text: &str) -> String {
@@ -1156,7 +1167,12 @@ fn telegram_cwd_command(text: &str) -> String {
         std::path::Path::new(candidate).is_dir()
     });
     if let Some(dir) = persist {
+        let had_session = load_telegram_session().is_some();
         store_telegram_working_dir(&dir);
+        if had_session {
+            clear_telegram_session();
+            return cwd_moved_reply(&reply, true);
+        }
     }
     reply
 }
@@ -1367,6 +1383,16 @@ mod tests {
         assert_eq!(
             telegram_cwd_reply(Some("C:\\nope"), None, &never),
             ("no such directory: C:\\nope".to_string(), None)
+        );
+        // A moved directory drops the old session, so the reply has to say that
+        // the next message starts a new one.
+        assert_eq!(
+            cwd_moved_reply("session directory set to C:\\proj", false),
+            "session directory set to C:\\proj"
+        );
+        assert_eq!(
+            cwd_moved_reply("session directory set to C:\\proj", true),
+            "session directory set to C:\\proj\nnext message starts a new session there"
         );
     }
 
