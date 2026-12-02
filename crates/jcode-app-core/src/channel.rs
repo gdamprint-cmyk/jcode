@@ -402,6 +402,7 @@ impl MessageChannel for TelegramChannel {
                             Some("/queue") => Some(telegram_queue_text(&runner.queue_json().await)),
                             Some("/cwd") => Some(telegram_cwd_command(trimmed)),
                             Some("/new") => Some(telegram_new_session_command()),
+                            Some("/last") => Some(telegram_last_report_text()),
                             _ => None,
                         };
                         if let Some(reply) = reply {
@@ -983,6 +984,7 @@ Send any text to talk to the agent.
 /queue - scheduled items
 /cwd - where the chat session runs; `/cwd <path>` moves it and starts a new session there
 /new - forget this chat's session; the next message starts a fresh one
+/last - full text of the last ambient report
 /help - this message
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
@@ -1193,6 +1195,13 @@ fn clear_telegram_session() {
             path.display(),
             e
         )),
+    }
+}
+
+fn telegram_last_report_text() -> String {
+    match crate::notifications::last_report_text() {
+        Some(text) => text,
+        None => "No stored report yet: one arrives after the next ambient cycle.".to_string(),
     }
 }
 

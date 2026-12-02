@@ -334,6 +334,45 @@ fn macos_ghostty_activation_is_application_scoped() {
 }
 
 #[test]
+fn report_body_is_short_and_never_carries_the_transcript() {
+    let long_line = "word ".repeat(200);
+    let summary = format!(
+        "# Summary\n\n- Fixed the stale env read on daemon start\n- Verified the fix live\n---\n{long_line}"
+    );
+    let transcript = AmbientTranscript {
+        session_id: "test_report".to_string(),
+        started_at: chrono::Utc::now(),
+        ended_at: Some(chrono::Utc::now()),
+        status: crate::safety::TranscriptStatus::Complete,
+        provider: "claude".to_string(),
+        model: "claude-sonnet-4".to_string(),
+        actions: Vec::new(),
+        pending_permissions: 2,
+        summary: Some(summary),
+        compactions: 1,
+        memories_modified: 3,
+        conversation: Some("### User\n\nBegin cycle.\n\n### Assistant\n\nDone.\n".to_string()),
+    };
+
+    let body = format_cycle_body_report(&transcript);
+    // The whole point: the conversation never reaches a phone.
+    assert!(!body.contains("# Full Transcript"));
+    assert!(!body.contains("### User"));
+    assert!(!body.contains("Begin cycle"));
+    // Counts and the way to the full text are present.
+    assert!(body.contains("памяти 3"), "{body}");
+    assert!(body.contains("ждут ответа 2"), "{body}");
+    assert!(body.ends_with("Полный отчёт: /last"), "{body}");
+    // A phone screen, not an essay.
+    assert!(body.chars().count() <= 900, "report is {} chars", body.chars().count());
+    let points: Vec<&str> = body
+        .lines()
+        .filter(|line| line.starts_with("Fixed") || line.starts_with("Verified"))
+        .collect();
+    assert_eq!(points.len(), 2, "{body}");
+}
+
+#[test]
 fn macos_envelope_roundtrip_preserves_origin_metadata() {
     let envelope = MacosNotificationEnvelope {
         schema_version: MACOS_NOTIFICATION_SCHEMA_VERSION,

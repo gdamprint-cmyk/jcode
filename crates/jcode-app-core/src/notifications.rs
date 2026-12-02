@@ -6,6 +6,11 @@
 //! - Email (SMTP via lettre)
 //!
 //! All sends are fire-and-forget: errors are logged, never block.
+//!
+//! reference: the short report shape follows CodexClaw's daily summary (counts and
+//! recent items) and claude-code-telegram's `/verbose 0` (final response only);
+//! both READMEs read 2026-12-02. The full body keeps going to email and desktop and
+//! is stored for `/last` in a chat.
 
 use crate::config::{SafetyConfig, config};
 use crate::logging;
@@ -119,6 +124,12 @@ impl NotificationDispatcher {
     }
 
     /// Send a cycle summary notification (after ambient cycle completes).
+    ///
+    /// MEASURED 2026-12-02: message channels used to receive `detailed_body`,
+    /// which appends the WHOLE conversation transcript. On a phone that is a dump
+    /// of the ambient session, and the owner asked for crisp reports instead. The
+    /// full text still goes to the private channels (email, desktop) and is kept
+    /// on disk for `/last`, so nothing is lost.
     pub fn dispatch_cycle_summary(&self, transcript: &AmbientTranscript) {
         let title = format!(
             "Ambient cycle: {} memories, {} compactions",
@@ -126,6 +137,8 @@ impl NotificationDispatcher {
         );
         let safe_body = format_cycle_body_safe(transcript);
         let detailed_body = format_cycle_body_detailed(transcript);
+
+        store_last_report(&detailed_body);
 
         let priority = if transcript.pending_permissions > 0 {
             Priority::High
@@ -137,6 +150,7 @@ impl NotificationDispatcher {
             &title,
             &safe_body,
             &detailed_body,
+            &format_cycle_body_report(transcript),
             priority,
             Some(&transcript.session_id),
         );
@@ -159,10 +173,18 @@ impl NotificationDispatcher {
             .unwrap_or("jcode@localhost");
         let email_html = build_permission_email_html(action, description, request_id, reply_to);
 
+        // Message channels (Telegram, Discord, etc.) — a short structured report,
+        // never the transcript.
+        let short_body = format!(
+            "Требуется разрешение: {}\nответь `allow {id}` или `deny {id}`",
+            action,
+            id = request_id
+        );
         self.send_all_with_email_override(
             &title,
             &safe_body,
             &detailed_body,
+            &short_body,
             Priority::High,
             Some(request_id),
             Some(&email_html),
@@ -179,6 +201,7 @@ impl NotificationDispatcher {
         title: &str,
         safe_body: &str,
         detailed_body: &str,
+        channel_body: &str,
         priority: Priority,
         cycle_id: Option<&str>,
     ) {
@@ -186,6 +209,7 @@ impl NotificationDispatcher {
             title,
             safe_body,
             detailed_body,
+            channel_body,
             priority,
             cycle_id,
             None,
@@ -200,6 +224,7 @@ impl NotificationDispatcher {
         title: &str,
         safe_body: &str,
         detailed_body: &str,
+        channel_body: &str,
         priority: Priority,
         cycle_id: Option<&str>,
         email_html_override: Option<&str>,
@@ -275,8 +300,8 @@ impl NotificationDispatcher {
             });
         }
 
-        // Message channels (Telegram, Discord, etc.) — uses DETAILED body
-        let channel_text = format!("*{}*\n\n{}", title, detailed_body);
+        // Message channels (Telegram, Discord, etc.) — the short report only.
+        let channel_text = format!("*{}*\n\n{}", title, channel_body);
         self.channels.send_all(&channel_text);
     }
 }
@@ -1047,6 +1072,99 @@ pub async fn imap_reply_loop(config: SafetyConfig) {
 // ---------------------------------------------------------------------------
 // Formatting helpers
 // ---------------------------------------------------------------------------
+
+/// One screen for a phone: what happened, in at most five short lines, never the
+/// transcript. The full body still goes to email/desktop and is stored for `/last`.
+fn format_cycle_body_report(transcript: &AmbientTranscript) -> String {
+    const MAX_CHARS: usize = 800;
+    const MAX_POINTS: usize = 5;
+    const POINT_CHARS: usize = 140;
+
+    let mut lines = vec![format!("Статус: {:?}", transcript.status)];
+    let mut counts = format!(
+        "памяти {} · компакции {}",
+        transcript.memories_modified, transcript.compactions
+    );
+    if transcript.pending_permissions > 0 {
+        counts.push_str(&format!(" · ждут ответа {}", transcript.pending_permissions));
+    }
+    lines.push(counts);
+
+    if let Some(summary) = transcript.summary.as_deref() {
+        lines.extend(report_points(summary, MAX_POINTS, POINT_CHARS));
+    }
+
+    let mut text = lines.join("\n");
+    if text.chars().count() > MAX_CHARS {
+        text = clip_words(&text, MAX_CHARS);
+    }
+    text.push_str("\n\nПолный отчёт: /last");
+    text
+}
+
+/// Summary lines ready for a phone: no markdown markers, no separators, clipped.
+fn report_points(summary: &str, max_points: usize, max_chars: usize) -> Vec<String> {
+    let mut points = Vec::new();
+    for raw in summary.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.chars().all(|c| c == '-' || c == '=' || c == '*') {
+            continue;
+        }
+        let cleaned = line
+            .trim_start_matches(['#', '>'])
+            .trim_start_matches(|c: char| c == '-' || c == '*' || c == '.' || c == ')' || c.is_ascii_digit())
+            .trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        points.push(clip_words(cleaned, max_chars));
+        if points.len() == max_points {
+            break;
+        }
+    }
+    points
+}
+
+fn clip_words(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max_chars).collect();
+    if let Some(index) = clipped.rfind(' ') {
+        clipped.truncate(index);
+    }
+    clipped.push('…');
+    clipped
+}
+
+fn last_report_path() -> Option<std::path::PathBuf> {
+    crate::storage::jcode_dir()
+        .ok()
+        .map(|dir| dir.join("telegram").join("last-report.md"))
+}
+
+fn store_last_report(body: &str) {
+    let Some(path) = last_report_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        logging::warn(&format!("cannot create {}: {}", parent.display(), e));
+        return;
+    }
+    if let Err(e) = std::fs::write(&path, body) {
+        logging::warn(&format!("cannot store the cycle report: {}", e));
+    }
+}
+
+/// Full text of the most recent cycle report, for `/last` in a chat.
+pub fn last_report_text() -> Option<String> {
+    let path = last_report_path()?;
+    std::fs::read_to_string(path)
+        .ok()
+        .filter(|text| !text.trim().is_empty())
+}
 
 /// Sanitized body for potentially public channels (ntfy.sh).
 /// Only includes counts and status — no model-generated text.
