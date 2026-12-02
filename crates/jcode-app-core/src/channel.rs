@@ -1457,9 +1457,29 @@ fn clear_telegram_session() {
 
 fn telegram_last_report_text() -> String {
     match crate::notifications::last_report_text() {
-        Some(text) => text,
+        Some(text) => clip_last_report_for_chat(&text),
         None => "No stored report yet: one arrives after the next ambient cycle.".to_string(),
     }
+}
+
+/// How much of the stored report `/last` puts into the chat.
+///
+/// `crate::telegram::MAX_MESSAGE_CHARS` is 4096 and anything longer is split into
+/// several messages: MEASURED 2026-12-03, the stored report was 103 035
+/// characters, so an unpinned `/last` would arrive as ~25 bubbles, which is the
+/// very dump this surface exists to avoid. `/last` is an explicit request, so it
+/// answers with the head and names the file for the rest.
+const LAST_REPORT_CHAT_CHARS: usize = 3500;
+
+fn clip_last_report_for_chat(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= LAST_REPORT_CHAT_CHARS {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(LAST_REPORT_CHAT_CHARS).collect();
+    format!(
+        "{head}\n\n…обрезано: {total} символов всего, полный текст в ~/.jcode/telegram/last-report.md"
+    )
 }
 
 /// Last `limit` characters of a growing answer, so the live view follows the
@@ -1983,6 +2003,27 @@ mod tests {
         for text in ["stop", "/stops", "/status", "/use 2", "останови"] {
             assert!(!is_stop_command(text), "{text:?} must not stop a turn");
         }
+    }
+
+    /// `/last` must answer in ONE chat message. The stored report on this host was
+    /// 103 035 characters (measured 2026-12-03), and `send_message` splits anything
+    /// over 4096 into extra messages, so an uncapped `/last` would arrive as ~25
+    /// bubbles — the dump this surface exists to avoid.
+    #[test]
+    fn last_report_request_answers_one_message_and_names_the_file() {
+        let short = "# Summary\n\nall done";
+        assert_eq!(clip_last_report_for_chat(short), short);
+
+        let long = "я".repeat(10_000);
+        let out = clip_last_report_for_chat(&long);
+        assert!(
+            out.chars().count() <= LAST_REPORT_CHAT_CHARS + 120,
+            "one message worth of report, got {} chars",
+            out.chars().count()
+        );
+        assert!(out.starts_with("яяя"), "the head is what a reader wants first");
+        assert!(out.contains("10000 символов всего"), "{out}");
+        assert!(out.contains("last-report.md"), "{out}");
     }
 
     /// MEASURED 2026-12-02: before this, `/status` was forwarded to the agent as a
