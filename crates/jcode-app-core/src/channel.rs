@@ -365,7 +365,14 @@ impl TelegramChannel {
     /// update for the main loop; it only raises the flag and remembers which
     /// update it used.
     async fn consume_stop_command(&self, offset: Option<i64>) -> bool {
-        let updates = match crate::telegram::get_updates(&self.client, &self.token, offset, 0).await {
+        // Without a poll position there is nothing to compare against: the API
+        // would return every unconfirmed update, including a `/stop` from hours
+        // ago, and the first turn after a restart would cancel itself. Better to
+        // miss a stop than to kill a turn nobody asked to stop.
+        let Some(offset) = offset else {
+            return false;
+        };
+        let updates = match crate::telegram::get_updates(&self.client, &self.token, Some(offset), 0).await {
             Ok(updates) => updates,
             Err(e) => {
                 logging::debug(&format!("telegram: /stop probe failed: {}", e));
