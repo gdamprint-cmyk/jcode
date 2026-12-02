@@ -346,6 +346,7 @@ impl MessageChannel for TelegramChannel {
                             }
                             Some("/queue") => Some(telegram_queue_text(&runner.queue_json().await)),
                             Some("/cwd") => Some(telegram_cwd_command(trimmed)),
+                            Some("/new") => Some(telegram_new_session_command()),
                             _ => None,
                         };
                         if let Some(reply) = reply {
@@ -926,6 +927,7 @@ Send any text to talk to the agent.
 /status - ambient loop, queue and session counts
 /queue - scheduled items
 /cwd - where the chat session runs; `/cwd <path>` moves it and starts a new session there
+/new - forget this chat's session; the next message starts a fresh one
 /help - this message
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
@@ -1169,6 +1171,29 @@ fn telegram_cwd_reply(
     }
 }
 
+/// `/new`: drop the stored session so the next message starts a fresh one in
+/// the current directory. The reply says where that session will run, because
+/// "new session" alone does not tell a phone user which project it means.
+fn telegram_new_session_reply(had_session: bool, dir: Option<&str>) -> String {
+    let dir = dir.unwrap_or("the server directory");
+    format!(
+        "{}\nnext message starts a new session in {dir}",
+        if had_session {
+            "session forgotten"
+        } else {
+            "no stored session to forget"
+        }
+    )
+}
+
+fn telegram_new_session_command() -> String {
+    let had_session = load_telegram_session().is_some();
+    if had_session {
+        clear_telegram_session();
+    }
+    telegram_new_session_reply(had_session, telegram_working_dir().as_deref())
+}
+
 /// A stored session keeps the directory it was created with, so moving the
 /// chat to another directory cannot move that session: it is dropped and the
 /// next message starts a new one where asked.
@@ -1350,6 +1375,8 @@ mod tests {
         assert!(TELEGRAM_HELP.contains("Send any text to talk to the agent"));
         assert!(TELEGRAM_HELP.contains("/status"));
         assert!(TELEGRAM_HELP.contains("/queue"));
+        assert!(TELEGRAM_HELP.contains("/cwd"));
+        assert!(TELEGRAM_HELP.contains("/new"));
 
         let status_reply = telegram_status_text(status, None, None);
         assert!(status_reply.contains("jcode: idle"), "{status_reply}");
@@ -1384,6 +1411,18 @@ mod tests {
         assert!(queue_reply.contains("nightly audit"), "{queue_reply}");
         assert!(queue_reply.contains("! 2026-12-03T01:00:00Z"), "{queue_reply}");
         assert!(queue_reply.contains("fallback text"), "{queue_reply}");
+    }
+
+    #[test]
+    fn new_session_reply_states_the_directory() {
+        assert_eq!(
+            telegram_new_session_reply(true, Some("C:\\proj")),
+            "session forgotten\nnext message starts a new session in C:\\proj"
+        );
+        assert_eq!(
+            telegram_new_session_reply(false, None),
+            "no stored session to forget\nnext message starts a new session in the server directory"
+        );
     }
 
     #[test]
