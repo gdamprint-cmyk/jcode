@@ -208,6 +208,23 @@ impl Client {
             .await
     }
 
+    /// Interrupt the turn this connection is running.
+    ///
+    /// The server applies a cancel to the processing task of the connection that
+    /// sent it (`server/client_lifecycle.rs:859`), so the caller must be the same
+    /// `Client` that sent the message. A connection that owns no turn only arms
+    /// the session's cancel handle (issued #428 path), which is why this is not
+    /// the way to stop someone else's turn.
+    pub async fn cancel(&mut self) -> Result<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let request = Request::Cancel { id };
+        let json = serde_json::to_string(&request)? + "\n";
+        self.writer.write_all(json.as_bytes()).await?;
+        Ok(id)
+    }
+
     pub async fn resume_session_with_options(
         &mut self,
         session_id: &str,

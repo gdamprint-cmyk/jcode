@@ -3,6 +3,7 @@ use crate::config::SafetyConfig;
 use crate::logging;
 use async_trait::async_trait;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 #[async_trait]
 pub trait MessageChannel: Send + Sync {
@@ -160,6 +161,19 @@ pub struct TelegramChannel {
     chat_id: String,
     reply_enabled: bool,
     client: reqwest::Client,
+    /// `/stop` typed while a turn is in flight.
+    ///
+    /// The reply loop cannot poll updates while it awaits the turn, so the turn's
+    /// own progress loop looks for the command between edits and raises this
+    /// flag. It is cleared before every turn, so a stop can never hit the next
+    /// one.
+    stop_requested: Arc<AtomicBool>,
+    /// Highest `update_id` that already interrupted a turn.
+    ///
+    /// The main poll loop reads the same update after the turn is over; without
+    /// this it would answer a `/stop` that already worked as if nothing had
+    /// happened.
+    stop_handled_upto: Arc<AtomicI64>,
 }
 
 impl TelegramChannel {
@@ -169,6 +183,8 @@ impl TelegramChannel {
             chat_id,
             reply_enabled,
             client: crate::provider::shared_http_client(),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            stop_handled_upto: Arc::new(AtomicI64::new(-1)),
         }
     }
 
@@ -226,13 +242,29 @@ impl TelegramChannel {
         client: &mut crate::server::Client,
         text: &str,
         progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+        stop: Option<Arc<AtomicBool>>,
     ) -> anyhow::Result<String> {
         use crate::protocol::ServerEvent;
 
         let request_id = client.send_message(text).await?;
         let mut answer = String::new();
         let idle = std::time::Duration::from_secs(180);
+        let mut cancel_sent = false;
         loop {
+            // `/stop` is checked between events rather than by dropping the read:
+            // `Client::read_event` reads a line into a local buffer, so cancelling
+            // it mid-frame would lose the first half of the next event and break
+            // the stream for the rest of the connection.
+            if !cancel_sent
+                && let Some(stop) = &stop
+                && stop.load(Ordering::Relaxed)
+            {
+                match client.cancel().await {
+                    Ok(_) => logging::info("telegram: /stop sent to the running turn"),
+                    Err(e) => logging::warn(&format!("telegram: cancel request failed: {}", e)),
+                }
+                cancel_sent = true;
+            }
             match tokio::time::timeout(idle, client.read_event()).await {
                 Ok(Ok(ServerEvent::TextDelta { text })) => {
                     answer.push_str(&text);
@@ -287,6 +319,7 @@ impl TelegramChannel {
         &self,
         text: &str,
         progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+        stop: Option<Arc<AtomicBool>>,
     ) -> anyhow::Result<String> {
         let target = load_telegram_session();
         let mut client = crate::server::Client::connect().await?;
@@ -301,9 +334,9 @@ impl TelegramChannel {
             clear_telegram_session();
             let mut fresh = crate::server::Client::connect().await?;
             Self::attach(&mut fresh, None).await?;
-            return Self::run_turn(&mut fresh, text, progress).await;
+            return Self::run_turn(&mut fresh, text, progress, stop).await;
         }
-        match Self::run_turn(&mut client, text, progress.clone()).await {
+        match Self::run_turn(&mut client, text, progress.clone(), stop.clone()).await {
             Ok(answer) => Ok(answer),
             // MEASURED 2026-12-02: the live delivery check hit this after a landing
             // interrupted a turn in the stored session. Without recovery the chat
@@ -316,10 +349,51 @@ impl TelegramChannel {
                 clear_telegram_session();
                 let mut fresh = crate::server::Client::connect().await?;
                 Self::attach(&mut fresh, None).await?;
-                Self::run_turn(&mut fresh, text, progress).await
+                Self::run_turn(&mut fresh, text, progress, stop).await
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Look for a `/stop` typed while this chat's turn is still running.
+    ///
+    /// reference: Telegram Bot API, https://core.telegram.org/bots/api#getupdates
+    /// (fetched 2026-12-03): `timeout` defaults to 0 ("short polling"), and "an
+    /// update is considered confirmed as soon as getUpdates is called with an
+    /// offset higher than its update_id". This probe passes the reply loop's own
+    /// offset and never advances it, so it confirms nothing and leaves every
+    /// update for the main loop; it only raises the flag and remembers which
+    /// update it used.
+    async fn consume_stop_command(&self, offset: Option<i64>) -> bool {
+        let updates = match crate::telegram::get_updates(&self.client, &self.token, offset, 0).await {
+            Ok(updates) => updates,
+            Err(e) => {
+                logging::debug(&format!("telegram: /stop probe failed: {}", e));
+                return false;
+            }
+        };
+        for update in updates {
+            let Some(message) = update.message else {
+                continue;
+            };
+            if message.chat.id.to_string() != self.chat_id {
+                continue;
+            }
+            let Some(text) = message.text else {
+                continue;
+            };
+            if !is_stop_command(text.trim()) {
+                continue;
+            }
+            if update.update_id <= self.stop_handled_upto.load(Ordering::Relaxed) {
+                continue;
+            }
+            self.stop_handled_upto
+                .store(update.update_id, Ordering::Relaxed);
+            self.stop_requested.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     /// Deliver a turn while the phone watches it: one message appears after a few
@@ -329,7 +403,11 @@ impl TelegramChannel {
     /// The edit carries plain text on purpose (see
     /// `crate::telegram::edit_message_text`): a half-written markdown answer is
     /// rejected by Telegram as unparseable, so the live view never uses it.
-    async fn deliver_with_progress(&self, text: &str) -> anyhow::Result<String> {
+    async fn deliver_with_progress(
+        &self,
+        text: &str,
+        offset: Option<i64>,
+    ) -> anyhow::Result<String> {
         let progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let started = std::time::Instant::now();
         // The owner chooses how much the chat shows: `0` keeps the typing status
@@ -338,7 +416,10 @@ impl TelegramChannel {
         let tail_chars = if verbose >= 2 { 1800 } else { 900 };
         let mut preview_id: i64 = 0;
         let mut last_sent = String::new();
-        let turn = self.deliver_to_session(text, Some(progress.clone()));
+        // A stop meant for a previous turn must never reach this one.
+        self.stop_requested.store(false, Ordering::Relaxed);
+        let stop = Some(Arc::clone(&self.stop_requested));
+        let turn = self.deliver_to_session(text, Some(progress.clone()), stop);
         tokio::pin!(turn);
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(2500));
         loop {
@@ -358,6 +439,13 @@ impl TelegramChannel {
                     return result;
                 }
                 _ = ticker.tick() => {
+                    // This loop is the only place that can still read Telegram while
+                    // the turn runs: `deliver_to_session` owns the reply loop's task
+                    // until it returns. Poll from the SAME offset the reply loop
+                    // holds, so nothing is confirmed twice.
+                    if self.consume_stop_command(offset).await {
+                        logging::info("telegram: /stop received while a turn was running");
+                    }
                     let _ = crate::telegram::send_chat_action(
                         &self.client,
                         &self.token,
@@ -505,6 +593,16 @@ impl MessageChannel for TelegramChannel {
                             continue;
                         }
 
+                        // A `/stop` that already interrupted a turn is still
+                        // unconfirmed (the in-turn probe never advances the
+                        // offset), so it comes back here. Answering it again would
+                        // report a stop as if nothing had happened.
+                        if is_stop_command(trimmed)
+                            && update.update_id <= self.stop_handled_upto.load(Ordering::Relaxed)
+                        {
+                            continue;
+                        }
+
                         // Commands are answered here. MEASURED 2026-12-02: without
                         // this, `/status` was injected into the ambient session as a
                         // prompt and the bot answered with a "message sent" ack, so a
@@ -533,6 +631,11 @@ impl MessageChannel for TelegramChannel {
                             Some("/sessions") => Some(telegram_sessions_reply()),
                             Some("/use") => Some(telegram_use_reply(trimmed)),
                             Some("/verbose") => Some(telegram_verbose_command(trimmed)),
+                            Some("/stop") => Some(
+                                "Активного хода нет: останавливать нечего.\n\
+                                 `/stop` во время работы прерывает текущий ход."
+                                    .to_string(),
+                            ),
                             _ => None,
                         };
                         if let Some(reply) = reply {
@@ -573,7 +676,7 @@ impl MessageChannel for TelegramChannel {
                             // `runner.inject_message(trimmed, "telegram")`, which pushes the
                             // text into the ambient cycle. The owner requires telegram and
                             // ambient to stay independent, so the text goes to a session.
-                            match self.deliver_with_progress(trimmed).await {
+                            match self.deliver_with_progress(trimmed, offset).await {
                                 Ok(answer) if !answer.trim().is_empty() => {
                                     logging::info(&format!(
                                         "telegram message delivered to session reply_chars={}",
@@ -1117,10 +1220,24 @@ Send any text to talk to the agent.
 /sessions - recent sessions on this machine, newest first
 /use <n|name> - bind this chat to one of them
 /verbose 0|1|2 - how much to show while a turn runs (0 quiet, 1 tail, 2 long tail)
+/stop - interrupt the turn this chat is running
 /last - full text of the last ambient report
 /help - this message
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
+
+/// `/stop` in the forms a phone keyboard produces.
+///
+/// In a group a client rewrites the command as `/stop@bot_name`, so a literal
+/// comparison would ignore the one place where stopping matters most.
+fn is_stop_command(text: &str) -> bool {
+    let word = text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    word == "/stop" || word.starts_with("/stop@")
+}
 
 /// The server refuses a second concurrent turn in one session with exactly this
 /// text, measured 2026-12-02 by the live delivery check after a landing
@@ -1849,6 +1966,18 @@ mod tests {
             .any(|c| c.name() == "telegram"));
     }
 
+    /// `/stop` must be recognized in every form a phone client produces, and
+    /// nothing else may stop a running turn.
+    #[test]
+    fn stop_command_is_recognized_with_and_without_a_bot_suffix() {
+        for text in ["/stop", "  /STOP ", "/stop@jcode_bot", "/stop extra words"] {
+            assert!(is_stop_command(text.trim()), "{text:?} must stop a turn");
+        }
+        for text in ["stop", "/stops", "/status", "/use 2", "останови"] {
+            assert!(!is_stop_command(text), "{text:?} must not stop a turn");
+        }
+    }
+
     /// MEASURED 2026-12-02: before this, `/status` was forwarded to the agent as a
     /// prompt and the bot answered "message sent", so a command looked handled and
     /// was not. These cases pin what the bot answers itself.
@@ -1863,6 +1992,7 @@ mod tests {
         assert!(TELEGRAM_HELP.contains("/queue"));
         assert!(TELEGRAM_HELP.contains("/cwd"));
         assert!(TELEGRAM_HELP.contains("/new"));
+        assert!(TELEGRAM_HELP.contains("/stop"));
 
         let status_reply = telegram_status_text(status, None, None);
         assert!(status_reply.contains("jcode: idle"), "{status_reply}");
@@ -2027,7 +2157,7 @@ mod tests {
     async fn test_telegram_delivery_live() {
         let channel = TelegramChannel::new(String::new(), String::new(), false);
         let answer = channel
-            .deliver_to_session("Reply with the single word: pong", None)
+            .deliver_to_session("Reply with the single word: pong", None, None)
             .await
             .expect("session delivery");
         assert!(!answer.trim().is_empty(), "session answered nothing");
@@ -2171,7 +2301,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
         let answer = channel
-            .deliver_to_session("Reply with the single word: pong", None)
+            .deliver_to_session("Reply with the single word: pong", None, None)
             .await
             .expect("delivery must recover from a busy stored session");
         assert!(
