@@ -229,6 +229,17 @@ impl MessageChannel for TelegramChannel {
                             continue;
                         }
 
+                        // Commands are answered here. MEASURED 2026-12-02: without
+                        // this, `/status` was injected into the ambient session as a
+                        // prompt and the bot answered with a "message sent" ack, so a
+                        // command looked like it worked and did nothing.
+                        if let Some(reply) = telegram_command_reply(trimmed, &runner.status_json().await)
+                        {
+                            logging::info(&format!("telegram command answered: {}", trimmed));
+                            let _ = self.send(&reply).await;
+                            continue;
+                        }
+
                         if let Some(req_id) = crate::notifications::extract_permission_id(trimmed) {
                             let (approved, message) =
                                 crate::notifications::parse_permission_reply(trimmed);
@@ -750,6 +761,71 @@ impl MessageChannel for JadeRelayChannel {
     }
 }
 
+// reference: Telegram Bot API, https://core.telegram.org/bots/api (getUpdates offset/limit
+// semantics, MessageEntity type "bot_command", setMyCommands), read 2026-12-02. Command
+// detection here is a prefix match on the known set, not entity parsing: getUpdates long
+// polling is already the path this loop uses, and an entity offset adds nothing for a bot
+// whose only chat is the owner's own.
+
+/// Text the bot answers by itself instead of forwarding it to the agent.
+const TELEGRAM_HELP: &str = "\
+jcode on this machine.
+
+Send any text to talk to the agent.
+/status - ambient loop, queue and session counts
+/help - this message
+
+Answer a permission request with `allow <id>` or `deny <id>`.";
+
+/// Returns Some(reply) for a known command. Anything else returns None and keeps
+/// its old meaning: text goes to the agent, `allow <id>` answers a permission.
+fn telegram_command_reply(text: &str, status_json: &str) -> Option<String> {
+    let command = text.split_whitespace().next()?.to_ascii_lowercase();
+    match command.as_str() {
+        "/start" | "/help" => Some(TELEGRAM_HELP.to_string()),
+        "/status" => Some(telegram_status_text(status_json)),
+        _ => None,
+    }
+}
+
+/// One screen of runtime state, not raw JSON: a phone chat is not a debug socket.
+fn telegram_status_text(status_json: &str) -> String {
+    let value: serde_json::Value = match serde_json::from_str(status_json) {
+        Ok(value) => value,
+        Err(_) => return "status unavailable".to_string(),
+    };
+    let status = value
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let loop_running = value
+        .get("loop_running")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let count = |key: &str| value.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+
+    let overdue = count("overdue_queue_count");
+    let mut text = format!(
+        "jcode: {status} · loop {}\nqueue {}{} · sessions {}",
+        if loop_running { "running" } else { "stopped" },
+        count("queue_count"),
+        if overdue > 0 {
+            format!(" ({overdue} overdue)")
+        } else {
+            String::new()
+        },
+        count("active_user_sessions")
+    );
+    if let Some(preview) = value.get("next_queue_preview").and_then(|v| v.as_str()) {
+        let due = value
+            .get("next_queue_due")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-");
+        text.push_str(&format!("\nnext: {} at {}", preview, due));
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,6 +957,41 @@ mod tests {
             .send_enabled()
             .iter()
             .any(|c| c.name() == "telegram"));
+    }
+
+    /// MEASURED 2026-12-02: before this, `/status` was forwarded to the agent as a
+    /// prompt and the bot answered "message sent", so a command looked handled and
+    /// was not. These cases pin which text is answered locally and which keeps its
+    /// old meaning.
+    #[test]
+    fn test_telegram_command_reply() {
+        let status = r#"{"status":"idle","loop_running":true,"queue_count":2,
+            "overdue_queue_count":1,"active_user_sessions":3,
+            "next_queue_preview":"nightly audit","next_queue_due":"2026-12-03T01:00:00Z"}"#;
+
+        let help = telegram_command_reply("/help", status).expect("/help answered");
+        assert!(help.contains("Send any text to talk to the agent"));
+        assert!(telegram_command_reply("/start", status).is_some());
+
+        let status_reply = telegram_command_reply("/status", status).expect("/status answered");
+        assert!(status_reply.contains("jcode: idle"), "{status_reply}");
+        assert!(status_reply.contains("queue 2 (1 overdue)"), "{status_reply}");
+        assert!(status_reply.contains("sessions 3"), "{status_reply}");
+        assert!(status_reply.contains("nightly audit"), "{status_reply}");
+
+        // Case-insensitive, and extra arguments do not break it.
+        assert!(telegram_command_reply("/STATUS now", status).is_some());
+
+        // Malformed status JSON must not panic.
+        assert_eq!(
+            telegram_command_reply("/status", "not json").as_deref(),
+            Some("status unavailable")
+        );
+
+        // Everything else keeps going to the agent, including permission replies.
+        assert!(telegram_command_reply("hello", status).is_none());
+        assert!(telegram_command_reply("allow req-7", status).is_none());
+        assert!(telegram_command_reply("/goal", status).is_none());
     }
 
     /// Live end-to-end test against the real Jade relay. Ignored by default;
