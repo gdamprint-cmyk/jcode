@@ -3,6 +3,11 @@ use serde::{Deserialize, Serialize};
 
 const API_BASE: &str = "https://api.telegram.org/bot";
 
+/// Bot API limit for `text` in sendMessage. Measured live on this host
+/// 2026-12-02 13:40:37: a longer notification failed with
+/// `400 Bad Request: Bad Request: text is too long` and was simply lost.
+const MAX_MESSAGE_CHARS: usize = 4096;
+
 #[derive(Debug, Deserialize)]
 struct TelegramResponse<T> {
     ok: bool,
@@ -35,7 +40,8 @@ pub struct Chat {
 struct MessageRequest<'a> {
     chat_id: &'a str,
     disable_web_page_preview: bool,
-    parse_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parse_mode: Option<&'static str>,
     text: &'a str,
 }
 
@@ -52,13 +58,51 @@ fn message_request(
     url: &str,
     chat_id: &str,
     text: &str,
+    markdown: bool,
 ) -> reqwest::RequestBuilder {
     client.post(url).json(&MessageRequest {
         chat_id,
         disable_web_page_preview: true,
-        parse_mode: "Markdown",
+        parse_mode: markdown.then_some("Markdown"),
         text,
     })
+}
+
+/// Split a notification into Bot-API-sized pieces.
+///
+/// A chunk boundary can cut Markdown markup in half, so split pieces are sent
+/// without `parse_mode`; only a message that fits keeps its formatting.
+fn split_message(text: &str) -> Vec<&str> {
+    if text.chars().count() <= MAX_MESSAGE_CHARS {
+        return vec![text];
+    }
+
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.chars().count() <= MAX_MESSAGE_CHARS {
+            parts.push(rest);
+            break;
+        }
+        let mut end = rest.len();
+        let mut seen = 0usize;
+        for (idx, _) in rest.char_indices() {
+            if seen == MAX_MESSAGE_CHARS {
+                end = idx;
+                break;
+            }
+            seen += 1;
+        }
+        // Prefer breaking at a line end when one is close to the limit.
+        if let Some(newline) = rest[..end].rfind('\n')
+            && end - newline <= 200
+        {
+            end = newline + 1;
+        }
+        parts.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    parts
 }
 
 fn updates_request(
@@ -84,17 +128,23 @@ pub async fn send_message(
     text: &str,
 ) -> anyhow::Result<()> {
     let url = format!("{}{}/sendMessage", API_BASE, bot_token);
-    let resp = message_request(client, &url, chat_id, text).send().await?;
+    let parts = split_message(text);
+    let markdown = parts.len() == 1;
+    for part in &parts {
+        let resp = message_request(client, &url, chat_id, part, markdown)
+            .send()
+            .await?;
 
-    let status = resp.status();
-    let body: TelegramResponse<serde_json::Value> = resp.json().await?;
+        let status = resp.status();
+        let body: TelegramResponse<serde_json::Value> = resp.json().await?;
 
-    if !body.ok {
-        anyhow::bail!(
-            "Telegram API error ({}): {}",
-            status,
-            body.description.unwrap_or_default()
-        );
+        if !body.ok {
+            anyhow::bail!(
+                "Telegram API error ({}): {}",
+                status,
+                body.description.unwrap_or_default()
+            );
+        }
     }
 
     logging::info("Telegram notification sent");
@@ -142,7 +192,7 @@ mod tests {
                 "disable_web_page_preview": true
             }))
             .unwrap();
-            let builder = message_request(&client, "http://127.0.0.1/unused", &chat, &text);
+            let builder = message_request(&client, "http://127.0.0.1/unused", &chat, &text, true);
             drop(chat);
             drop(text);
             let request = builder.build().unwrap();
@@ -181,6 +231,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// MEASURED 2026-12-02: a notification longer than the Bot API limit was
+    /// rejected with 400 "text is too long" and lost. Short text must stay a single
+    /// Markdown message; long text must be split without losing a character.
+    #[test]
+    fn split_message_keeps_short_text_whole_and_caps_long_text() {
+        assert_eq!(split_message(""), vec![""]);
+        let short = "line\n\"quoted\" café 🦀";
+        assert_eq!(split_message(short), vec![short]);
+
+        let long = "🦀".repeat(MAX_MESSAGE_CHARS * 3 + 7);
+        let parts = split_message(&long);
+        assert!(parts.len() >= 3, "{} parts", parts.len());
+        assert!(parts
+            .iter()
+            .all(|part| part.chars().count() <= MAX_MESSAGE_CHARS));
+        assert_eq!(parts.concat(), long);
+    }
+
+    #[test]
+    fn split_message_prefers_a_nearby_line_break() {
+        let mut text = String::new();
+        while text.chars().count() < MAX_MESSAGE_CHARS - 50 {
+            text.push_str("line\n");
+        }
+        text.push_str(&"x".repeat(500));
+
+        let parts = split_message(&text);
+        assert!(parts.len() >= 2);
+        assert!(
+            parts[0].ends_with('\n'),
+            "first chunk should end on a line break"
+        );
+        assert_eq!(parts.concat(), text);
     }
 
     #[test]
