@@ -185,7 +185,7 @@ impl TelegramChannel {
 
         let working_dir = telegram_working_dir();
         client
-            .subscribe_with_info(working_dir, None, target, false, false)
+            .subscribe_with_info(working_dir.clone(), None, target, false, false)
             .await?;
 
         let attach_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -197,6 +197,16 @@ impl TelegramChannel {
             match tokio::time::timeout(remaining, client.read_event()).await {
                 Ok(Ok(ServerEvent::SessionId { session_id })) => {
                     store_telegram_session(&session_id);
+                    // MEASURED 2026-12-02: an inbound that attaches and then has its
+                    // turn interrupted by a landing never reaches the completion log
+                    // line, so the only trace left was a session file mtime. The
+                    // attach itself is the proof that the message left the ambient
+                    // path, so it gets a line of its own.
+                    logging::info(&format!(
+                        "telegram: attached to session {} working_dir={}",
+                        session_id,
+                        working_dir.as_deref().unwrap_or("server-default")
+                    ));
                     return Ok(());
                 }
                 Ok(Ok(ServerEvent::Error { message, .. })) => anyhow::bail!(message),
