@@ -129,6 +129,20 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             temp_idle_timeout_secs,
             server_name,
         }) => {
+            // MEASURED 2026-12-02: a handoff-started daemon inherits the parent
+            // environment block, and `setx` never touches a running process, so
+            // the server read JCODE_TELEGRAM_REPLY_ENABLED=false while both
+            // config.toml and HKCU\Environment said true: inbound replies were
+            // silently off after a landing. Refresh the persisted user
+            // environment before anything reads the config.
+            let refreshed = crate::env::refresh_persisted_user_env("JCODE_");
+            if !refreshed.is_empty() {
+                crate::logging::info(&format!(
+                    "serve: refreshed persisted env keys: {}",
+                    refreshed.join(",")
+                ));
+                crate::config::invalidate_config_cache();
+            }
             let serve_start = Instant::now();
             crate::env::set_var("JCODE_NON_INTERACTIVE", "1");
             if temporary_server {
