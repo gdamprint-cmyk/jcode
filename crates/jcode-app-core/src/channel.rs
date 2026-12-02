@@ -309,6 +309,7 @@ impl MessageChannel for TelegramChannel {
                         };
 
                         if msg.chat.id.to_string() != self.chat_id {
+                            warn_once_for_foreign_sender(&msg.chat.id.to_string(), &self.chat_id);
                             continue;
                         }
 
@@ -929,6 +930,33 @@ Send any text to talk to the agent.
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
 
+/// A message from another chat is dropped on purpose, but a silent drop is
+/// invisible: a message that "never arrived" then leaves no trace in the log.
+fn telegram_foreign_sender_warning(chat_id: &str, expected: &str) -> String {
+    format!(
+        "telegram: ignored a message from chat {chat_id}; this channel is bound to chat {expected}"
+    )
+}
+
+/// Warn once per foreign sender, capped, so a stranger cannot flood the log.
+fn warn_once_for_foreign_sender(chat_id: &str, expected: &str) {
+    const MAX_TRACKED: usize = 8;
+    let should_warn = match FOREIGN_SENDERS_WARNED.lock() {
+        Ok(mut guard) => {
+            let seen = guard.get_or_insert_with(std::collections::HashSet::new);
+            seen.len() < MAX_TRACKED && seen.insert(chat_id.to_string())
+        }
+        // A poisoned lock must not silence the warning.
+        Err(_) => true,
+    };
+    if should_warn {
+        logging::warn(&telegram_foreign_sender_warning(chat_id, expected));
+    }
+}
+
+static FOREIGN_SENDERS_WARNED: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
 /// True once this process has warned about a competing poller, so a conflict
 /// storm does not turn into a warning storm.
 static DUPLICATE_POLLER_WARNED: std::sync::atomic::AtomicBool =
@@ -1356,6 +1384,14 @@ mod tests {
         assert!(queue_reply.contains("nightly audit"), "{queue_reply}");
         assert!(queue_reply.contains("! 2026-12-03T01:00:00Z"), "{queue_reply}");
         assert!(queue_reply.contains("fallback text"), "{queue_reply}");
+    }
+
+    #[test]
+    fn foreign_sender_warning_names_both_chats() {
+        let text = telegram_foreign_sender_warning("999", "110866594");
+        assert!(text.contains("chat 999"), "{text}");
+        assert!(text.contains("bound to chat 110866594"), "{text}");
+        assert!(text.starts_with("telegram: ignored"), "{text}");
     }
 
     #[test]
