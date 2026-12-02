@@ -705,11 +705,55 @@ async fn inspect_reload_wait_status_reports_ready_when_socket_is_live_with_a_dea
     }
 }
 
-/// Negative control for the above: the same dead-pid `Starting` marker with NO
-/// live socket must still report `Failed`. Otherwise the fix would turn every
-/// failed reload into a false success.
+/// Negative control for the above: a dead-pid `Starting` marker with NO live
+/// socket must still report `Failed` once the marker has outlived the Windows
+/// handoff grace. Otherwise waiting out the handoff would turn every failed
+/// reload into a false success. The marker is dated an hour back so it is stale
+/// on every platform.
 #[tokio::test]
 async fn inspect_reload_wait_status_still_fails_for_dead_marker_pid_without_a_socket() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let prev_runtime = std::env::var_os("JCODE_RUNTIME_DIR");
+    crate::env::set_var("JCODE_RUNTIME_DIR", temp.path());
+
+    let dead_pid = spawn_and_reap_dead_pid();
+    ReloadState {
+        request_id: "test-request".to_string(),
+        hash: "test-hash".to_string(),
+        phase: ReloadPhase::Starting,
+        pid: dead_pid,
+        timestamp: (chrono::Utc::now() - chrono::TimeDelta::try_hours(1).unwrap()).to_rfc3339(),
+        detail: None,
+    }
+    .write();
+
+    let status = inspect_reload_wait_status(
+        &temp.path().join("missing.sock"),
+        Duration::from_secs(3600),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(&status, ReloadWaitStatus::Failed(detail) if detail.as_deref().is_some_and(|d| d.contains("exited before becoming ready"))),
+        "without a live socket the dead reload pid must still be a failure, got {status:?}"
+    );
+
+    clear_reload_marker();
+    if let Some(prev_runtime) = prev_runtime {
+        crate::env::set_var("JCODE_RUNTIME_DIR", prev_runtime);
+    } else {
+        crate::env::remove_var("JCODE_RUNTIME_DIR");
+    }
+}
+
+/// Windows handoff grace: a FRESH marker whose pid is already dead and whose
+/// socket is not up yet is the normal `spawn` + `exit` transition, not a failed
+/// reload. Measured 2026-12-02 11:50:45: reporting `Failed` here made six
+/// successor clients exit and cost a herdr pane.
+#[cfg(windows)]
+#[tokio::test]
+async fn inspect_reload_wait_status_waits_through_the_windows_dead_pid_gap() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
     let prev_runtime = std::env::var_os("JCODE_RUNTIME_DIR");
@@ -728,13 +772,14 @@ async fn inspect_reload_wait_status_still_fails_for_dead_marker_pid_without_a_so
 
     let status = inspect_reload_wait_status(
         &temp.path().join("missing.sock"),
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         None,
     )
     .await;
-    assert!(
-        matches!(&status, ReloadWaitStatus::Failed(detail) if detail.as_deref().is_some_and(|d| d.contains("exited before becoming ready"))),
-        "without a live socket the dead reload pid must still be a failure, got {status:?}"
+    assert_eq!(
+        status,
+        ReloadWaitStatus::Waiting { pid: None },
+        "the replacement gets a new pid on Windows, so a fresh dead pid must not fail the wait"
     );
 
     clear_reload_marker();
@@ -814,13 +859,16 @@ async fn inspect_reload_wait_status_reports_failed_when_reload_pid_is_dead() {
         hash: "test-hash".to_string(),
         phase: ReloadPhase::Starting,
         pid: dead_pid,
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        // Stale marker: on Windows a FRESH dead pid is the normal spawn+exit
+        // handoff (see inspect_reload_wait_status_waits_through_the_windows_dead_pid_gap),
+        // so only a marker that outlived the grace is a real failure.
+        timestamp: (chrono::Utc::now() - chrono::TimeDelta::try_hours(1).unwrap()).to_rfc3339(),
         detail: None,
     }
     .write();
 
     let socket_path = temp.path().join("missing.sock");
-    let status = inspect_reload_wait_status(&socket_path, Duration::from_secs(30), None).await;
+    let status = inspect_reload_wait_status(&socket_path, Duration::from_secs(3600), None).await;
     assert!(matches!(status, ReloadWaitStatus::Failed(Some(_))));
 
     clear_reload_marker();

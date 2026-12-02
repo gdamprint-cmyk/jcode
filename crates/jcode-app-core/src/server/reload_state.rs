@@ -6,6 +6,24 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 const RELOAD_HANDOFF_EVENT_POLL_MS: i32 = 100;
 
+/// Window during which a DEAD reload-marker pid is treated as "still handing
+/// off" on Windows. `replace_process` there is `spawn` + `exit`, not an exec:
+/// CreateProcessW creates a new process that is assigned its own pid
+/// (learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw,
+/// read 2026-12-02), so the pid the outgoing daemon wrote dies BY DESIGN while
+/// the replacement starts. Measured ~1.0 s on this host (replace 11:50:45.162,
+/// socket ready 11:50:46.180). A reload that really died still fails once the
+/// marker is older than this.
+const RELOAD_MARKER_DEAD_PID_GRACE: Duration = Duration::from_secs(10);
+
+fn reload_marker_age(state: &ReloadState) -> Option<Duration> {
+    chrono::DateTime::parse_from_rfc3339(&state.timestamp).ok().and_then(|written| {
+        (chrono::Utc::now() - written.with_timezone(&chrono::Utc))
+            .to_std()
+            .ok()
+    })
+}
+
 pub fn reload_marker_path() -> PathBuf {
     crate::storage::runtime_dir().join("jcode.reload")
 }
@@ -263,6 +281,21 @@ pub async fn inspect_reload_wait_status(
                     ReloadWaitStatus::Waiting {
                         pid: Some(state.pid),
                     }
+                } else if cfg!(windows)
+                    && reload_marker_age(&state)
+                        .is_some_and(|age| age < RELOAD_MARKER_DEAD_PID_GRACE)
+                {
+                    // The dead pid is the EXPECTED Windows handoff, not a failure.
+                    //
+                    // MEASURED 2026-12-02 11:50:45: the outgoing daemon replaced
+                    // itself at .162 and the replacement bound the socket at
+                    // 46.180. In that ~1.0 s gap six successor clients were told
+                    // "reload process 11596 exited before becoming ready", exited,
+                    // the exec supervisor saw no client in the console and released
+                    // the pane to its shell, while another successor kept drawing
+                    // into the same console (prompt and TUI interleaved: the pane
+                    // was unusable). Waiting keeps those clients alive.
+                    ReloadWaitStatus::Waiting { pid: None }
                 } else {
                     ReloadWaitStatus::Failed(Some(format!(
                         "reload process {} exited before becoming ready",
