@@ -218,7 +218,15 @@ impl TelegramChannel {
     }
 
     /// Send the text on an attached client and collect the assistant answer.
-    async fn run_turn(client: &mut crate::server::Client, text: &str) -> anyhow::Result<String> {
+    ///
+    /// `progress` is the live view of the answer as it arrives; the telegram
+    /// surface reads it from another task and edits one message, so a phone sees
+    /// the turn grow instead of a silent wait.
+    async fn run_turn(
+        client: &mut crate::server::Client,
+        text: &str,
+        progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+    ) -> anyhow::Result<String> {
         use crate::protocol::ServerEvent;
 
         let request_id = client.send_message(text).await?;
@@ -226,11 +234,30 @@ impl TelegramChannel {
         let idle = std::time::Duration::from_secs(180);
         loop {
             match tokio::time::timeout(idle, client.read_event()).await {
-                Ok(Ok(ServerEvent::TextDelta { text })) => answer.push_str(&text),
+                Ok(Ok(ServerEvent::TextDelta { text })) => {
+                    answer.push_str(&text);
+                    if let Some(shared) = &progress
+                        && let Ok(mut view) = shared.lock()
+                    {
+                        view.push_str(&text);
+                    }
+                }
                 Ok(Ok(ServerEvent::TextReplace { text })) => {
                     answer = text;
+                    if let Some(shared) = &progress
+                        && let Ok(mut view) = shared.lock()
+                    {
+                        *view = answer.clone();
+                    }
                 }
-                Ok(Ok(ServerEvent::RetryRollback { .. })) => answer.clear(),
+                Ok(Ok(ServerEvent::RetryRollback { .. })) => {
+                    answer.clear();
+                    if let Some(shared) = &progress
+                        && let Ok(mut view) = shared.lock()
+                    {
+                        view.clear();
+                    }
+                }
                 Ok(Ok(ServerEvent::Done { id })) if id == request_id => break,
                 Ok(Ok(ServerEvent::Error { id, message, .. })) if id == request_id => {
                     anyhow::bail!(message)
@@ -256,7 +283,11 @@ impl TelegramChannel {
     /// message would fail forever with only an error in the chat, so a failed
     /// attach drops the stored id and retries once with a fresh session. The
     /// retry happens before the text is sent, so a long turn is never repeated.
-    async fn deliver_to_session(&self, text: &str) -> anyhow::Result<String> {
+    async fn deliver_to_session(
+        &self,
+        text: &str,
+        progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+    ) -> anyhow::Result<String> {
         let target = load_telegram_session();
         let mut client = crate::server::Client::connect().await?;
         if let Err(first) = Self::attach(&mut client, target.clone()).await {
@@ -270,9 +301,9 @@ impl TelegramChannel {
             clear_telegram_session();
             let mut fresh = crate::server::Client::connect().await?;
             Self::attach(&mut fresh, None).await?;
-            return Self::run_turn(&mut fresh, text).await;
+            return Self::run_turn(&mut fresh, text, progress).await;
         }
-        match Self::run_turn(&mut client, text).await {
+        match Self::run_turn(&mut client, text, progress.clone()).await {
             Ok(answer) => Ok(answer),
             // MEASURED 2026-12-02: the live delivery check hit this after a landing
             // interrupted a turn in the stored session. Without recovery the chat
@@ -285,9 +316,130 @@ impl TelegramChannel {
                 clear_telegram_session();
                 let mut fresh = crate::server::Client::connect().await?;
                 Self::attach(&mut fresh, None).await?;
-                Self::run_turn(&mut fresh, text).await
+                Self::run_turn(&mut fresh, text, progress).await
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Deliver a turn while the phone watches it: one message appears after a few
+    /// seconds and is edited in place with the tail of the answer, and a typing
+    /// status keeps the chat alive between edits.
+    ///
+    /// The edit carries plain text on purpose (see
+    /// `crate::telegram::edit_message_text`): a half-written markdown answer is
+    /// rejected by Telegram as unparseable, so the live view never uses it.
+    async fn deliver_with_progress(&self, text: &str) -> anyhow::Result<String> {
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let started = std::time::Instant::now();
+        let mut preview_id: i64 = 0;
+        let mut last_sent = String::new();
+        let turn = self.deliver_to_session(text, Some(progress.clone()));
+        tokio::pin!(turn);
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(2500));
+        loop {
+            tokio::select! {
+                result = &mut turn => {
+                    if preview_id != 0 {
+                        let summary = format!("✔ {} с", started.elapsed().as_secs());
+                        let _ = crate::telegram::edit_message_text(
+                            &self.client,
+                            &self.token,
+                            &self.chat_id,
+                            preview_id,
+                            &summary,
+                        )
+                        .await;
+                    }
+                    return result;
+                }
+                _ = ticker.tick() => {
+                    let _ = crate::telegram::send_chat_action(
+                        &self.client,
+                        &self.token,
+                        &self.chat_id,
+                    )
+                    .await;
+                    // A fast turn must not leave a progress bubble behind.
+                    if started.elapsed() < std::time::Duration::from_secs(3) {
+                        continue;
+                    }
+                    let partial = progress
+                        .lock()
+                        .map(|view| view.clone())
+                        .unwrap_or_default();
+                    if partial.trim().is_empty() {
+                        continue;
+                    }
+                    let body = format!(
+                        "⏳ {} с · {} символов\n\n{}",
+                        started.elapsed().as_secs(),
+                        partial.chars().count(),
+                        clip_tail(&partial, 900)
+                    );
+                    if body == last_sent {
+                        continue;
+                    }
+                    if preview_id == 0 {
+                        match crate::telegram::send_message_id(
+                            &self.client,
+                            &self.token,
+                            &self.chat_id,
+                            &body,
+                        )
+                        .await
+                        {
+                            Ok(id) => {
+                                preview_id = id;
+                                last_sent = body;
+                            }
+                            Err(e) => {
+                                logging::warn(&format!("telegram: progress preview failed: {e:#}"))
+                            }
+                        }
+                    } else if crate::telegram::edit_message_text(
+                        &self.client,
+                        &self.token,
+                        &self.chat_id,
+                        preview_id,
+                        &body,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        last_sent = body;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One poll, with a single retry on an unpooled client when the request
+    /// never reached Telegram.
+    ///
+    /// MEASURED 2026-12-02: the reply loop logged `error sending request for
+    /// url .../getUpdates` a few times an hour on this host's VPN/proxy path,
+    /// and the shared pooled client can hand the retry the same half-dead idle
+    /// connection. The provider runtimes already retry transport faults on
+    /// `fresh_transport_client()`; the poll loop uses the same remedy.
+    async fn get_updates_resilient(
+        &self,
+        offset: Option<i64>,
+    ) -> anyhow::Result<Vec<crate::telegram::Update>> {
+        match crate::telegram::get_updates(&self.client, &self.token, offset, 30).await {
+            Err(e) if transport_fault(&format!("{e:#}")) => {
+                logging::warn(&format!(
+                    "telegram: poll transport fault, retrying on a fresh connection ({e:#})"
+                ));
+                crate::telegram::get_updates(
+                    &crate::provider::fresh_transport_client(),
+                    &self.token,
+                    offset,
+                    30,
+                )
+                .await
+            }
+            other => other,
         }
     }
 }
@@ -318,7 +470,7 @@ impl MessageChannel for TelegramChannel {
         let mut offset: Option<i64> = None;
 
         loop {
-            match crate::telegram::get_updates(&self.client, &self.token, offset, 30).await {
+            match self.get_updates_resilient(offset).await {
                 Ok(updates) => {
                     if !updates.is_empty() {
                         logging::debug(&format!(
@@ -373,6 +525,9 @@ impl MessageChannel for TelegramChannel {
                             Some("/queue") => Some(telegram_queue_text(&runner.queue_json().await)),
                             Some("/cwd") => Some(telegram_cwd_command(trimmed)),
                             Some("/new") => Some(telegram_new_session_command()),
+                            Some("/last") => Some(telegram_last_report_text()),
+                            Some("/sessions") => Some(telegram_sessions_reply()),
+                            Some("/use") => Some(telegram_use_reply(trimmed)),
                             _ => None,
                         };
                         if let Some(reply) = reply {
@@ -413,7 +568,7 @@ impl MessageChannel for TelegramChannel {
                             // `runner.inject_message(trimmed, "telegram")`, which pushes the
                             // text into the ambient cycle. The owner requires telegram and
                             // ambient to stay independent, so the text goes to a session.
-                            match self.deliver_to_session(trimmed).await {
+                            match self.deliver_with_progress(trimmed).await {
                                 Ok(answer) if !answer.trim().is_empty() => {
                                     logging::info(&format!(
                                         "telegram message delivered to session reply_chars={}",
@@ -954,6 +1109,9 @@ Send any text to talk to the agent.
 /queue - scheduled items
 /cwd - where the chat session runs; `/cwd <path>` moves it and starts a new session there
 /new - forget this chat's session; the next message starts a fresh one
+/sessions - recent sessions on this machine, newest first
+/use <n|name> - bind this chat to one of them
+/last - full text of the last ambient report
 /help - this message
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
@@ -1003,6 +1161,27 @@ static DUPLICATE_POLLER_WARNED: std::sync::atomic::AtomicBool =
 /// second process on the same bot, not a transient network failure.
 fn duplicate_poller_error(message: &str) -> bool {
     message.contains("Conflict") && message.contains("getUpdates")
+}
+
+/// True when the poll request never reached Telegram, so a retry on a fresh
+/// connection can still complete the same long poll. A Telegram API rejection
+/// (`Telegram getUpdates error: ...`) is an answer from the server, not a
+/// transport fault.
+fn transport_fault(message: &str) -> bool {
+    if message.contains("getUpdates error") {
+        return false;
+    }
+    let message = message.to_ascii_lowercase();
+    [
+        "error sending request",
+        "connection closed",
+        "connection reset",
+        "tcp connect error",
+        "dns error",
+        "timed out",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 /// `/queue`: the scheduled items, capped so the message stays readable on a phone.
@@ -1146,6 +1325,165 @@ fn clear_telegram_session() {
     }
 }
 
+fn telegram_last_report_text() -> String {
+    match crate::notifications::last_report_text() {
+        Some(text) => text,
+        None => "No stored report yet: one arrives after the next ambient cycle.".to_string(),
+    }
+}
+
+/// Last `limit` characters of a growing answer, so the live view follows the
+/// text instead of freezing on its first line.
+fn clip_tail(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(count - limit).collect();
+    format!("…{tail}")
+}
+
+/// One row of `/sessions`: what a phone needs to recognise a session.
+struct SessionRow {
+    id: String,
+    name: String,
+    dir: String,
+    status: String,
+    age_mins: i64,
+}
+
+fn session_label(row: &SessionRow) -> String {
+    if row.name.is_empty() {
+        row.id.clone()
+    } else {
+        row.name.clone()
+    }
+}
+
+/// `/sessions` reply: newest first, the bound one marked.
+fn format_session_list(rows: &[SessionRow], current: Option<&str>) -> String {
+    if rows.is_empty() {
+        return "No sessions on this machine yet.".to_string();
+    }
+    let mut text = String::from("Sessions (newest first):\n");
+    for (index, row) in rows.iter().enumerate() {
+        let mark = if Some(row.id.as_str()) == current {
+            " ←"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "{}. {} · {} · {} · {}m{mark}\n",
+            index + 1,
+            session_label(row),
+            row.dir.rsplit(['\\', '/']).next().unwrap_or(&row.dir),
+            if row.status.is_empty() { "-" } else { &row.status },
+            row.age_mins
+        ));
+    }
+    text.push_str("\n/use <number or name> binds this chat to a session");
+    text
+}
+
+/// `/use <number>`, a session name, or an id prefix.
+fn resolve_session_arg<'a>(arg: &str, rows: &'a [SessionRow]) -> Option<&'a SessionRow> {
+    if let Ok(index) = arg.parse::<usize>()
+        && let Some(row) = index.checked_sub(1).and_then(|zero| rows.get(zero))
+    {
+        return Some(row);
+    }
+    rows.iter()
+        .find(|row| row.id == arg)
+        .or_else(|| rows.iter().find(|row| row.name == arg))
+        .or_else(|| rows.iter().find(|row| row.id.starts_with(arg) || row.name.starts_with(arg)))
+        // A phone user types a fragment, not a full id: `mouse` has to find
+        // `session_mouse_1`. Newest wins because the list is already ordered.
+        .or_else(|| rows.iter().find(|row| row.id.contains(arg) || row.name.contains(arg)))
+}
+
+/// Recently active sessions, newest first. Files are sorted by mtime BEFORE any
+/// JSON parse, so a profile with hundreds of session files stays cheap.
+fn recent_sessions(limit: usize) -> Vec<SessionRow> {
+    let Ok(dir) = crate::storage::jcode_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir.join("sessions")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .filter_map(|entry| {
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.truncate(limit);
+
+    let now = std::time::SystemTime::now();
+    files
+        .iter()
+        .filter_map(|(modified, path)| {
+            let text = std::fs::read_to_string(path).ok()?;
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            Some(SessionRow {
+                id: value.get("id").and_then(|v| v.as_str())?.to_string(),
+                name: value
+                    .get("short_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                dir: value
+                    .get("working_dir")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                status: value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                age_mins: now
+                    .duration_since(*modified)
+                    .ok()
+                    .map(|age| age.as_secs() as i64 / 60)
+                    .unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// `/sessions`: what exists, newest first, bound one marked.
+fn telegram_sessions_reply() -> String {
+    let rows = recent_sessions(10);
+    let current = load_telegram_session();
+    format_session_list(&rows, current.as_deref())
+}
+
+/// `/use <number or name>`: bind this chat to an existing session.
+fn telegram_use_reply(text: &str) -> String {
+    let rows = recent_sessions(10);
+    let current = load_telegram_session();
+    let Some(arg) = text.split_whitespace().nth(1) else {
+        return format_session_list(&rows, current.as_deref());
+    };
+    let Some(row) = resolve_session_arg(arg, &rows) else {
+        return format!(
+            "Nothing matches {}\n\n{}",
+            arg,
+            format_session_list(&rows, current.as_deref())
+        );
+    };
+    store_telegram_session(&row.id);
+    format!(
+        "Bound to {} ({})\nin {}\nthe next message continues that session",
+        session_label(row),
+        row.id,
+        if row.dir.is_empty() { "its stored directory" } else { &row.dir }
+    )
+}
+
 /// Where the telegram chat session runs: the stored `/cwd` value wins, then the
 /// one-shot `JCODE_TELEGRAM_WORKING_DIR` override. Without either the server
 /// picks its own directory, which is the user profile on this host.
@@ -1271,6 +1609,46 @@ fn telegram_cwd_command(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_tail_keeps_the_end_of_a_growing_answer() {
+        assert_eq!(clip_tail("short", 10), "short");
+        assert_eq!(clip_tail("abcdef", 3), "…def");
+        // Cyrillic is two bytes per char: the tail must count chars, not bytes.
+        assert_eq!(clip_tail("приветмир", 4), "…тмир");
+    }
+
+    #[test]
+    fn session_list_marks_the_bound_session_and_resolves_by_index_and_name() {
+        let rows = vec![
+            SessionRow {
+                id: "session_panda".to_string(),
+                name: "panda".to_string(),
+                dir: "C:\\proj\\jcode".to_string(),
+                status: "idle".to_string(),
+                age_mins: 3,
+            },
+            SessionRow {
+                id: "session_mouse_1".to_string(),
+                name: String::new(),
+                dir: "C:\\Users\\WorkShop1".to_string(),
+                status: String::new(),
+                age_mins: 42,
+            },
+        ];
+        let text = format_session_list(&rows, Some("session_mouse_1"));
+        assert!(text.contains("1. panda · jcode · idle · 3m\n"), "{text}");
+        assert!(text.contains("2. session_mouse_1 · WorkShop1 · - · 42m ←"), "{text}");
+        assert!(text.contains("/use"));
+        assert_eq!(resolve_session_arg("1", &rows).unwrap().id, "session_panda");
+        assert_eq!(resolve_session_arg("panda", &rows).unwrap().id, "session_panda");
+        assert_eq!(
+            resolve_session_arg("mouse", &rows).unwrap().id,
+            "session_mouse_1"
+        );
+        assert!(resolve_session_arg("9", &rows).is_none());
+        assert!(format_session_list(&[], None).contains("No sessions"));
+    }
 
     #[test]
     fn test_discord_message_parse() {
@@ -1531,6 +1909,22 @@ mod tests {
         assert!(!duplicate_poller_error("Conflict"));
     }
 
+    #[test]
+    fn transport_fault_matches_the_measured_poll_errors_only() {
+        // MEASURED 2026-12-02: this exact text was logged 36 times in one day
+        // and the next poll always succeeded.
+        assert!(transport_fault(
+            "error sending request for url (https://api.telegram.org/bot.../getUpdates)"
+        ));
+        assert!(transport_fault(
+            "connection closed before message completed"
+        ));
+        assert!(!transport_fault(
+            "Telegram getUpdates error: Conflict: terminated by other getUpdates request"
+        ));
+        assert!(!transport_fault("Telegram getUpdates error: timed out"));
+    }
+
     /// The owner requires the telegram surface and ambient to stay independent
     /// (archived goal `telegram-surface-cleanup`). MEASURED 2026-12-02: the reply
     /// path called `runner.inject_message(..)`, which pushed the text into the
@@ -1563,7 +1957,7 @@ mod tests {
     async fn test_telegram_delivery_live() {
         let channel = TelegramChannel::new(String::new(), String::new(), false);
         let answer = channel
-            .deliver_to_session("Reply with the single word: pong")
+            .deliver_to_session("Reply with the single word: pong", None)
             .await
             .expect("session delivery");
         assert!(!answer.trim().is_empty(), "session answered nothing");
@@ -1707,7 +2101,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
         let answer = channel
-            .deliver_to_session("Reply with the single word: pong")
+            .deliver_to_session("Reply with the single word: pong", None)
             .await
             .expect("delivery must recover from a busy stored session");
         assert!(

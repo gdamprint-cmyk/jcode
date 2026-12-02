@@ -389,7 +389,16 @@ impl ServerRuntime {
         }
 
         if let Some(Err(e)) = result {
-            crate::logging::error(&format!("{}: {}", error_prefix, e));
+            // MEASURED 2026-12-02: 29 of the day log's ERROR lines were a client
+            // that simply went away ("client connection closed"), which is normal
+            // churn for a server that sessions attach to and leave constantly.
+            // Only a real stream failure is an error worth counting.
+            let text = e.to_string();
+            if client_disconnect(&text) {
+                crate::logging::debug(&format!("{}: {}", error_prefix, text));
+            } else {
+                crate::logging::error(&format!("{}: {}", error_prefix, e));
+            }
         }
     }
 
@@ -441,14 +450,25 @@ impl ServerRuntime {
     }
 }
 
+/// True when a client stream ended because the peer went away.
+fn client_disconnect(message: &str) -> bool {
+    message.contains("client connection closed")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::RuntimeTaskScope;
+    use super::{RuntimeTaskScope, client_disconnect};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     struct DropFlag(Arc<AtomicBool>);
+
+    #[test]
+    fn client_disconnect_names_only_the_peer_gone_case() {
+        assert!(client_disconnect("client connection closed"));
+        assert!(!client_disconnect("failed to decode frame"));
+    }
 
     impl Drop for DropFlag {
         fn drop(&mut self) {

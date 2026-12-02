@@ -151,6 +151,96 @@ pub async fn send_message(
     Ok(())
 }
 
+/// `/sendChatAction`: what makes the phone show "typing…" while a turn runs.
+///
+/// The Bot API documents a 5 second lifetime for the status and `typing` as one
+/// of the allowed actions (Bot API 10.5, fetched 2026-12-02), so the caller has
+/// to repeat it while it still wants the chat to look busy.
+pub async fn send_chat_action(
+    client: &reqwest::Client,
+    bot_token: &str,
+    chat_id: &str,
+) -> anyhow::Result<()> {
+    let url = format!("{}{}/sendChatAction", API_BASE, bot_token);
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({ "chat_id": chat_id, "action": "typing" }))
+        .send()
+        .await?;
+    let body: TelegramResponse<serde_json::Value> = resp.json().await?;
+    if !body.ok {
+        anyhow::bail!(
+            "Telegram sendChatAction error: {}",
+            body.description.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// `/sendMessage` that returns the message id, so a later edit can turn the same
+/// bubble into a live progress view instead of stacking new messages.
+pub async fn send_message_id(
+    client: &reqwest::Client,
+    bot_token: &str,
+    chat_id: &str,
+    text: &str,
+) -> anyhow::Result<i64> {
+    let url = format!("{}{}/sendMessage", API_BASE, bot_token);
+    let resp = message_request(client, &url, chat_id, text, false)
+        .send()
+        .await?;
+    let body: TelegramResponse<serde_json::Value> = resp.json().await?;
+    if !body.ok {
+        anyhow::bail!(
+            "Telegram sendMessage error: {}",
+            body.description.unwrap_or_default()
+        );
+    }
+    Ok(body
+        .result
+        .and_then(|value| value.get("message_id").and_then(|id| id.as_i64()))
+        .unwrap_or(0))
+}
+
+/// `/editMessageText`, sent as plain text on purpose: a half-written markdown
+/// answer has unbalanced entities, and Telegram rejects the whole edit.
+///
+/// `message is not modified` is the documented answer when the text did not
+/// change (Bot API, `editMessageText`), so a throttled ticker can be careless
+/// and still not log failures.
+pub async fn edit_message_text(
+    client: &reqwest::Client,
+    bot_token: &str,
+    chat_id: &str,
+    message_id: i64,
+    text: &str,
+) -> anyhow::Result<()> {
+    let url = format!("{}{}/editMessageText", API_BASE, bot_token);
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+        }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body: TelegramResponse<serde_json::Value> = resp.json().await?;
+    if !body.ok {
+        let description = body.description.unwrap_or_default();
+        if description.contains("not modified") {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "Telegram editMessageText error ({}): {}",
+            status,
+            description
+        );
+    }
+    Ok(())
+}
+
 pub async fn get_updates(
     client: &reqwest::Client,
     bot_token: &str,
