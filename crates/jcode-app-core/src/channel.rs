@@ -403,6 +403,8 @@ impl MessageChannel for TelegramChannel {
                             Some("/cwd") => Some(telegram_cwd_command(trimmed)),
                             Some("/new") => Some(telegram_new_session_command()),
                             Some("/last") => Some(telegram_last_report_text()),
+                            Some("/sessions") => Some(telegram_sessions_reply()),
+                            Some("/use") => Some(telegram_use_reply(trimmed)),
                             _ => None,
                         };
                         if let Some(reply) = reply {
@@ -984,6 +986,8 @@ Send any text to talk to the agent.
 /queue - scheduled items
 /cwd - where the chat session runs; `/cwd <path>` moves it and starts a new session there
 /new - forget this chat's session; the next message starts a fresh one
+/sessions - recent sessions on this machine, newest first
+/use <n|name> - bind this chat to one of them
 /last - full text of the last ambient report
 /help - this message
 
@@ -1205,6 +1209,147 @@ fn telegram_last_report_text() -> String {
     }
 }
 
+/// One row of `/sessions`: what a phone needs to recognise a session.
+struct SessionRow {
+    id: String,
+    name: String,
+    dir: String,
+    status: String,
+    age_mins: i64,
+}
+
+fn session_label(row: &SessionRow) -> String {
+    if row.name.is_empty() {
+        row.id.clone()
+    } else {
+        row.name.clone()
+    }
+}
+
+/// `/sessions` reply: newest first, the bound one marked.
+fn format_session_list(rows: &[SessionRow], current: Option<&str>) -> String {
+    if rows.is_empty() {
+        return "No sessions on this machine yet.".to_string();
+    }
+    let mut text = String::from("Sessions (newest first):\n");
+    for (index, row) in rows.iter().enumerate() {
+        let mark = if Some(row.id.as_str()) == current {
+            " ←"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "{}. {} · {} · {} · {}m{mark}\n",
+            index + 1,
+            session_label(row),
+            row.dir.rsplit(['\\', '/']).next().unwrap_or(&row.dir),
+            if row.status.is_empty() { "-" } else { &row.status },
+            row.age_mins
+        ));
+    }
+    text.push_str("\n/use <number or name> binds this chat to a session");
+    text
+}
+
+/// `/use <number>`, a session name, or an id prefix.
+fn resolve_session_arg<'a>(arg: &str, rows: &'a [SessionRow]) -> Option<&'a SessionRow> {
+    if let Ok(index) = arg.parse::<usize>()
+        && let Some(row) = index.checked_sub(1).and_then(|zero| rows.get(zero))
+    {
+        return Some(row);
+    }
+    rows.iter()
+        .find(|row| row.id == arg)
+        .or_else(|| rows.iter().find(|row| row.name == arg))
+        .or_else(|| rows.iter().find(|row| row.id.starts_with(arg) || row.name.starts_with(arg)))
+        // A phone user types a fragment, not a full id: `mouse` has to find
+        // `session_mouse_1`. Newest wins because the list is already ordered.
+        .or_else(|| rows.iter().find(|row| row.id.contains(arg) || row.name.contains(arg)))
+}
+
+/// Recently active sessions, newest first. Files are sorted by mtime BEFORE any
+/// JSON parse, so a profile with hundreds of session files stays cheap.
+fn recent_sessions(limit: usize) -> Vec<SessionRow> {
+    let Ok(dir) = crate::storage::jcode_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir.join("sessions")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .filter_map(|entry| {
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.truncate(limit);
+
+    let now = std::time::SystemTime::now();
+    files
+        .iter()
+        .filter_map(|(modified, path)| {
+            let text = std::fs::read_to_string(path).ok()?;
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            Some(SessionRow {
+                id: value.get("id").and_then(|v| v.as_str())?.to_string(),
+                name: value
+                    .get("short_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                dir: value
+                    .get("working_dir")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                status: value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                age_mins: now
+                    .duration_since(*modified)
+                    .ok()
+                    .map(|age| age.as_secs() as i64 / 60)
+                    .unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// `/sessions`: what exists, newest first, bound one marked.
+fn telegram_sessions_reply() -> String {
+    let rows = recent_sessions(10);
+    let current = load_telegram_session();
+    format_session_list(&rows, current.as_deref())
+}
+
+/// `/use <number or name>`: bind this chat to an existing session.
+fn telegram_use_reply(text: &str) -> String {
+    let rows = recent_sessions(10);
+    let current = load_telegram_session();
+    let Some(arg) = text.split_whitespace().nth(1) else {
+        return format_session_list(&rows, current.as_deref());
+    };
+    let Some(row) = resolve_session_arg(arg, &rows) else {
+        return format!(
+            "Nothing matches {}\n\n{}",
+            arg,
+            format_session_list(&rows, current.as_deref())
+        );
+    };
+    store_telegram_session(&row.id);
+    format!(
+        "Bound to {} ({})\nin {}\nthe next message continues that session",
+        session_label(row),
+        row.id,
+        if row.dir.is_empty() { "its stored directory" } else { &row.dir }
+    )
+}
+
 /// Where the telegram chat session runs: the stored `/cwd` value wins, then the
 /// one-shot `JCODE_TELEGRAM_WORKING_DIR` override. Without either the server
 /// picks its own directory, which is the user profile on this host.
@@ -1330,6 +1475,38 @@ fn telegram_cwd_command(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_list_marks_the_bound_session_and_resolves_by_index_and_name() {
+        let rows = vec![
+            SessionRow {
+                id: "session_panda".to_string(),
+                name: "panda".to_string(),
+                dir: "C:\\proj\\jcode".to_string(),
+                status: "idle".to_string(),
+                age_mins: 3,
+            },
+            SessionRow {
+                id: "session_mouse_1".to_string(),
+                name: String::new(),
+                dir: "C:\\Users\\WorkShop1".to_string(),
+                status: String::new(),
+                age_mins: 42,
+            },
+        ];
+        let text = format_session_list(&rows, Some("session_mouse_1"));
+        assert!(text.contains("1. panda · jcode · idle · 3m\n"), "{text}");
+        assert!(text.contains("2. session_mouse_1 · WorkShop1 · - · 42m ←"), "{text}");
+        assert!(text.contains("/use"));
+        assert_eq!(resolve_session_arg("1", &rows).unwrap().id, "session_panda");
+        assert_eq!(resolve_session_arg("panda", &rows).unwrap().id, "session_panda");
+        assert_eq!(
+            resolve_session_arg("mouse", &rows).unwrap().id,
+            "session_mouse_1"
+        );
+        assert!(resolve_session_arg("9", &rows).is_none());
+        assert!(format_session_list(&[], None).contains("No sessions"));
+    }
 
     #[test]
     fn test_discord_message_parse() {
