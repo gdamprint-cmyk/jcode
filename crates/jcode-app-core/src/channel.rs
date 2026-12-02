@@ -1066,6 +1066,9 @@ fn telegram_status_text(
         chat_session.unwrap_or("a new session per message"),
         chat_dir.unwrap_or("the server directory")
     ));
+    // Which build is actually serving the chat: after a landing this is the one
+    // question a phone user cannot answer any other way.
+    text.push_str(&format!("\nbuild: {}", jcode_build_meta::version()));
     text
 }
 
@@ -1397,6 +1400,7 @@ mod tests {
             status_reply.contains("chat: a new session per message in the server directory"),
             "{status_reply}"
         );
+        assert!(status_reply.contains("\nbuild: "), "{status_reply}");
 
         let chat_status =
             telegram_status_text(status, Some("session_otter_1_abc"), Some("C:\\proj"));
