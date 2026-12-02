@@ -235,6 +235,31 @@ pub fn should_keep_waiting(
         || matches!(shell_has_child, Some(true))
 }
 
+/// Whether the process-tree signal alone is what keeps the pane held.
+///
+/// The console scan has reported "no client" while a client was alive
+/// (measured 2026-12-02 13:10:23: two panes released, both then showing a shell
+/// prompt and a live TUI in one screen). In that state the successor pid is
+/// already dead by design on Windows and the console scan is wrong, so the
+/// process tree is the only signal left - and exactly then the fix does its
+/// work. Logging it once per supervisor turns "no release happened" into "the
+/// hold happened", which is what acceptance needs to see.
+///
+/// Microsoft documents that `GetConsoleProcessList` "is not recommended and does
+/// not have a virtual terminal equivalent"
+/// (learn.microsoft.com/en-us/windows/console/getconsoleprocesslist), which is
+/// why its lone `Some(false)` must not decide a release.
+///
+/// False when the console already shows a client: the hold is then not
+/// attributable to the process tree, and a second line would only be noise.
+pub fn hold_is_pinned_by_process_tree(
+    successor_alive: bool,
+    console_has_client: Option<bool>,
+    shell_has_child: Option<bool>,
+) -> bool {
+    !successor_alive && console_has_client != Some(true) && matches!(shell_has_child, Some(true))
+}
+
 /// Wait until no client is left in the console, then return.
 ///
 /// The successor is not a child of this process (it is reparented to the pane
@@ -242,6 +267,10 @@ pub fn should_keep_waiting(
 /// therefore polled: the successor's PID, and the console's process list.
 pub fn wait_for_client_exit(target: &SupervisorTarget) -> SupervisorExit {
     let mut deadline = Instant::now() + SUPERVISOR_TIMEOUT;
+    // Reported once: a hold taken on the process tree is otherwise invisible in
+    // the log (holding just keeps sleeping), so acceptance could only ever see
+    // the absence of a release and never the fix working.
+    let mut reported_tree_hold = false;
     loop {
         let successor_alive = crate::platform::is_process_running(target.successor_pid);
         let console_has_client =
@@ -260,6 +289,17 @@ pub fn wait_for_client_exit(target: &SupervisorTarget) -> SupervisorExit {
                 target.successor_pid
             ));
             return SupervisorExit::ClientGone;
+        }
+        if !reported_tree_hold
+            && hold_is_pinned_by_process_tree(successor_alive, console_has_client, shell_has_child)
+        {
+            crate::logging::info(&format!(
+                "exec supervisor: holding the pane on the process tree (successor_alive={successor_alive}, console_has_client={console_has_client:?}, shell_has_child={shell_has_child:?}, exe={}, supervisor_pid={}, successor_pid={})",
+                target.exe_name,
+                std::process::id(),
+                target.successor_pid
+            ));
+            reported_tree_hold = true;
         }
         if Instant::now() >= deadline {
             // Only give up when the console cannot be scanned. A client the
@@ -308,6 +348,17 @@ mod tests {
         }
     }
 
+    /// Serialises the tests that read or write the process-global depth
+    /// variable. Libtest runs them in parallel threads of ONE process, so
+    /// without this lock one test's guard is another test's wrong answer.
+    /// Measured 2026-12-02: `a_malformed_depth_is_read_as_the_head_of_the_chain`
+    /// failed in a filtered run with default threads and passed 13/13 with
+    /// `--test-threads=1`.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// The depth decides whether a process may supervise. The head of the
     /// chain (the client the pane shell launched) may; a successor may not.
     ///
@@ -316,6 +367,7 @@ mod tests {
     /// shell, because the shell waits for the head of the chain.
     #[test]
     fn only_the_head_of_the_chain_may_supervise() {
+        let _env = env_lock();
         let _guard = DepthGuard::set("0");
         assert_eq!(supervisor_depth(), 0);
         assert!(
@@ -345,6 +397,7 @@ mod tests {
     /// early and letting the shell take the input.
     #[test]
     fn a_malformed_depth_is_read_as_the_head_of_the_chain() {
+        let _env = env_lock();
         let _guard = DepthGuard::set("not-a-number");
         assert_eq!(supervisor_depth(), 0);
         assert!(should_supervise());
@@ -353,6 +406,7 @@ mod tests {
     /// A missing depth variable means a fresh client, which may supervise.
     #[test]
     fn a_missing_depth_is_the_head_of_the_chain() {
+        let _env = env_lock();
         let _guard = DepthGuard::set("0");
         crate::env::remove_var(SUPERVISOR_DEPTH_ENV);
         assert_eq!(supervisor_depth(), 0);
@@ -360,6 +414,7 @@ mod tests {
 
     #[test]
     fn successor_depth_counts_up_from_the_current_depth() {
+        let _env = env_lock();
         assert_eq!(successor_depth(), supervisor_depth() + 1);
     }
 
@@ -395,6 +450,41 @@ mod tests {
     #[test]
     fn the_supervisor_exits_when_no_client_is_left() {
         assert!(!should_keep_waiting(false, Some(false), Some(false)));
+    }
+
+    /// Only the state that used to release a live pane is reported as a
+    /// process-tree hold, and only that state: the line has to mean "the tree
+    /// is the reason this pane is still held", otherwise it is noise that
+    /// would train a reader to ignore it.
+    #[test]
+    fn a_process_tree_hold_is_reported_only_when_it_is_the_deciding_signal() {
+        // The measured failure shape: successor gone by design, console scan
+        // wrong, the shell still has the client.
+        assert!(hold_is_pinned_by_process_tree(
+            false,
+            Some(false),
+            Some(true)
+        ));
+        assert!(hold_is_pinned_by_process_tree(false, None, Some(true)));
+        // The console already names a client: the tree did not decide it.
+        assert!(!hold_is_pinned_by_process_tree(
+            false,
+            Some(true),
+            Some(true)
+        ));
+        // The successor is alive: nothing to attribute to the tree.
+        assert!(!hold_is_pinned_by_process_tree(
+            true,
+            Some(false),
+            Some(true)
+        ));
+        // Nothing left: the supervisor releases instead of holding.
+        assert!(!hold_is_pinned_by_process_tree(
+            false,
+            Some(false),
+            Some(false)
+        ));
+        assert!(!hold_is_pinned_by_process_tree(false, None, None));
     }
 
     #[test]
