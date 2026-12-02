@@ -147,7 +147,11 @@ pub async fn send_message(
         }
     }
 
-    logging::info("Telegram notification sent");
+    logging::info(&format!(
+        "Telegram notification sent ({} chars in {} message(s))",
+        text.chars().count(),
+        parts.len()
+    ));
     Ok(())
 }
 
