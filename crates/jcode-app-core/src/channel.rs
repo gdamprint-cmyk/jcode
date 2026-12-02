@@ -183,7 +183,7 @@ impl TelegramChannel {
     ) -> anyhow::Result<()> {
         use crate::protocol::ServerEvent;
 
-        let working_dir = std::env::var("JCODE_TELEGRAM_WORKING_DIR").ok();
+        let working_dir = telegram_working_dir();
         client
             .subscribe_with_info(working_dir, None, target, false, false)
             .await?;
@@ -336,6 +336,7 @@ impl MessageChannel for TelegramChannel {
                             Some("/start") | Some("/help") => Some(TELEGRAM_HELP.to_string()),
                             Some("/status") => Some(telegram_status_text(&runner.status_json().await)),
                             Some("/queue") => Some(telegram_queue_text(&runner.queue_json().await)),
+                            Some("/cwd") => Some(telegram_cwd_command(trimmed)),
                             _ => None,
                         };
                         if let Some(reply) = reply {
@@ -915,6 +916,7 @@ jcode on this machine.
 Send any text to talk to the agent.
 /status - ambient loop, queue and session counts
 /queue - scheduled items
+/cwd - where the chat session runs; `/cwd <path>` moves it
 /help - this message
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
@@ -1055,6 +1057,89 @@ fn clear_telegram_session() {
             e
         )),
     }
+}
+
+/// Where the telegram chat session runs: the stored `/cwd` value wins, then the
+/// one-shot `JCODE_TELEGRAM_WORKING_DIR` override. Without either the server
+/// picks its own directory, which is the user profile on this host.
+fn telegram_working_dir() -> Option<String> {
+    load_telegram_working_dir().or_else(|| std::env::var("JCODE_TELEGRAM_WORKING_DIR").ok())
+}
+
+fn telegram_working_dir_path() -> Option<std::path::PathBuf> {
+    crate::storage::jcode_dir()
+        .ok()
+        .map(|dir| dir.join("telegram").join("working_dir"))
+}
+
+fn load_telegram_working_dir() -> Option<String> {
+    let path = telegram_working_dir_path()?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|dir| !dir.is_empty())
+}
+
+fn store_telegram_working_dir(dir: &str) {
+    let Some(path) = telegram_working_dir_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        logging::warn(&format!(
+            "telegram: cannot create {}: {}",
+            parent.display(),
+            e
+        ));
+        return;
+    }
+    if let Err(e) = std::fs::write(&path, dir) {
+        logging::warn(&format!("telegram: cannot store working dir: {}", e));
+    }
+}
+
+/// Reply text for `/cwd` plus, when a valid path was given, the value to store.
+/// Pure so the three outcomes can be tested without touching the filesystem.
+fn telegram_cwd_reply(
+    arg: Option<&str>,
+    current: Option<&str>,
+    is_dir: &dyn Fn(&str) -> bool,
+) -> (String, Option<String>) {
+    match arg {
+        None => (
+            format!(
+                "session directory: {}",
+                current.unwrap_or("the server working directory")
+            ),
+            None,
+        ),
+        Some(path) if is_dir(path) => (
+            format!("session directory set to {path}"),
+            Some(path.to_string()),
+        ),
+        Some(path) => (format!("no such directory: {path}"), None),
+    }
+}
+
+/// `/cwd` and `/cwd <path>`: where the chat session runs, so a chat can be
+/// pointed at one project before work is sent into it.
+fn telegram_cwd_command(text: &str) -> String {
+    let rest = text
+        .split_whitespace()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rest = rest.trim().trim_matches('"').trim();
+    let arg = if rest.is_empty() { None } else { Some(rest) };
+    let current = telegram_working_dir();
+    let (reply, persist) = telegram_cwd_reply(arg, current.as_deref(), &|candidate| {
+        std::path::Path::new(candidate).is_dir()
+    });
+    if let Some(dir) = persist {
+        store_telegram_working_dir(&dir);
+    }
+    reply
 }
 
 #[cfg(test)]
@@ -1222,6 +1307,34 @@ mod tests {
         assert!(queue_reply.contains("nightly audit"), "{queue_reply}");
         assert!(queue_reply.contains("! 2026-12-03T01:00:00Z"), "{queue_reply}");
         assert!(queue_reply.contains("fallback text"), "{queue_reply}");
+    }
+
+    #[test]
+    fn cwd_replies_cover_show_set_and_missing() {
+        let always = |_: &str| true;
+        let never = |_: &str| false;
+        assert_eq!(
+            telegram_cwd_reply(None, Some("C:\\proj"), &always),
+            ("session directory: C:\\proj".to_string(), None)
+        );
+        assert_eq!(
+            telegram_cwd_reply(None, None, &always),
+            (
+                "session directory: the server working directory".to_string(),
+                None
+            )
+        );
+        assert_eq!(
+            telegram_cwd_reply(Some("C:\\proj"), None, &always),
+            (
+                "session directory set to C:\\proj".to_string(),
+                Some("C:\\proj".to_string())
+            )
+        );
+        assert_eq!(
+            telegram_cwd_reply(Some("C:\\nope"), None, &never),
+            ("no such directory: C:\\nope".to_string(), None)
+        );
     }
 
     #[test]
