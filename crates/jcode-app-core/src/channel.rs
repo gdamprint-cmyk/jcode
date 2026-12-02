@@ -290,6 +290,35 @@ impl TelegramChannel {
             Err(e) => Err(e),
         }
     }
+
+    /// One poll, with a single retry on an unpooled client when the request
+    /// never reached Telegram.
+    ///
+    /// MEASURED 2026-12-02: the reply loop logged `error sending request for
+    /// url .../getUpdates` a few times an hour on this host's VPN/proxy path,
+    /// and the shared pooled client can hand the retry the same half-dead idle
+    /// connection. The provider runtimes already retry transport faults on
+    /// `fresh_transport_client()`; the poll loop uses the same remedy.
+    async fn get_updates_resilient(
+        &self,
+        offset: Option<i64>,
+    ) -> anyhow::Result<Vec<crate::telegram::Update>> {
+        match crate::telegram::get_updates(&self.client, &self.token, offset, 30).await {
+            Err(e) if transport_fault(&format!("{e:#}")) => {
+                logging::warn(&format!(
+                    "telegram: poll transport fault, retrying on a fresh connection ({e:#})"
+                ));
+                crate::telegram::get_updates(
+                    &crate::provider::fresh_transport_client(),
+                    &self.token,
+                    offset,
+                    30,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
 }
 
 #[async_trait]
@@ -318,7 +347,7 @@ impl MessageChannel for TelegramChannel {
         let mut offset: Option<i64> = None;
 
         loop {
-            match crate::telegram::get_updates(&self.client, &self.token, offset, 30).await {
+            match self.get_updates_resilient(offset).await {
                 Ok(updates) => {
                     if !updates.is_empty() {
                         logging::debug(&format!(
@@ -1005,6 +1034,27 @@ fn duplicate_poller_error(message: &str) -> bool {
     message.contains("Conflict") && message.contains("getUpdates")
 }
 
+/// True when the poll request never reached Telegram, so a retry on a fresh
+/// connection can still complete the same long poll. A Telegram API rejection
+/// (`Telegram getUpdates error: ...`) is an answer from the server, not a
+/// transport fault.
+fn transport_fault(message: &str) -> bool {
+    if message.contains("getUpdates error") {
+        return false;
+    }
+    let message = message.to_ascii_lowercase();
+    [
+        "error sending request",
+        "connection closed",
+        "connection reset",
+        "tcp connect error",
+        "dns error",
+        "timed out",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
 /// `/queue`: the scheduled items, capped so the message stays readable on a phone.
 fn telegram_queue_text(queue_json: &str) -> String {
     let items: Vec<serde_json::Value> = match serde_json::from_str(queue_json) {
@@ -1529,6 +1579,22 @@ mod tests {
         ));
         assert!(!duplicate_poller_error("Telegram getUpdates error: timed out"));
         assert!(!duplicate_poller_error("Conflict"));
+    }
+
+    #[test]
+    fn transport_fault_matches_the_measured_poll_errors_only() {
+        // MEASURED 2026-12-02: this exact text was logged 36 times in one day
+        // and the next poll always succeeded.
+        assert!(transport_fault(
+            "error sending request for url (https://api.telegram.org/bot.../getUpdates)"
+        ));
+        assert!(transport_fault(
+            "connection closed before message completed"
+        ));
+        assert!(!transport_fault(
+            "Telegram getUpdates error: Conflict: terminated by other getUpdates request"
+        ));
+        assert!(!transport_fault("Telegram getUpdates error: timed out"));
     }
 
     /// The owner requires the telegram surface and ambient to stay independent
