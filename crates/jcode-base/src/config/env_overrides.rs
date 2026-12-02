@@ -788,6 +788,11 @@ impl Config {
         }
         if let Ok(v) = std::env::var("JCODE_EMAIL_REPLY_ENABLED") {
             if let Some(parsed) = parse_env_bool(&v) {
+                warn_if_env_differs(
+                    "JCODE_EMAIL_REPLY_ENABLED",
+                    parsed,
+                    self.safety.email_reply_enabled,
+                );
                 self.safety.email_reply_enabled = parsed;
             }
         }
@@ -800,6 +805,11 @@ impl Config {
         }
         if let Ok(v) = std::env::var("JCODE_TELEGRAM_REPLY_ENABLED") {
             if let Some(parsed) = parse_env_bool(&v) {
+                warn_if_env_differs(
+                    "JCODE_TELEGRAM_REPLY_ENABLED",
+                    parsed,
+                    self.safety.telegram_reply_enabled,
+                );
                 self.safety.telegram_reply_enabled = parsed;
             }
         }
@@ -815,6 +825,11 @@ impl Config {
         }
         if let Ok(v) = std::env::var("JCODE_DISCORD_REPLY_ENABLED") {
             if let Some(parsed) = parse_env_bool(&v) {
+                warn_if_env_differs(
+                    "JCODE_DISCORD_REPLY_ENABLED",
+                    parsed,
+                    self.safety.discord_reply_enabled,
+                );
                 self.safety.discord_reply_enabled = parsed;
             }
         }
@@ -1027,6 +1042,19 @@ fn parse_env_bool(raw: &str) -> Option<bool> {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
+    }
+}
+
+/// Env overrides win over config.toml, which is deliberate (automation needs it).
+/// Silent wins are not: a stale variable left behind by an older setup flipped
+/// `telegram_reply_enabled` to false while the file said true, and the only
+/// trace was a registration line that nobody read. Say so in the log instead.
+fn warn_if_env_differs(key: &str, env_value: bool, config_value: bool) {
+    if env_value != config_value {
+        crate::logging::warn(&format!(
+            "{key}={env_value} overrides config.toml ({key} was {config_value}); \
+             unset {key} to let the config file decide"
+        ));
     }
 }
 
