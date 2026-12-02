@@ -10,7 +10,7 @@ mod provider_prewarm;
 mod turn_loop_policy;
 
 impl Agent {
-    /// Run turns until no more tool calls
+    /// Run turns until no more tool calls.
     pub(super) async fn run_turn(&mut self, print_output: bool) -> Result<String> {
         // A new turn starts with no research lookup observed, so the
         // research-first gate is rearmed for this turn. A lookup in turn N does
@@ -67,41 +67,61 @@ impl Agent {
                     repaired
                 ));
             }
-            // Start provider transport setup before deriving and potentially
-            // compacting the request history. This is the first point where the
-            // stable request settings are available.
-            let mut tools = self.tool_definitions().await;
-            let mut split_prompt = self.build_system_prompt_split(None);
-            self.provider
-                .prewarm(&tools, &split_prompt.static_part)
-                .await;
-            let (messages, compaction_event) = self.messages_for_provider();
-            if let Some(event) = compaction_event {
-                // Reset cache tracker and tool lock on compaction since the message history changes
-                self.cache_tracker.reset();
-                self.kv_cache_monitor.reset();
-                self.locked_tools = None;
-                if print_output {
-                    let tokens_str = event
-                        .pre_tokens
-                        .map(|t| format!(" ({} tokens)", t))
-                        .unwrap_or_default();
-                    crate::terminal_println!(
-                        "📦 Context compacted ({}){}",
-                        event.trigger,
-                        tokens_str
-                    );
+            self.bind_provider_workspace();
+            let (tools, split_prompt, messages) = if self.provider.owns_agent_loop() {
+                (
+                    Vec::new(),
+                    crate::prompt::SplitSystemPrompt {
+                        static_part: String::new(),
+                        dynamic_part: String::new(),
+                    },
+                    self.native_agent_messages(),
+                )
+            } else {
+                // Start provider transport setup before deriving and potentially
+                // compacting the request history. This is the first point where the
+                // stable request settings are available.
+                let mut tools = self.tool_definitions().await;
+                let mut split_prompt = self.build_system_prompt_split(None);
+                self.provider
+                    .prewarm(&tools, &split_prompt.static_part)
+                    .await;
+                let (messages, compaction_event) = self.messages_for_provider();
+                if let Some(event) = compaction_event {
+                    // Reset cache tracker and tool lock on compaction since the message history changes
+                    self.cache_tracker.reset();
+                    self.kv_cache_monitor.reset();
+                    self.locked_tools = None;
+                    if print_output {
+                        let tokens_str = event
+                            .pre_tokens
+                            .map(|t| format!(" ({} tokens)", t))
+                            .unwrap_or_default();
+                        crate::terminal_println!(
+                            "📦 Context compacted ({}){}",
+                            event.trigger,
+                            tokens_str
+                        );
+                    }
+                    // Compaction clears the tool lock, so rebuild the foreground
+                    // request metadata rather than relying on the pre-compaction snapshot.
+                    tools = self.tool_definitions().await;
+                    split_prompt = self.build_system_prompt_split(None);
                 }
-                // Compaction clears the tool lock, so rebuild the foreground
-                // request metadata rather than relying on the pre-compaction snapshot.
-                tools = self.tool_definitions().await;
-                split_prompt = self.build_system_prompt_split(None);
-            }
 
+                (tools, split_prompt, messages)
+            };
+
+            if self.provider.owns_agent_loop() && messages.is_empty() {
+                break;
+            }
             let messages: std::sync::Arc<[Message]> = messages.into();
             // Non-blocking memory: uses pending result from last turn, spawns check for next turn
-            let memory_pending =
-                self.build_memory_prompt_nonblocking_shared(std::sync::Arc::clone(&messages), None);
+            let memory_pending = if self.provider.owns_agent_loop() {
+                None
+            } else {
+                self.build_memory_prompt_nonblocking_shared(std::sync::Arc::clone(&messages), None)
+            };
             // Use split prompt for better caching - static content cached, dynamic not
             self.log_prompt_prefix_accounting(&split_prompt, &tools);
 
@@ -151,8 +171,7 @@ impl Agent {
             // shows the upgrade prompt instead of silently degrading.
             // Agents without memory (auth smoke tests, headless probes) leave
             // the notice for a user-facing session.
-            if let Some(notice) = self
-                .memory_enabled
+            if let Some(notice) = (self.memory_enabled && !self.provider.owns_agent_loop())
                 .then(crate::subscription_notice::take)
                 .flatten()
             {
@@ -174,10 +193,9 @@ impl Agent {
                 model: Some(self.provider.model()),
             }));
 
-            let stamped = crate::config::config()
-                .features
-                .message_timestamps
-                .then(|| Message::with_timestamps(&messages_with_memory));
+            let stamped = (crate::config::config().features.message_timestamps
+                && !self.provider.owns_agent_loop())
+            .then(|| Message::with_timestamps(&messages_with_memory));
             let send_messages = stamped.as_deref().unwrap_or(&messages_with_memory);
             let prompt_has_recent_tool_result = Self::messages_end_with_tool_result(send_messages);
             self.last_status_detail = None;
@@ -195,6 +213,7 @@ impl Agent {
             self.sync_bound_account_route();
             let mut stream = match completion {
                 Ok(stream) => stream,
+                Err(e) if self.provider.owns_agent_loop() => return Err(e),
                 Err(e) => {
                     self.record_failed_account_route(&e.to_string());
                     if self.try_auto_compact_after_context_limit(&e.to_string()) {
@@ -277,6 +296,7 @@ impl Agent {
             while let Some(event) = stream.next().await {
                 let event = match event {
                     Ok(event) => event,
+                    Err(e) if self.provider.owns_agent_loop() => return Err(e),
                     Err(e) => {
                         let err_str = e.to_string();
                         self.record_failed_account_route(&err_str);
@@ -1029,6 +1049,11 @@ impl Agent {
 
             if let Some((encrypted_content, compacted_count)) = openai_native_compaction.take() {
                 let _ = self.apply_openai_native_compaction(encrypted_content, compacted_count)?;
+            }
+
+            if self.provider.owns_agent_loop() {
+                final_text = text_content;
+                break;
             }
 
             // If stop_reason indicates truncation (e.g. max_tokens), discard tool calls

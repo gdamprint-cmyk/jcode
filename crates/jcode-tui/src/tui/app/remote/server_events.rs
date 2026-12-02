@@ -1,3 +1,10 @@
+#[path = "server_events_reload_guard.rs"]
+mod reload_guard;
+use reload_guard::{
+    auto_reload_loop_guard_tripped_at, clear_auto_reload_loop_guard,
+    format_next_auto_reload_loop_guard,
+};
+
 use super::*;
 #[path = "server_events_event_dispatch.rs"]
 mod event_dispatch;
@@ -27,23 +34,6 @@ const AUTO_RELOAD_LOOP_MAX_ATTEMPTS: u32 = 2;
 fn parse_auto_reload_loop_guard(raw: &str) -> Option<(u64, u32)> {
     let (ts, count) = raw.split_once(':')?;
     Some((ts.parse().ok()?, count.parse().ok()?))
-}
-
-fn format_next_auto_reload_loop_guard(prev: Option<&str>, now_secs: u64) -> String {
-    let next_count = prev
-        .and_then(parse_auto_reload_loop_guard)
-        .filter(|(ts, _)| now_secs.saturating_sub(*ts) <= AUTO_RELOAD_LOOP_WINDOW_SECS)
-        .map(|(_, count)| count.saturating_add(1))
-        .unwrap_or(1);
-    format!("{now_secs}:{next_count}")
-}
-
-fn auto_reload_loop_guard_tripped_at(raw: Option<&str>, now_secs: u64) -> bool {
-    raw.and_then(parse_auto_reload_loop_guard)
-        .is_some_and(|(ts, count)| {
-            now_secs.saturating_sub(ts) <= AUTO_RELOAD_LOOP_WINDOW_SECS
-                && count >= AUTO_RELOAD_LOOP_MAX_ATTEMPTS
-        })
 }
 
 pub(super) fn record_auto_reload_attempt() {
