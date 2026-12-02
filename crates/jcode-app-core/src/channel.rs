@@ -172,22 +172,17 @@ impl TelegramChannel {
         }
     }
 
-    /// Deliver one message to a real session and return the assistant text.
-    ///
-    /// MEASURED 2026-12-02: this path used to be `runner.inject_message(..)`, which
-    /// pushes the text into the ambient cycle. The owner requires the telegram
-    /// surface and ambient to stay independent, so the message goes to a session
-    /// through the server protocol instead: subscribe (reusing the stored session
-    /// id for continuity), send the text, collect the answer.
+    /// Subscribe to the stored session and wait for the server to assign it.
     ///
     /// reference: tokio::time::timeout docs (https://docs.rs/tokio/latest/tokio/time/fn.timeout.html,
     /// read 2026-12-02): it returns Result<T, Elapsed> and cancels the inner future on
-    /// expiry, which is exactly the bound needed so the reply loop never stalls.
-    async fn deliver_to_session(&self, text: &str) -> anyhow::Result<String> {
+    /// expiry, which is the bound that keeps the reply loop from stalling.
+    async fn attach(
+        client: &mut crate::server::Client,
+        target: Option<String>,
+    ) -> anyhow::Result<()> {
         use crate::protocol::ServerEvent;
 
-        let mut client = crate::server::Client::connect().await?;
-        let target = load_telegram_session();
         let working_dir = std::env::var("JCODE_TELEGRAM_WORKING_DIR").ok();
         client
             .subscribe_with_info(working_dir, None, target, false, false)
@@ -202,7 +197,7 @@ impl TelegramChannel {
             match tokio::time::timeout(remaining, client.read_event()).await {
                 Ok(Ok(ServerEvent::SessionId { session_id })) => {
                     store_telegram_session(&session_id);
-                    break;
+                    return Ok(());
                 }
                 Ok(Ok(ServerEvent::Error { message, .. })) => anyhow::bail!(message),
                 Ok(Ok(_)) => continue,
@@ -210,6 +205,11 @@ impl TelegramChannel {
                 Err(_) => anyhow::bail!("server did not assign a session within 30s"),
             }
         }
+    }
+
+    /// Send the text on an attached client and collect the assistant answer.
+    async fn run_turn(client: &mut crate::server::Client, text: &str) -> anyhow::Result<String> {
+        use crate::protocol::ServerEvent;
 
         let request_id = client.send_message(text).await?;
         let mut answer = String::new();
@@ -231,6 +231,38 @@ impl TelegramChannel {
             }
         }
         Ok(answer)
+    }
+
+    /// Deliver one message to a real session and return the assistant text.
+    ///
+    /// MEASURED 2026-12-02: this path used to be `runner.inject_message(..)`, which
+    /// pushes the text into the ambient cycle. The owner requires the telegram
+    /// surface and ambient to stay independent, so the message goes to a session
+    /// through the server protocol instead: subscribe (reusing the stored session
+    /// id for continuity), send the text, collect the answer.
+    ///
+    /// A stored session id can outlive its session file (deleted by hand, garbage
+    /// collected, or written under another home). Without recovery every later
+    /// message would fail forever with only an error in the chat, so a failed
+    /// attach drops the stored id and retries once with a fresh session. The
+    /// retry happens before the text is sent, so a long turn is never repeated.
+    async fn deliver_to_session(&self, text: &str) -> anyhow::Result<String> {
+        let target = load_telegram_session();
+        let mut client = crate::server::Client::connect().await?;
+        if let Err(first) = Self::attach(&mut client, target.clone()).await {
+            if target.is_none() {
+                return Err(first);
+            }
+            logging::warn(&format!(
+                "telegram: stored session unusable ({}), retrying with a fresh session",
+                first
+            ));
+            clear_telegram_session();
+            let mut fresh = crate::server::Client::connect().await?;
+            Self::attach(&mut fresh, None).await?;
+            return Self::run_turn(&mut fresh, text).await;
+        }
+        Self::run_turn(&mut client, text).await
     }
 }
 
@@ -971,6 +1003,25 @@ fn store_telegram_session(session_id: &str) {
     }
     if let Err(e) = std::fs::write(&path, session_id) {
         logging::warn(&format!("telegram: cannot store session id: {}", e));
+    }
+}
+
+/// Forget the stored session so the next message starts a fresh conversation.
+///
+/// Used when a stored id can no longer be attached to (the session file was
+/// deleted or collected) so the chat recovers instead of failing forever.
+fn clear_telegram_session() {
+    let Some(path) = telegram_session_path() else {
+        return;
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => logging::info("telegram: cleared stored session id"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => logging::warn(&format!(
+            "telegram: cannot clear {}: {}",
+            path.display(),
+            e
+        )),
     }
 }
 
