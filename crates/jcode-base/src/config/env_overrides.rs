@@ -1050,12 +1050,27 @@ fn parse_env_bool(raw: &str) -> Option<bool> {
 /// `telegram_reply_enabled` to false while the file said true, and the only
 /// trace was a registration line that nobody read. Say so in the log instead.
 fn warn_if_env_differs(key: &str, env_value: bool, config_value: bool) {
-    if env_value != config_value {
-        crate::logging::warn(&format!(
-            "{key}={env_value} overrides config.toml ({key} was {config_value}); \
-             unset {key} to let the config file decide"
-        ));
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    if env_value == config_value {
+        return;
     }
+    // Config is loaded once per session/channel in the same process; without this
+    // the warning fired 78 times in two minutes and trained everyone to ignore it.
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let first = warned
+        .lock()
+        .map(|mut seen| seen.insert(key.to_string()))
+        .unwrap_or(true);
+    if !first {
+        return;
+    }
+    crate::logging::warn(&format!(
+        "{key}={env_value} overrides config.toml ({key} was {config_value}); \
+         unset {key} to let the config file decide"
+    ));
 }
 
 fn parse_env_list(raw: &str) -> Vec<String> {
