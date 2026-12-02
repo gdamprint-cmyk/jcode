@@ -846,6 +846,43 @@ mod tests {
         assert!(reg.channel_names().iter().any(|n| n == "jade_relay"));
     }
 
+    /// Telegram registration has no test of its own before this one; the channel
+    /// was verified only by hand on a live host (chat 110866594). The registry
+    /// needs BOTH a token and a chat_id, so the incomplete cases are the ones
+    /// worth pinning: a token without a chat_id must not register a channel that
+    /// could never receive anything.
+    #[test]
+    fn test_telegram_registry_wiring() {
+        // Disabled: not registered.
+        let cfg = SafetyConfig::default();
+        let reg = ChannelRegistry::from_config(&cfg);
+        assert!(!reg.channel_names().iter().any(|n| n == "telegram"));
+
+        // Enabled but empty: skipped.
+        let mut cfg = SafetyConfig {
+            telegram_enabled: true,
+            ..SafetyConfig::default()
+        };
+        let reg = ChannelRegistry::from_config(&cfg);
+        assert!(!reg.channel_names().iter().any(|n| n == "telegram"));
+
+        // Token without chat_id: still skipped, the pair is required.
+        cfg.telegram_bot_token = Some("123:abc".to_string());
+        let reg = ChannelRegistry::from_config(&cfg);
+        assert!(!reg.channel_names().iter().any(|n| n == "telegram"));
+
+        // Complete pair: registered, and the send path is offered even when
+        // replies are disabled (notification-only setup).
+        cfg.telegram_chat_id = Some("110866594".to_string());
+        cfg.telegram_reply_enabled = false;
+        let reg = ChannelRegistry::from_config(&cfg);
+        assert!(reg.channel_names().iter().any(|n| n == "telegram"));
+        assert!(reg
+            .send_enabled()
+            .iter()
+            .any(|c| c.name() == "telegram"));
+    }
+
     /// Live end-to-end test against the real Jade relay. Ignored by default;
     /// run with the relay env vars set:
     ///   JADE_RELAY_API_BASE, JADE_RELAY_TOKEN, JADE_RELAY_TOKEN_ID,
