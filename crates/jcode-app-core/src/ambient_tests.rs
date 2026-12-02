@@ -279,6 +279,57 @@ fn test_ambient_state_record_cycle_with_schedule() {
     assert!(matches!(state.status, AmbientStatus::Scheduled { .. }));
 }
 
+/// A queued item far in the future must not stop the runner from cycling.
+///
+/// MEASURED 2026-12-03 on this host: the weekly instrument cycle asked for a
+/// wake 10080 minutes out, `record_cycle` copied that into `next_wake`, and the
+/// runner answered "not time to run" for a whole day with 0 cycles, so nothing
+/// ever reached Telegram. The request still queues its item; only the runner's
+/// own sleep is capped at the configured cadence maximum.
+#[test]
+fn test_far_future_schedule_request_caps_the_runner_wake() {
+    let mut state = AmbientState::default();
+    let before = Utc::now();
+
+    let result = AmbientCycleResult {
+        summary: "Week scheduled".into(),
+        memories_modified: 0,
+        compactions: 0,
+        proactive_work: None,
+        next_schedule: Some(ScheduleRequest {
+            wake_in_minutes: Some(10080),
+            wake_at: None,
+            context: "weekly inventory".into(),
+            priority: Priority::Normal,
+            target: ScheduleTarget::Ambient,
+            created_by_session: "ambient_test".into(),
+            working_dir: None,
+            task_description: None,
+            relevant_files: Vec::new(),
+            git_branch: None,
+            additional_context: None,
+        }),
+        started_at: Utc::now() - Duration::seconds(10),
+        ended_at: Utc::now(),
+        status: CycleStatus::Complete,
+        conversation: None,
+    };
+
+    state.record_cycle(&result);
+
+    let next_wake = match state.status {
+        AmbientStatus::Scheduled { next_wake } => next_wake,
+        other => panic!("expected a scheduled wake, got {other:?}"),
+    };
+    let cap_minutes = crate::config::config().ambient.max_interval_minutes.max(1);
+    let cap = before + Duration::minutes(cap_minutes as i64) + Duration::seconds(5);
+    assert!(
+        next_wake <= cap,
+        "next_wake {next_wake} must stay inside the {cap_minutes} minute cadence, not the requested 10080"
+    );
+    assert!(next_wake > before + Duration::minutes(cap_minutes as i64) - Duration::minutes(1));
+}
+
 #[test]
 fn test_ambient_lock_release() {
     // Use a temp dir so we don't conflict with real state

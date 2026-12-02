@@ -127,11 +127,25 @@ impl AmbientState {
         match result.status {
             CycleStatus::Complete => {
                 if let Some(ref req) = result.next_schedule {
-                    let next = req.wake_at.unwrap_or_else(|| {
+                    let requested = req.wake_at.unwrap_or_else(|| {
                         Utc::now()
                             + chrono::Duration::minutes(req.wake_in_minutes.unwrap_or(30) as i64)
                     });
-                    self.status = AmbientStatus::Scheduled { next_wake: next };
+                    // A schedule request decides WHEN THE ITEM IS QUEUED (the
+                    // request is enqueued by `AmbientManager::record_cycle_result`
+                    // and delivered when due), not how long the runner sleeps.
+                    // Letting a distant request also move the runner's own wake
+                    // froze every cycle in between: MEASURED 2026-12-03, the
+                    // weekly instrument cycle asked for a wake 10080 minutes out
+                    // and the runner logged "not time to run" 51 times with 0
+                    // cycles for a day, so no ambient report reached Telegram at
+                    // all. Cap the sleep at the configured cadence maximum, which
+                    // is the same bound the adaptive scheduler already applies.
+                    let cap_minutes = crate::config::config().ambient.max_interval_minutes.max(1);
+                    let cap = Utc::now() + chrono::Duration::minutes(cap_minutes as i64);
+                    self.status = AmbientStatus::Scheduled {
+                        next_wake: requested.min(cap),
+                    };
                 } else {
                     self.status = AmbientStatus::Idle;
                 }
