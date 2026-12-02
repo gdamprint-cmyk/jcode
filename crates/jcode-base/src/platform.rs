@@ -636,8 +636,15 @@ fn supervise_replacement(replacement_pid: u32, successor_name: Option<String>) -
         exe_name,
     };
     let exit = crate::exec_supervisor::wait_for_client_exit(&target);
+    // The pids are what makes a release attributable afterwards: the log line
+    // used to name neither the supervisor nor the successor, so a pane released
+    // with no reload in flight (measured 2026-12-02 01:58:20/38, three panes)
+    // could not be matched to the client chain that produced it.
     crate::logging::info(&format!(
-        "replace_process: supervisor finished ({exit:?}); releasing the pane"
+        "replace_process: supervisor finished ({exit:?}); releasing the pane (supervisor_pid={}, successor_pid={}, exe={})",
+        std::process::id(),
+        target.successor_pid,
+        target.exe_name
     ));
     std::process::exit(0);
 }

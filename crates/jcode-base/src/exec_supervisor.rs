@@ -245,8 +245,10 @@ pub fn wait_for_client_exit(target: &SupervisorTarget) -> SupervisorExit {
             // 2026-12-02: ClientGone 4.6 s after a handoff while the clients
             // were alive and kept working).
             crate::logging::info(&format!(
-                "exec supervisor: no client left in the console (successor_alive={successor_alive}, console_has_client={console_has_client:?}, exe={})",
-                target.exe_name
+                "exec supervisor: no client left in the console (successor_alive={successor_alive}, console_has_client={console_has_client:?}, exe={}, supervisor_pid={}, successor_pid={})",
+                target.exe_name,
+                std::process::id(),
+                target.successor_pid
             ));
             return SupervisorExit::ClientGone;
         }
