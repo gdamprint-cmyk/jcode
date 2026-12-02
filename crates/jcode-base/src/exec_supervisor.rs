@@ -208,23 +208,31 @@ pub enum SupervisorExit {
 
 /// Whether the supervisor must keep waiting.
 ///
-/// Two independent signals are used, and the supervisor stops only when both
-/// say "gone":
+/// Three independent signals are used, and the supervisor stops only when all
+/// of them say "gone":
 ///
 /// * `successor_alive`: the spawned process still exists.
 /// * `console_has_client`: another process with the same executable name is
 ///   attached to this console.
+/// * `shell_has_child`: the pane shell (our parent) has a child besides us,
+///   i.e. a client was reparented to it and is still running.
 ///
-/// The second signal is what makes the supervisor survive a CHAIN: when the
+/// The console signal is what makes the supervisor survive a CHAIN: when the
 /// successor re-execs itself, the successor's PID dies but the next client is
-/// already attached to the same console. Waiting for the PID alone would let
-/// the supervisor exit in the middle of a chain, and the pane shell would
-/// wake up and take the console input away from the live client.
-pub fn should_keep_waiting(successor_alive: bool, console_has_client: Option<bool>) -> bool {
-    if successor_alive {
-        return true;
-    }
-    matches!(console_has_client, Some(true))
+/// already attached to the same console. The process-tree signal answers the
+/// same question without trusting the console: measured 2026-12-02 13:10:23,
+/// two panes were released on `successor_alive=false, console_has_client=
+/// Some(false)` and both later showed a shell prompt and a live TUI drawing in
+/// one screen - the pane was handed to its shell under a client that never
+/// stopped drawing.
+pub fn should_keep_waiting(
+    successor_alive: bool,
+    console_has_client: Option<bool>,
+    shell_has_child: Option<bool>,
+) -> bool {
+    successor_alive
+        || matches!(console_has_client, Some(true))
+        || matches!(shell_has_child, Some(true))
 }
 
 /// Wait until no client is left in the console, then return.
@@ -238,14 +246,15 @@ pub fn wait_for_client_exit(target: &SupervisorTarget) -> SupervisorExit {
         let successor_alive = crate::platform::is_process_running(target.successor_pid);
         let console_has_client =
             crate::platform_reparent::console_has_other_process_with_name(&target.exe_name);
-        if !should_keep_waiting(successor_alive, console_has_client) {
+        let shell_has_child = crate::platform_reparent::parent_has_other_child();
+        if !should_keep_waiting(successor_alive, console_has_client, shell_has_child) {
             // Carry the two signals that decided it. Without them a released
             // pane cannot be told apart from a pane whose client really died,
             // and the console scan has been wrong before (measured
             // 2026-12-02: ClientGone 4.6 s after a handoff while the clients
             // were alive and kept working).
             crate::logging::info(&format!(
-                "exec supervisor: no client left in the console (successor_alive={successor_alive}, console_has_client={console_has_client:?}, exe={}, supervisor_pid={}, successor_pid={})",
+                "exec supervisor: no client left in the console (successor_alive={successor_alive}, console_has_client={console_has_client:?}, shell_has_child={shell_has_child:?}, exe={}, supervisor_pid={}, successor_pid={})",
                 target.exe_name,
                 std::process::id(),
                 target.successor_pid
@@ -361,9 +370,9 @@ mod tests {
 
     #[test]
     fn a_live_successor_keeps_the_supervisor_alive() {
-        assert!(should_keep_waiting(true, Some(true)));
-        assert!(should_keep_waiting(true, None));
-        assert!(should_keep_waiting(true, Some(false)));
+        assert!(should_keep_waiting(true, Some(true), Some(true)));
+        assert!(should_keep_waiting(true, None, None));
+        assert!(should_keep_waiting(true, Some(false), Some(false)));
     }
 
     #[test]
@@ -371,17 +380,26 @@ mod tests {
         // The chain case: the successor re-execs, its PID dies, and the next
         // client is already in the console. Exiting here would wake the pane
         // shell and take the console input away from the live client.
-        assert!(should_keep_waiting(false, Some(true)));
+        assert!(should_keep_waiting(false, Some(true), Some(false)));
+    }
+
+    #[test]
+    fn a_client_reparented_to_the_pane_shell_keeps_the_supervisor_alive() {
+        // Measured 2026-12-02 13:10:23: the console scan said "no client" while
+        // a TUI was still drawing. The process tree still showed the shell with
+        // a child, so holding the pane is the correct verdict.
+        assert!(should_keep_waiting(false, Some(false), Some(true)));
+        assert!(should_keep_waiting(false, None, Some(true)));
     }
 
     #[test]
     fn the_supervisor_exits_when_no_client_is_left() {
-        assert!(!should_keep_waiting(false, Some(false)));
+        assert!(!should_keep_waiting(false, Some(false), Some(false)));
     }
 
     #[test]
     fn the_supervisor_exits_when_the_console_cannot_be_scanned_and_the_successor_is_gone() {
-        assert!(!should_keep_waiting(false, None));
+        assert!(!should_keep_waiting(false, None, None));
     }
 
     #[test]

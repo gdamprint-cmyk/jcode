@@ -185,6 +185,32 @@ pub fn parent_is_console_shell() -> bool {
 ///
 /// `None` means the console could not be scanned (no console attached, or
 /// the API refused). The caller treats that as "unknown", never as "gone".
+/// Whether the pane shell (our parent) still has a child process besides us.
+///
+/// A successor client is reparented to the pane shell, so it becomes our
+/// sibling. This asks the SAME question the console scan asks, but reads the
+/// process tree instead of the console: `GetConsoleProcessList` has reported
+/// "no client" while a TUI was still drawing (measured 2026-12-02 13:10:23 -
+/// two panes released, and both then showed a shell prompt and a live TUI in
+/// one screen), and a wrong "gone" hands the pane to its shell under a live
+/// client, which is the corruption the user sees as "the pane fell out".
+///
+/// `None` means the process table could not be read; the caller treats that as
+/// unknown, never as "gone".
+pub fn parent_has_other_child() -> Option<bool> {
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let parents = process_parent_map();
+    let shell = *parents.get(&self_pid)?;
+    if shell == 0 {
+        return None;
+    }
+    Some(
+        parents
+            .iter()
+            .any(|(pid, parent)| *parent == shell && *pid != self_pid),
+    )
+}
+
 pub fn console_has_other_process_with_name(exe_name: &str) -> Option<bool> {
     let processes = console_process_list()?;
     let self_pid = unsafe { GetCurrentProcessId() };
