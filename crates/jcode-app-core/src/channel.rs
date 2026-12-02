@@ -334,7 +334,15 @@ impl MessageChannel for TelegramChannel {
                             .as_deref()
                         {
                             Some("/start") | Some("/help") => Some(TELEGRAM_HELP.to_string()),
-                            Some("/status") => Some(telegram_status_text(&runner.status_json().await)),
+                            Some("/status") => {
+                                let stored = load_telegram_session();
+                                let dir = telegram_working_dir();
+                                Some(telegram_status_text(
+                                    &runner.status_json().await,
+                                    stored.as_deref(),
+                                    dir.as_deref(),
+                                ))
+                            }
                             Some("/queue") => Some(telegram_queue_text(&runner.queue_json().await)),
                             Some("/cwd") => Some(telegram_cwd_command(trimmed)),
                             _ => None,
@@ -973,7 +981,11 @@ fn telegram_queue_text(queue_json: &str) -> String {
 }
 
 /// One screen of runtime state, not raw JSON: a phone chat is not a debug socket.
-fn telegram_status_text(status_json: &str) -> String {
+fn telegram_status_text(
+    status_json: &str,
+    chat_session: Option<&str>,
+    chat_dir: Option<&str>,
+) -> String {
     let value: serde_json::Value = match serde_json::from_str(status_json) {
         Ok(value) => value,
         Err(_) => return "status unavailable".to_string(),
@@ -990,7 +1002,7 @@ fn telegram_status_text(status_json: &str) -> String {
 
     let overdue = count("overdue_queue_count");
     let mut text = format!(
-        "jcode: {status} · loop {}\nqueue {}{} · sessions {}",
+        "jcode: {status} · ambient {}\nqueue {}{} · sessions {}",
         if loop_running { "running" } else { "stopped" },
         count("queue_count"),
         if overdue > 0 {
@@ -1007,6 +1019,13 @@ fn telegram_status_text(status_json: &str) -> String {
             .unwrap_or("-");
         text.push_str(&format!("\nnext: {} at {}", preview, due));
     }
+    // The chat is its own session now, not the ambient loop, so a status reply
+    // has to say which session it continues and where that session runs.
+    text.push_str(&format!(
+        "\nchat: {} in {}",
+        chat_session.unwrap_or("a new session per message"),
+        chat_dir.unwrap_or("the server directory")
+    ));
     text
 }
 
@@ -1288,14 +1307,28 @@ mod tests {
         assert!(TELEGRAM_HELP.contains("/status"));
         assert!(TELEGRAM_HELP.contains("/queue"));
 
-        let status_reply = telegram_status_text(status);
+        let status_reply = telegram_status_text(status, None, None);
         assert!(status_reply.contains("jcode: idle"), "{status_reply}");
         assert!(status_reply.contains("queue 2 (1 overdue)"), "{status_reply}");
         assert!(status_reply.contains("sessions 3"), "{status_reply}");
         assert!(status_reply.contains("nightly audit"), "{status_reply}");
+        assert!(
+            status_reply.contains("chat: a new session per message in the server directory"),
+            "{status_reply}"
+        );
+
+        let chat_status =
+            telegram_status_text(status, Some("session_otter_1_abc"), Some("C:\\proj"));
+        assert!(
+            chat_status.contains("chat: session_otter_1_abc in C:\\proj"),
+            "{chat_status}"
+        );
 
         // Malformed state JSON must not panic.
-        assert_eq!(telegram_status_text("not json"), "status unavailable");
+        assert_eq!(
+            telegram_status_text("not json", None, None),
+            "status unavailable"
+        );
         assert_eq!(telegram_queue_text("not json"), "queue unavailable");
         assert_eq!(telegram_queue_text("[]"), "queue is empty");
 
