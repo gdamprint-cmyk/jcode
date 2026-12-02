@@ -332,6 +332,10 @@ impl TelegramChannel {
     async fn deliver_with_progress(&self, text: &str) -> anyhow::Result<String> {
         let progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let started = std::time::Instant::now();
+        // The owner chooses how much the chat shows: `0` keeps the typing status
+        // only, `1` follows the answer tail, `2` a longer tail.
+        let verbose = telegram_verbose_level();
+        let tail_chars = if verbose >= 2 { 1800 } else { 900 };
         let mut preview_id: i64 = 0;
         let mut last_sent = String::new();
         let turn = self.deliver_to_session(text, Some(progress.clone()));
@@ -368,14 +372,14 @@ impl TelegramChannel {
                         .lock()
                         .map(|view| view.clone())
                         .unwrap_or_default();
-                    if partial.trim().is_empty() {
+                    if partial.trim().is_empty() || verbose == 0 {
                         continue;
                     }
                     let body = format!(
                         "⏳ {} с · {} символов\n\n{}",
                         started.elapsed().as_secs(),
                         partial.chars().count(),
-                        clip_tail(&partial, 900)
+                        clip_tail(&partial, tail_chars)
                     );
                     if body == last_sent {
                         continue;
@@ -528,6 +532,7 @@ impl MessageChannel for TelegramChannel {
                             Some("/last") => Some(telegram_last_report_text()),
                             Some("/sessions") => Some(telegram_sessions_reply()),
                             Some("/use") => Some(telegram_use_reply(trimmed)),
+                            Some("/verbose") => Some(telegram_verbose_command(trimmed)),
                             _ => None,
                         };
                         if let Some(reply) = reply {
@@ -1111,6 +1116,7 @@ Send any text to talk to the agent.
 /new - forget this chat's session; the next message starts a fresh one
 /sessions - recent sessions on this machine, newest first
 /use <n|name> - bind this chat to one of them
+/verbose 0|1|2 - how much to show while a turn runs (0 quiet, 1 tail, 2 long tail)
 /last - full text of the last ambient report
 /help - this message
 
@@ -1341,6 +1347,62 @@ fn clip_tail(text: &str, limit: usize) -> String {
     }
     let tail: String = text.chars().skip(count - limit).collect();
     format!("…{tail}")
+}
+
+/// Detail level of the live progress message, mirroring the reference bot's
+/// `/verbose 0|1|2` (claude-code-telegram README, fetched 2026-12-02).
+fn telegram_verbose_path() -> Option<std::path::PathBuf> {
+    crate::storage::jcode_dir()
+        .ok()
+        .map(|dir| dir.join("telegram").join("verbose"))
+}
+
+fn telegram_verbose_level() -> u8 {
+    telegram_verbose_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| text.trim().parse::<u8>().ok())
+        .map(|level| level.min(2))
+        .unwrap_or(1)
+}
+
+fn store_telegram_verbose(level: u8) {
+    let Some(path) = telegram_verbose_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        logging::warn(&format!("telegram: cannot create {}: {}", parent.display(), e));
+        return;
+    }
+    if let Err(e) = std::fs::write(&path, level.to_string()) {
+        logging::warn(&format!("telegram: cannot store verbose level: {}", e));
+    }
+}
+
+fn clamp_verbose(level: u8) -> u8 {
+    level.min(2)
+}
+
+/// `/verbose` shows the level, `/verbose 0|1|2` sets it.
+fn telegram_verbose_command(text: &str) -> String {
+    let current = telegram_verbose_level();
+    let Some(arg) = text.split_whitespace().nth(1) else {
+        return format!(
+            "verbose {current}\n0 - только «печатает», без промежуточного сообщения\n1 - хвост ответа в одном редактируемом сообщении\n2 - длинный хвост (1800 символов)\n/verbose 0|1|2 меняет уровень"
+        );
+    };
+    let Ok(level) = arg.parse::<u8>() else {
+        return format!("verbose: нужен 0, 1 или 2 (сейчас {current})");
+    };
+    let level = clamp_verbose(level);
+    store_telegram_verbose(level);
+    logging::info(&format!("telegram: verbose level set to {level}"));
+    match level {
+        0 => "verbose 0: только «печатает», ответ придёт целиком".to_string(),
+        1 => "verbose 1: хвост ответа в одном сообщении, правится на ходу".to_string(),
+        _ => "verbose 2: длинный хвост (1800 символов) в одном сообщении".to_string(),
+    }
 }
 
 /// One row of `/sessions`: what a phone needs to recognise a session.
@@ -1609,6 +1671,14 @@ fn telegram_cwd_command(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbose_levels_cap_at_two_so_the_ui_never_gets_a_level_it_cannot_render() {
+        assert_eq!(clamp_verbose(0), 0);
+        assert_eq!(clamp_verbose(1), 1);
+        assert_eq!(clamp_verbose(2), 2);
+        assert_eq!(clamp_verbose(9), 2);
+    }
 
     #[test]
     fn clip_tail_keeps_the_end_of_a_growing_answer() {
