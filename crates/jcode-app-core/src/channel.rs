@@ -272,7 +272,23 @@ impl TelegramChannel {
             Self::attach(&mut fresh, None).await?;
             return Self::run_turn(&mut fresh, text).await;
         }
-        Self::run_turn(&mut client, text).await
+        match Self::run_turn(&mut client, text).await {
+            Ok(answer) => Ok(answer),
+            // MEASURED 2026-12-02: the live delivery check hit this after a landing
+            // interrupted a turn in the stored session. Without recovery the chat
+            // went silent: the channel accepted the message and no answer came
+            // back, with only an error line in the log.
+            Err(e) if target.is_some() && session_busy_error(&e.to_string()) => {
+                logging::warn(
+                    "telegram: stored session is still busy, retrying in a fresh session",
+                );
+                clear_telegram_session();
+                let mut fresh = crate::server::Client::connect().await?;
+                Self::attach(&mut fresh, None).await?;
+                Self::run_turn(&mut fresh, text).await
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -942,6 +958,15 @@ Send any text to talk to the agent.
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
 
+/// The server refuses a second concurrent turn in one session with exactly this
+/// text, measured 2026-12-02 by the live delivery check after a landing
+/// interrupted the stored session's turn.
+fn session_busy_error(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("already processing a message")
+}
+
 /// A message from another chat is dropped on purpose, but a silent drop is
 /// invisible: a message that "never arrived" then leaves no trace in the log.
 fn telegram_foreign_sender_warning(chat_id: &str, expected: &str) -> String {
@@ -1428,6 +1453,15 @@ mod tests {
     }
 
     #[test]
+    fn session_busy_error_matches_only_the_server_refusal() {
+        assert!(session_busy_error("Already processing a message"));
+        assert!(session_busy_error("error: already processing a message"));
+        assert!(!session_busy_error("target session not found: session_x"));
+        assert!(!session_busy_error("connection reset by peer"));
+        assert!(!session_busy_error(""));
+    }
+
+    #[test]
     fn new_session_reply_states_the_directory() {
         assert_eq!(
             telegram_new_session_reply(true, Some("C:\\proj")),
@@ -1645,5 +1679,46 @@ mod tests {
             "response event should be readable back from the relay"
         );
         eprintln!("LIVE ROUNDTRIP OK: prompt -> poll -> response verified");
+    }
+
+    /// Live proof of the busy-session recovery: one session is given a slow
+    /// turn, then a delivery is attempted against that same stored session.
+    /// Ignored by default because it needs a live server and spends two real
+    /// model turns:
+    ///   cargo test -p jcode-app-core --lib -- --ignored --nocapture busy_recovery_live
+    #[tokio::test]
+    #[ignore = "requires a live jcode server"]
+    async fn test_telegram_busy_recovery_live() {
+        let channel = TelegramChannel::new(String::new(), String::new(), false);
+        clear_telegram_session();
+
+        let mut busy = crate::server::Client::connect()
+            .await
+            .expect("connect to the live server");
+        TelegramChannel::attach(&mut busy, None)
+            .await
+            .expect("attach a session to occupy");
+        let busy_session = load_telegram_session().expect("the occupied session is stored");
+        busy.send_message("Run this shell command: Start-Sleep -Seconds 90 . Then reply slow-done.")
+            .await
+            .expect("start the slow turn");
+
+        // Let the server actually start the turn before competing with it.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+
+        let answer = channel
+            .deliver_to_session("Reply with the single word: pong")
+            .await
+            .expect("delivery must recover from a busy stored session");
+        assert!(
+            answer.to_lowercase().contains("pong"),
+            "delivery answered something else: {answer}"
+        );
+        let after = load_telegram_session().expect("the new session is stored");
+        assert_ne!(
+            after, busy_session,
+            "recovery must move the chat to a fresh session"
+        );
+        println!("BUSY RECOVERY OK: {busy_session} -> {after}, answer={answer}");
     }
 }
