@@ -171,6 +171,67 @@ impl TelegramChannel {
             client: crate::provider::shared_http_client(),
         }
     }
+
+    /// Deliver one message to a real session and return the assistant text.
+    ///
+    /// MEASURED 2026-12-02: this path used to be `runner.inject_message(..)`, which
+    /// pushes the text into the ambient cycle. The owner requires the telegram
+    /// surface and ambient to stay independent, so the message goes to a session
+    /// through the server protocol instead: subscribe (reusing the stored session
+    /// id for continuity), send the text, collect the answer.
+    ///
+    /// reference: tokio::time::timeout docs (https://docs.rs/tokio/latest/tokio/time/fn.timeout.html,
+    /// read 2026-12-02): it returns Result<T, Elapsed> and cancels the inner future on
+    /// expiry, which is exactly the bound needed so the reply loop never stalls.
+    async fn deliver_to_session(&self, text: &str) -> anyhow::Result<String> {
+        use crate::protocol::ServerEvent;
+
+        let mut client = crate::server::Client::connect().await?;
+        let target = load_telegram_session();
+        let working_dir = std::env::var("JCODE_TELEGRAM_WORKING_DIR").ok();
+        client
+            .subscribe_with_info(working_dir, None, target, false, false)
+            .await?;
+
+        let attach_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let remaining = attach_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("server did not assign a session within 30s");
+            }
+            match tokio::time::timeout(remaining, client.read_event()).await {
+                Ok(Ok(ServerEvent::SessionId { session_id })) => {
+                    store_telegram_session(&session_id);
+                    break;
+                }
+                Ok(Ok(ServerEvent::Error { message, .. })) => anyhow::bail!(message),
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => anyhow::bail!(e),
+                Err(_) => anyhow::bail!("server did not assign a session within 30s"),
+            }
+        }
+
+        let request_id = client.send_message(text).await?;
+        let mut answer = String::new();
+        let idle = std::time::Duration::from_secs(180);
+        loop {
+            match tokio::time::timeout(idle, client.read_event()).await {
+                Ok(Ok(ServerEvent::TextDelta { text })) => answer.push_str(&text),
+                Ok(Ok(ServerEvent::TextReplace { text })) => {
+                    answer = text;
+                }
+                Ok(Ok(ServerEvent::RetryRollback { .. })) => answer.clear(),
+                Ok(Ok(ServerEvent::Done { id })) if id == request_id => break,
+                Ok(Ok(ServerEvent::Error { id, message, .. })) if id == request_id => {
+                    anyhow::bail!(message)
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => anyhow::bail!(e),
+                Err(_) => anyhow::bail!("session produced no completion within 180s"),
+            }
+        }
+        Ok(answer)
+    }
 }
 
 #[async_trait]
@@ -279,17 +340,33 @@ impl MessageChannel for TelegramChannel {
                                     .await;
                             }
                         } else {
-                            let injected = runner.inject_message(trimmed, "telegram").await;
-                            logging::info(&format!(
-                                "telegram reply injected into session injected={}",
-                                injected
-                            ));
-                            let ack = if injected {
-                                format!("💬 Message sent to active session: _{}_", trimmed)
-                            } else {
-                                format!("📋 Message queued, waking agent: _{}_", trimmed)
-                            };
-                            let _ = self.send(&ack).await;
+                            // MEASURED 2026-12-02: this branch used to call
+                            // `runner.inject_message(trimmed, "telegram")`, which pushes the
+                            // text into the ambient cycle. The owner requires telegram and
+                            // ambient to stay independent, so the text goes to a session.
+                            match self.deliver_to_session(trimmed).await {
+                                Ok(answer) if !answer.trim().is_empty() => {
+                                    logging::info(&format!(
+                                        "telegram message delivered to session reply_chars={}",
+                                        answer.chars().count()
+                                    ));
+                                    let _ = self.send(&answer).await;
+                                }
+                                Ok(_) => {
+                                    let _ = self
+                                        .send("✅ Доставлено в сессию; текста в ответе нет.")
+                                        .await;
+                                }
+                                Err(e) => {
+                                    logging::error(&format!(
+                                        "telegram delivery to session failed: {}",
+                                        e
+                                    ));
+                                    let _ = self
+                                        .send(&format!("❌ Не удалось дойти до сессии: {}", e))
+                                        .await;
+                                }
+                            }
                         }
                     }
                 }
@@ -867,6 +944,36 @@ fn telegram_status_text(status_json: &str) -> String {
     text
 }
 
+/// Where the telegram surface remembers which session the chat continues.
+fn telegram_session_path() -> Option<std::path::PathBuf> {
+    crate::storage::jcode_dir()
+        .ok()
+        .map(|dir| dir.join("telegram").join("session"))
+}
+
+fn load_telegram_session() -> Option<String> {
+    let path = telegram_session_path()?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+fn store_telegram_session(session_id: &str) {
+    let Some(path) = telegram_session_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        logging::warn(&format!("telegram: cannot create {}: {}", parent.display(), e));
+        return;
+    }
+    if let Err(e) = std::fs::write(&path, session_id) {
+        logging::warn(&format!("telegram: cannot store session id: {}", e));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1032,6 +1139,51 @@ mod tests {
         assert!(queue_reply.contains("nightly audit"), "{queue_reply}");
         assert!(queue_reply.contains("! 2026-12-03T01:00:00Z"), "{queue_reply}");
         assert!(queue_reply.contains("fallback text"), "{queue_reply}");
+    }
+
+    /// The owner requires the telegram surface and ambient to stay independent
+    /// (archived goal `telegram-surface-cleanup`). MEASURED 2026-12-02: the reply
+    /// path called `runner.inject_message(..)`, which pushed the text into the
+    /// ambient cycle, so this pins that the coupling does not come back.
+    #[test]
+    fn test_telegram_reply_path_is_not_wired_into_ambient() {
+        // The needles are assembled at runtime so this test's own text cannot
+        // match them, and comment lines are skipped because they document the
+        // removed coupling on purpose.
+        let inject_needle = concat!(".inject_", "message(");
+        let telegram_needle = format!("\"{}\"", "telegram");
+        let offenders: Vec<&str> = include_str!("channel.rs")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| line.contains(inject_needle) && line.contains(&telegram_needle))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "telegram must deliver to a session, never into the ambient runner: {offenders:?}"
+        );
+    }
+
+    /// Live check of the decoupled delivery path against the daemon that is
+    /// running right now: it proves the reply comes from a SESSION and not from
+    /// the ambient cycle. Ignored by default because it needs a live server and
+    /// spends one real model turn:
+    ///   cargo test -p jcode-app-core --lib -- --ignored --nocapture telegram_delivery_live
+    #[tokio::test]
+    #[ignore = "requires a live jcode server"]
+    async fn test_telegram_delivery_live() {
+        let channel = TelegramChannel::new(String::new(), String::new(), false);
+        let answer = channel
+            .deliver_to_session("Reply with the single word: pong")
+            .await
+            .expect("session delivery");
+        assert!(!answer.trim().is_empty(), "session answered nothing");
+        assert!(
+            tokio::fs::try_exists(&telegram_session_path().expect("session path"))
+                .await
+                .unwrap_or(false),
+            "the telegram session id must be stored for continuity"
+        );
+        println!("live answer: {answer}");
     }
 
     /// Live end-to-end test against the real Jade relay. Ignored by default;
