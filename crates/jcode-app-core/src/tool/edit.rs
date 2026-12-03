@@ -402,8 +402,17 @@ fn extract_context(
 }
 
 fn flexible_match_hint(content: &str, old_string: &str, file_path: &str) -> String {
+    // The repo is CRLF and `str::lines()` strips the CR, so a hint that joins
+    // the matched window with "\n" hands the caller text that will fail again
+    // on the same file. Rebuild with the file's own terminator and say so.
+    let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let trimmed = old_string.trim();
-    if !trimmed.is_empty() && trimmed != old_string && content.contains(trimmed) {
+    if !trimmed.is_empty()
+        && trimmed != old_string
+        && content
+            .replace("\r\n", "\n")
+            .contains(&trimmed.replace("\r\n", "\n"))
+    {
         return "old_string not found exactly, but found after trimming whitespace. \
                 Use the exact string from the file, including leading/trailing whitespace."
             .to_string();
@@ -418,10 +427,19 @@ fn flexible_match_hint(content: &str, old_string: &str, file_path: &str) -> Stri
                 .zip(old_lines.iter())
                 .all(|(a, b)| a.trim() == b.trim())
             {
+                // Show the EXACT bytes of the matched window, with this file's
+                // line terminator, so the retry is a copy and cannot fail again.
+                let actual = window
+                    .iter()
+                    .take(40)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(nl);
                 return format!(
-                    "old_string not found exactly, but found with different indentation around line {}. \
-                     Preserve the exact whitespace from the file.",
-                    i + 1
+                    "old_string not found exactly: the text at lines {}-{} differs only in \
+                     indentation or line endings. Copy it verbatim from the file:\n{actual}",
+                    i + 1,
+                    i + old_lines.len()
                 );
             }
         }

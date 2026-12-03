@@ -451,6 +451,17 @@ impl Registry {
         timings.push((name.to_string(), start.elapsed().as_millis()));
     }
 
+    /// Parameters schema for one registered tool.
+    ///
+    /// `batch` uses it to coerce scalar arguments the model sent as strings
+    /// (`{"limit": "5"}` for an integer field), which serde then rejects with
+    /// `invalid type: string "5", expected usize`. Measured 2026-12-03: 98 such
+    /// rejections in the self-learn ledger, all from batch sub-calls.
+    pub(crate) async fn tool_parameters_schema(&self, name: &str) -> Option<Value> {
+        let tools = self.tools.read().await;
+        tools.get(name).map(|tool| tool.parameters_schema())
+    }
+
     /// Create a lightweight empty registry (no tools, no skill loading).
     /// Used by remote-mode clients that don't execute tools locally.
     pub fn empty() -> Self {

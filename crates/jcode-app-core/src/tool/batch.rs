@@ -180,6 +180,59 @@ fn normalize_batch_input(mut input: Value) -> Value {
     input
 }
 
+/// Coerce scalar arguments the model sent as strings into the type its own
+/// schema declares.
+///
+/// MEASURED 2026-12-03 in the self-learn ledger: 98 batch sub-calls failed with
+/// `invalid type: string "5", expected usize` (and 19 more with `u64`) because a
+/// nested argument arrived quoted. The nested tool then rejected the whole
+/// sub-call, so the caller had to retry with the same value unquoted. The fix
+/// belongs here, once, instead of in every tool's deserializer.
+fn coerce_scalar_strings(params: &mut Value, schema: &Value) {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    for (key, value) in obj.iter_mut() {
+        let Some(kind) = props
+            .get(key)
+            .and_then(|prop| prop.get("type"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(text) = value.as_str().map(str::trim) else {
+            continue;
+        };
+        match kind {
+            "integer" => {
+                if let Ok(n) = text.parse::<i64>() {
+                    *value = json!(n);
+                }
+            }
+            "number" => {
+                if let Ok(n) = text.parse::<f64>() {
+                    *value = json!(n);
+                }
+            }
+            "boolean" => match text.to_ascii_lowercase().as_str() {
+                "true" => *value = json!(true),
+                "false" => *value = json!(false),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+async fn coerce_against_tool_schema(registry: &Registry, tool: &str, params: &mut Value) {
+    if let Some(schema) = registry.tool_parameters_schema(tool).await {
+        coerce_scalar_strings(params, &schema);
+    }
+}
+
 #[async_trait]
 impl Tool for BatchTool {
     fn name(&self) -> &str {
@@ -223,20 +276,18 @@ impl Tool for BatchTool {
         // Execute all tools in parallel, emitting progress events as each completes
         let num_tools = params.tool_calls.len();
         use futures::StreamExt;
-        let subcalls: Vec<(usize, String, Value)> = params
-            .tool_calls
-            .into_iter()
-            .enumerate()
-            .map(|(i, tc)| {
-                let (tool_name, parameters) = tc.resolved_parameters();
-                // Display and dispatch the canonical name (e.g. `functions.bash`
-                // -> `bash`) while keeping SDK custom tool names intact.
-                let tool_name =
-                    Registry::resolve_tool_name_for_session(&ctx.session_id, &tool_name)
-                        .to_string();
-                (i, tool_name, parameters)
-            })
-            .collect();
+        let mut subcalls: Vec<(usize, String, Value)> = Vec::with_capacity(num_tools);
+        for (i, tc) in params.tool_calls.into_iter().enumerate() {
+            let (tool_name, mut parameters) = tc.resolved_parameters();
+            // Display and dispatch the canonical name (e.g. `functions.bash`
+            // -> `bash`) while keeping SDK custom tool names intact.
+            let tool_name = Registry::resolve_tool_name_for_session(&ctx.session_id, &tool_name)
+                .to_string();
+            // A quoted number is a caller mistake, not a reason to fail the
+            // sub-call: the target tool's own schema says what it wanted.
+            coerce_against_tool_schema(&registry, &tool_name, &mut parameters).await;
+            subcalls.push((i, tool_name, parameters));
+        }
 
         let mut running: HashMap<usize, ToolCall> = subcalls
             .iter()
