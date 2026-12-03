@@ -354,9 +354,44 @@ impl TelegramChannel {
             // went silent: the channel accepted the message and no answer came
             // back, with only an error line in the log.
             Err(e) if target.is_some() && session_busy_error(&e.to_string()) => {
-                logging::warn(
-                    "telegram: stored session is still busy, retrying in a fresh session",
-                );
+                // MEASURED 2026-12-03 08:35: switching to a fresh session loses the
+                // conversation, and the answer then read as the agent ignoring what
+                // was said before. "Already processing a message" usually means the
+                // previous turn is still finishing, so wait for it and keep the
+                // context; only a budget that runs out falls back to a new session.
+                // reference: https://github.com/tokio-rs/tokio/blob/master/tokio/src/time/sleep.rs
+                // (fetched 2026-12-03): `sleep(duration)` waits until the duration has
+                // elapsed, millisecond granularity, cancelled by dropping the future.
+                let mut attempt: u32 = 0;
+                while let Some(delay) = busy_retry_delay(attempt) {
+                    if stop.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        anyhow::bail!("turn stopped while waiting for the busy session");
+                    }
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    logging::info(&format!(
+                        "telegram: stored session still busy, retry {attempt}"
+                    ));
+                    let mut retry_client = crate::server::Client::connect().await?;
+                    if Self::attach(&mut retry_client, target.clone()).await.is_err() {
+                        break;
+                    }
+                    match Self::run_turn(
+                        &mut retry_client,
+                        text,
+                        progress.clone(),
+                        stop.clone(),
+                    )
+                    .await
+                    {
+                        Ok(answer) => return Ok(answer),
+                        Err(retry_error) if session_busy_error(&retry_error.to_string()) => {
+                            continue;
+                        }
+                        Err(retry_error) => return Err(retry_error),
+                    }
+                }
+                logging::warn("telegram: stored session stayed busy, retrying in a fresh session");
                 clear_telegram_session();
                 let mut fresh = crate::server::Client::connect().await?;
                 Self::attach(&mut fresh, None).await?;
@@ -1354,6 +1389,17 @@ fn is_stop_command(text: &str) -> bool {
     word == "/stop" || word.starts_with("/stop@")
 }
 
+/// How long to wait before retrying a busy stored session, or `None` when the retry
+/// budget is spent.
+///
+/// Bounded on purpose: a genuinely long turn must not hold the chat forever, and the
+/// fallback (a fresh session plus the switch notice) at least answers.
+fn busy_retry_delay(attempt: u32) -> Option<std::time::Duration> {
+    const RETRIES: u32 = 6;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    (attempt < RETRIES).then_some(WAIT)
+}
+
 /// The server refuses a second concurrent turn in one session with exactly this
 /// text, measured 2026-12-02 by the live delivery check after a landing
 /// interrupted the stored session's turn.
@@ -2278,6 +2324,16 @@ mod tests {
         assert!(queue_reply.contains("nightly audit"), "{queue_reply}");
         assert!(queue_reply.contains("! 2026-12-03T01:00:00Z"), "{queue_reply}");
         assert!(queue_reply.contains("fallback text"), "{queue_reply}");
+    }
+
+    #[test]
+    fn busy_session_retry_is_bounded_then_falls_back() {
+        // Waiting keeps the conversation; the budget keeps a long turn from holding
+        // the chat forever (2026-12-03).
+        assert_eq!(busy_retry_delay(0), Some(std::time::Duration::from_secs(5)));
+        assert_eq!(busy_retry_delay(5), Some(std::time::Duration::from_secs(5)));
+        assert_eq!(busy_retry_delay(6), None);
+        assert_eq!(busy_retry_delay(99), None);
     }
 
     #[test]
