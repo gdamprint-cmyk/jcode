@@ -112,11 +112,42 @@ fn normalize_batch_input(mut input: Value) -> Value {
     if let Some(calls) = input.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
         for call in calls.iter_mut() {
             if let Some(obj) = call.as_object_mut() {
-                // Normalize "name" -> "tool" if the model used the wrong key
-                if !obj.contains_key("tool")
-                    && let Some(name_val) = obj.remove("name")
-                {
-                    obj.insert("tool".to_string(), name_val);
+                // OpenAI-style call shape:
+                //   {"type": "function", "function": {"name": .., "arguments": {..}}}
+                // MEASURED 2026-12-03: 761 batch sub-calls died with
+                // `missing field tool`, and this shape is the one an OpenAI-shaped
+                // model emits unprompted. Accepting it costs one clone and turns a
+                // hard rejection into a working call.
+                if !obj.contains_key("tool") {
+                    let function_shape = match obj.get("function") {
+                        Some(Value::Object(function)) => Some((
+                            function.get("name").cloned(),
+                            function.get("arguments").cloned(),
+                        )),
+                        _ => None,
+                    };
+                    if let Some((Some(name), arguments)) = function_shape {
+                        obj.remove("function");
+                        obj.insert("tool".to_string(), name);
+                        if !obj.contains_key("parameters")
+                            && let Some(arguments) = arguments
+                        {
+                            obj.insert("parameters".to_string(), arguments);
+                        }
+                    }
+                }
+
+                // Normalize the tool-name key the model used: "name" (canonical
+                // alternate), "tool_name"/"toolName" (snake and camel), or the
+                // OpenAI "recipient".
+                for alias in ["name", "tool_name", "toolName", "recipient"] {
+                    if obj.contains_key("tool") {
+                        break;
+                    }
+                    if let Some(name_val) = obj.remove(alias) {
+                        obj.insert("tool".to_string(), name_val);
+                        break;
+                    }
                 }
 
                 if !obj.contains_key("parameters") {
@@ -172,6 +203,23 @@ fn normalize_batch_input(mut input: Value) -> Value {
                     }
                     if let Some(name) = tool_name {
                         obj.insert("tool".to_string(), name);
+                    }
+                }
+
+                // Single-key call shape: {"read": {"file_path": "x"}}. A model
+                // that forgot the wrapper entirely. Unambiguous by construction:
+                // exactly one key, object value, and no tool name recovered above.
+                if !obj.contains_key("tool") && obj.len() == 1 {
+                    let single = obj
+                        .iter()
+                        .next()
+                        .map(|(key, value)| (key.clone(), value.clone()));
+                    if let Some((key, value)) = single
+                        && value.is_object()
+                    {
+                        obj.clear();
+                        obj.insert("tool".to_string(), Value::String(key));
+                        obj.insert("parameters".to_string(), value);
                     }
                 }
             }
