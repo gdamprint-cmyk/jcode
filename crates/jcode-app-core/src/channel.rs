@@ -632,12 +632,8 @@ impl MessageChannel for TelegramChannel {
                         // prompt and the bot answered with a "message sent" ack, so a
                         // command looked like it worked and did nothing.
                         // The state is only serialized for the command that needs it.
-                        let reply = match trimmed
-                            .split_whitespace()
-                            .next()
-                            .map(|word| word.to_ascii_lowercase())
-                            .as_deref()
-                        {
+                        let command = telegram_command_word(trimmed);
+                        let reply = match command.as_deref() {
                             Some("/start") | Some("/help") => Some(TELEGRAM_HELP.to_string()),
                             Some("/status") => {
                                 let stored = load_telegram_session();
@@ -665,6 +661,23 @@ impl MessageChannel for TelegramChannel {
                         if let Some(reply) = reply {
                             logging::info(&format!("telegram command answered: {}", trimmed));
                             let _ = self.send(&reply).await;
+                            continue;
+                        }
+
+                        // MEASURED 2026-12-03: an unknown `/word` used to fall through to
+                        // the session as a prompt, so a typo in a command name started a
+                        // real turn and the answer had nothing to do with what was asked —
+                        // the "странный ответ, непонятно, сделалось ли" complaint.
+                        // reference: https://core.telegram.org/bots/features#commands
+                        // (fetched 2026-12-03): updates "may contain commands that don't
+                        // exist at all in your bot. Your backend should always verify that
+                        // received commands are valid".
+                        if let Some(word) = command.as_deref().filter(|word| word.len() > 1) {
+                            logging::info(&format!(
+                                "telegram unknown command answered: {}",
+                                trimmed
+                            ));
+                            let _ = self.send(&telegram_unknown_command_text(word)).await;
                             continue;
                         }
 
@@ -1281,6 +1294,29 @@ Send any text to talk to the agent.
 /help - this message
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
+
+/// The command word of a message: lower-cased `/word`, with a group's `/word@bot`
+/// suffix removed. `None` when the message does not start with a command.
+///
+/// reference: https://core.telegram.org/bots/features#commands (fetched 2026-12-03):
+/// a command is `/keyword` of Latin letters, digits and underscores; its group form
+/// carries the bot name, as in the deep-link example `/start@your_bot`.
+fn telegram_command_word(text: &str) -> Option<String> {
+    let word = text.split_whitespace().next()?.to_ascii_lowercase();
+    if !word.starts_with('/') {
+        return None;
+    }
+    Some(word.split('@').next().unwrap_or_default().to_string())
+}
+
+/// Text for a `/word` that no handler knows.
+fn telegram_unknown_command_text(word: &str) -> String {
+    format!(
+        "Не знаю команду {word}.\n\n\
+         /status /queue /cwd /new /sessions /use /verbose /stop /last /help\n\
+         Если это был текст для агента, пришли его без \"/\" в начале."
+    )
+}
 
 /// `/stop` in the forms a phone keyboard produces.
 ///
@@ -1920,6 +1956,33 @@ fn telegram_cwd_command(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_word_strips_the_group_bot_suffix_and_ignores_plain_text() {
+        // reference: https://core.telegram.org/bots/features#commands (fetched 2026-12-03)
+        // - in a group the keyword arrives as `/word@bot_name`.
+        assert_eq!(
+            telegram_command_word("/status@jcode_bot").as_deref(),
+            Some("/status")
+        );
+        assert_eq!(telegram_command_word("  /USE  2 ").as_deref(), Some("/use"));
+        assert_eq!(telegram_command_word("status"), None);
+        assert_eq!(telegram_command_word(""), None);
+    }
+
+    #[test]
+    fn unknown_command_is_answered_instead_of_reaching_the_agent() {
+        // A typo in a command name used to be delivered to the session as a prompt, so
+        // the owner got an answer about something he never asked (2026-12-03).
+        assert_eq!(
+            telegram_command_word("/sesions").as_deref(),
+            Some("/sesions")
+        );
+        let text = telegram_unknown_command_text("/sesions");
+        assert!(text.contains("/sesions"), "{text}");
+        assert!(text.contains("/sessions"), "{text}");
+        assert!(text.contains("/help"), "{text}");
+    }
 
     #[test]
     fn verbose_levels_cap_at_two_so_the_ui_never_gets_a_level_it_cannot_render() {
