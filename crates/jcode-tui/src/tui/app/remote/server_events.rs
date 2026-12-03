@@ -1185,7 +1185,9 @@ fn handle_server_event_inner(
                 && app
                     .rate_limit_pending_message
                     .as_ref()
-                    .is_some_and(|pending| pending.retry_attempts >= App::AUTO_RETRY_MAX_ATTEMPTS);
+                    .is_some_and(|pending| {
+                        pending.retry_attempts >= App::TRANSIENT_RETRY_MAX_ATTEMPTS
+                    });
             if let Some(reset_duration) = reset_duration
                 && !rate_limit_retry_exhausted
                 && let Some(is_system) = app.rate_limit_pending_message.as_mut().map(|pending| {
@@ -1293,7 +1295,7 @@ fn handle_server_event_inner(
                 app.pause_exhausted_auto_resume(
                     format!(
                         "Rate-limit retry limit reached after {} automatic resumes. The provider still reports a limit. Your message is back in the input box. Wait for the limit to reset, check the provider account, or switch with /model.",
-                        App::AUTO_RETRY_MAX_ATTEMPTS
+                        App::TRANSIENT_RETRY_MAX_ATTEMPTS
                     ),
                     "Paused: provider limit did not clear",
                 );
@@ -1365,7 +1367,7 @@ fn handle_server_event_inner(
                 app.pause_exhausted_auto_resume(
                     format!(
                         "Connection retry limit reached after {} automatic resumes. Your message is back in the input box. Check the provider endpoint or DNS, then re-send or switch with /model.",
-                        App::AUTO_RETRY_MAX_ATTEMPTS
+                        App::TRANSIENT_RETRY_MAX_ATTEMPTS
                     ),
                     "Paused: provider connection did not recover",
                 );

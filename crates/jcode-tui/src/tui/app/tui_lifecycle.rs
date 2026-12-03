@@ -63,7 +63,7 @@ impl App {
             return false;
         };
         if force {
-            if pending.retry_attempts >= Self::AUTO_RETRY_MAX_ATTEMPTS {
+            if pending.retry_attempts >= Self::TRANSIENT_RETRY_MAX_ATTEMPTS {
                 self.log_recovery_event(
                     crate::logging::LogLevel::Warn,
                     "RECOVERY_NETWORK_WAIT_STOPPED",

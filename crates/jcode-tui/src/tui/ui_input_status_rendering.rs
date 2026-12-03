@@ -103,15 +103,23 @@ pub(in super::super) fn draw_status(
         } else {
             format!("{}s", secs)
         };
+        // `rate_limit_reset` also drives the wait-for-network held retry, so
+        // the label must follow the actual reason: claiming "Rate limited"
+        // while the client is offline makes a working retry look broken.
+        let message = if matches!(app.status(), ProcessingStatus::WaitingForNetwork { .. }) {
+            format!(
+                " Network offline. Auto-retry in {}...{}",
+                time_str, queued_suffix
+            )
+        } else {
+            format!(
+                " Rate limited. Auto-retry in {}...{}",
+                time_str, queued_suffix
+            )
+        };
         Line::from(vec![
             Span::styled(spinner, Style::default().fg(rgb(255, 193, 7))),
-            Span::styled(
-                format!(
-                    " Rate limited. Auto-retry in {}...{}",
-                    time_str, queued_suffix
-                ),
-                Style::default().fg(rgb(255, 193, 7)),
-            ),
+            Span::styled(message, Style::default().fg(rgb(255, 193, 7))),
         ])
     } else if app.is_processing() {
         let spinner = super::super::activity_indicator(elapsed, 12.5);

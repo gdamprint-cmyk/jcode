@@ -2020,6 +2020,14 @@ impl Provider for InertRuntimeProvider {
 impl App {
     const AUTO_RETRY_BASE_DELAY_SECS: u64 = 2;
     const AUTO_RETRY_MAX_ATTEMPTS: u8 = 3;
+    /// Budget for holds the error itself proves transient: rate limits that
+    /// publish a reset, and connection faults (DNS/TLS/reset/timeout).
+    ///
+    /// These must not share the generic 3-attempt budget. Measured 2026-12-04:
+    /// a proxy restart took ~19s, the client spent its three 5s resumes inside
+    /// that window and stopped the turn seconds before the network returned,
+    /// while a fresh manual send succeeded immediately.
+    const TRANSIENT_RETRY_MAX_ATTEMPTS: u8 = 10;
     /// Budget for completion-confidence gate nudges per auto-poke cycle.
     /// Observed live: a session that stopped updating its todos was re-nudged
     /// with the same hidden continuation every ~5 seconds indefinitely, one

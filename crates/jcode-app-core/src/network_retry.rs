@@ -182,20 +182,21 @@ pub async fn is_probably_online() -> bool {
     probe_connectivity().await
 }
 
-/// Whether generic connectivity AND the failing provider's host are reachable.
+/// Whether the failing provider's host is reachable.
 ///
 /// A provider-only outage (DNS/TLS for one endpoint) leaves gstatic reachable,
-/// so the generic probe alone sends the next resend straight back into the same
-/// failure and spends the bounded retry budget. `provider_host` comes from the
-/// `endpoint:` line of the error the daemon sent; when it is absent this is the
-/// same check as [`is_probably_online`].
+/// so probing the generic host alone sends the next resend straight back into
+/// the same failure and spends the bounded retry budget. `provider_host` comes
+/// from the `endpoint:` line of the error the daemon sent; when it is absent
+/// this falls back to the generic connectivity check.
 pub async fn is_provider_reachable(provider_host: Option<&str>) -> bool {
-    if !probe_connectivity().await {
-        return false;
-    }
     match provider_host {
+        // The provider host is the endpoint that actually has to accept the
+        // resend. Gating it on the generic gstatic probe turned a reachable
+        // provider into a permanent "offline" loop when only the generic
+        // probe host was slow or routed elsewhere.
         Some(host) if !host.is_empty() => probe_host(host).await,
-        _ => true,
+        _ => probe_connectivity().await,
     }
 }
 
