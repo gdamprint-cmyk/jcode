@@ -473,7 +473,12 @@ fn prepare_todo_patch(
                     .filter(|value| !value.is_null())
                     .ok_or_else(|| {
                         anyhow::anyhow!(
-                            "added todo needs {public}, or an after todo with membership"
+                            "added todo needs {public}, or an after todo with membership. \
+                             Fix: send \"{public}\": <value> on the added todo, or \"after\": \
+                             \"<an existing todo name>\" to inherit its {public}. Example: \
+                             \"add\": [{{\"name\": \"read-spec\", \"status\": \"pending\", \
+                             \"priority\": \"high\", \"confidence\": \"plausible\", \
+                             \"phase\": 1, \"lane\": \"main\"}}]"
                         )
                     })?;
                 fields.insert(canonical.to_string(), value.clone());

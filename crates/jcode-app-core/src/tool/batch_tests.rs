@@ -202,6 +202,65 @@ fn test_normalize_name_key_to_tool() {
 }
 
 #[test]
+fn test_normalize_openai_function_shape() {
+    let input = json!({
+        "tool_calls": [{
+            "type": "function",
+            "function": {"name": "read", "arguments": {"file_path": "a.txt"}}
+        }]
+    });
+
+    let parsed: BatchInput =
+        serde_json::from_value(normalize_batch_input(input)).expect("function shape parses");
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].tool, "read");
+    assert_eq!(
+        parsed.tool_calls[0].parameters.as_ref().unwrap()["file_path"],
+        "a.txt"
+    );
+}
+
+#[test]
+fn test_normalize_tool_name_aliases() {
+    for alias in ["tool_name", "toolName", "recipient"] {
+        let mut call = serde_json::Map::new();
+        call.insert(alias.to_string(), json!("read"));
+        call.insert("parameters".to_string(), json!({"file_path": "b.txt"}));
+        let input = json!({"tool_calls": [Value::Object(call)]});
+
+        let parsed: BatchInput = serde_json::from_value(normalize_batch_input(input))
+            .unwrap_or_else(|err| panic!("alias {alias} rejected: {err}"));
+        assert_eq!(parsed.tool_calls[0].tool, "read", "alias {alias}");
+    }
+}
+
+#[test]
+fn test_normalize_single_key_shape() {
+    let input = json!({"tool_calls": [{"read": {"file_path": "c.txt"}}]});
+
+    let parsed: BatchInput =
+        serde_json::from_value(normalize_batch_input(input)).expect("single-key shape parses");
+    assert_eq!(parsed.tool_calls[0].tool, "read");
+    assert_eq!(
+        parsed.tool_calls[0].parameters.as_ref().unwrap()["file_path"],
+        "c.txt"
+    );
+}
+
+#[test]
+fn test_normalize_single_key_shape_is_narrow() {
+    // A scalar body is not a call. Inventing a tool from it would send a
+    // meaningless sub-call instead of reporting the shape error the caller needs
+    // to see.
+    let input = json!({"tool_calls": [{"read": "c.txt"}]});
+    let parsed: Result<BatchInput, _> = serde_json::from_value(normalize_batch_input(input));
+    assert!(
+        parsed.is_err(),
+        "a scalar single-key body must not become a call"
+    );
+}
+
+#[test]
 fn test_normalize_mixed_tool_and_name_keys() {
     let input = json!({
         "tool_calls": [
