@@ -746,11 +746,24 @@ impl MessageChannel for TelegramChannel {
                                     // '_' opens an italic entity, so model text is rejected as
                                     // "can't parse entities" until it is sent without parse_mode.
                                     if let Err(e) = self.send(&answer).await {
+                                        let reason = crate::telegram::redact_bot_token(
+                                            &format!("{e:#}"),
+                                        );
                                         logging::error(&format!(
                                             "telegram: answer send failed ({} chars): {}",
                                             answer.chars().count(),
-                                            crate::telegram::redact_bot_token(&format!("{e:#}"))
+                                            reason
                                         ));
+                                        // MEASURED 2026-12-03: with only the log line, a rejected
+                                        // answer was still silence in the chat — the exact "сделал
+                                        // или нет" question. Telling the chat is best effort: a
+                                        // transport fault fails this send too.
+                                        let _ = self
+                                            .send(&telegram_answer_send_failure_notice(
+                                                answer.chars().count(),
+                                                &reason,
+                                            ))
+                                            .await;
                                     }
                                 }
                                 Ok(_) => {
@@ -1294,6 +1307,16 @@ Send any text to talk to the agent.
 /help - this message
 
 Answer a permission request with `allow <id>` or `deny <id>`.";
+
+/// What the chat is told when the answer itself could not be sent.
+///
+/// Best effort by design: the same transport or API fault that rejected the answer
+/// can reject this line too, and the log line is the durable record either way.
+fn telegram_answer_send_failure_notice(chars: usize, reason: &str) -> String {
+    format!(
+        "⚠️ Ответ не отправлен ({chars} символов).\n\n{reason}"
+    )
+}
 
 /// The command word of a message: lower-cased `/word`, with a group's `/word@bot`
 /// suffix removed. `None` when the message does not start with a command.
@@ -1956,6 +1979,17 @@ fn telegram_cwd_command(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_send_failure_is_told_to_the_chat_not_only_logged() {
+        // Silence in the chat was the owner's "сделал или нет" question (2026-12-03).
+        let notice = telegram_answer_send_failure_notice(
+            3406,
+            "Telegram API error (400 Bad Request): message is too long",
+        );
+        assert!(notice.contains("3406"), "{notice}");
+        assert!(notice.contains("400"), "{notice}");
+    }
 
     #[test]
     fn command_word_strips_the_group_bot_suffix_and_ignores_plain_text() {
