@@ -53,6 +53,18 @@ struct UpdatesRequest {
     timeout: u64,
 }
 
+/// Never ask Telegram to parse formatting for text we did not write.
+///
+/// MEASURED live on this host 2026-12-03: seven ambient reports were answered with
+/// `400 Bad Request: Bad Request: can't parse entities: Can't find end of the
+/// entity starting at byte offset 503` (also 493, 610, 152 and 739 on other
+/// runs). Model text is full of single `_`, `*` and backticks — `snake_case`
+/// alone opens an italic entity that never closes — and legacy Markdown rejects
+/// the WHOLE message, so the chat showed nothing while the log only carried a
+/// line nobody read. Plain text renders those characters literally and always
+/// delivers.
+const USE_MARKDOWN_PARSE_MODE: bool = false;
+
 fn message_request(
     client: &reqwest::Client,
     url: &str,
@@ -71,7 +83,8 @@ fn message_request(
 /// Split a notification into Bot-API-sized pieces.
 ///
 /// A chunk boundary can cut Markdown markup in half, so split pieces are sent
-/// without `parse_mode`; only a message that fits keeps its formatting.
+/// without `parse_mode`; see [`USE_MARKDOWN_PARSE_MODE`] for why nothing else is
+/// sent with it either.
 fn split_message(text: &str) -> Vec<&str> {
     if text.chars().count() <= MAX_MESSAGE_CHARS {
         return vec![text];
@@ -129,9 +142,8 @@ pub async fn send_message(
 ) -> anyhow::Result<()> {
     let url = format!("{}{}/sendMessage", API_BASE, bot_token);
     let parts = split_message(text);
-    let markdown = parts.len() == 1;
     for part in &parts {
-        let resp = message_request(client, &url, chat_id, part, markdown)
+        let resp = message_request(client, &url, chat_id, part, USE_MARKDOWN_PARSE_MODE)
             .send()
             .await?;
 
@@ -271,6 +283,26 @@ pub async fn get_updates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_message_never_asks_telegram_to_parse_markdown() {
+        // MEASURED 2026-12-03: with legacy Markdown a single `_` in model text made
+        // Telegram reject the whole message (400 can't parse entities), so the chat
+        // stayed empty. The decision is pinned here, not left to a call site.
+        assert!(!USE_MARKDOWN_PARSE_MODE);
+        let client = reqwest::Client::new();
+        let request = message_request(
+            &client,
+            "http://127.0.0.1/unused",
+            "-123456",
+            "snake_case and *stars*",
+            USE_MARKDOWN_PARSE_MODE,
+        )
+        .build()
+        .unwrap();
+        let body = String::from_utf8(request.body().unwrap().as_bytes().unwrap().to_vec()).unwrap();
+        assert!(!body.contains("parse_mode"), "{body}");
+    }
 
     #[test]
     fn borrowed_message_request_preserves_legacy_bytes_after_inputs_drop() {

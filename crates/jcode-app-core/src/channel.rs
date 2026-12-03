@@ -174,6 +174,14 @@ pub struct TelegramChannel {
     /// this it would answer a `/stop` that already worked as if nothing had
     /// happened.
     stop_handled_upto: Arc<AtomicI64>,
+    /// The last delivery could not use the stored session and answered from a new
+    /// one.
+    ///
+    /// MEASURED 2026-12-03 08:35: the stored session was busy, the chat was moved
+    /// to a fresh session, and the owner got an answer that knew nothing about the
+    /// earlier conversation — reported by him as "странный ответ, непонятно,
+    /// сделал или нет". A one-line notice makes that visible instead of silent.
+    answered_from_new_session: Arc<AtomicBool>,
 }
 
 impl TelegramChannel {
@@ -185,6 +193,7 @@ impl TelegramChannel {
             client: crate::provider::shared_http_client(),
             stop_requested: Arc::new(AtomicBool::new(false)),
             stop_handled_upto: Arc::new(AtomicI64::new(-1)),
+            answered_from_new_session: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -334,6 +343,8 @@ impl TelegramChannel {
             clear_telegram_session();
             let mut fresh = crate::server::Client::connect().await?;
             Self::attach(&mut fresh, None).await?;
+            self.answered_from_new_session
+                .store(true, Ordering::Relaxed);
             return Self::run_turn(&mut fresh, text, progress, stop).await;
         }
         match Self::run_turn(&mut client, text, progress.clone(), stop.clone()).await {
@@ -349,6 +360,8 @@ impl TelegramChannel {
                 clear_telegram_session();
                 let mut fresh = crate::server::Client::connect().await?;
                 Self::attach(&mut fresh, None).await?;
+                self.answered_from_new_session
+                    .store(true, Ordering::Relaxed);
                 Self::run_turn(&mut fresh, text, progress, stop).await
             }
             Err(e) => Err(e),
@@ -425,6 +438,8 @@ impl TelegramChannel {
         let mut last_sent = String::new();
         // A stop meant for a previous turn must never reach this one.
         self.stop_requested.store(false, Ordering::Relaxed);
+        self.answered_from_new_session
+            .store(false, Ordering::Relaxed);
         let stop = Some(Arc::clone(&self.stop_requested));
         let turn = self.deliver_to_session(text, Some(progress.clone()), stop);
         tokio::pin!(turn);
@@ -689,7 +704,39 @@ impl MessageChannel for TelegramChannel {
                                         "telegram message delivered to session reply_chars={}",
                                         answer.chars().count()
                                     ));
-                                    let _ = self.send(&answer).await;
+                                    if self
+                                        .answered_from_new_session
+                                        .swap(false, Ordering::Relaxed)
+                                    {
+                                        // MEASURED 2026-12-03 08:35: the switch was silent, so
+                                        // an answer without the earlier context read as the
+                                        // agent ignoring the conversation.
+                                        if let Err(e) = self
+                                            .send(
+                                                "⚠️ Прошлая сессия была занята: отвечаю из новой, контекст прежнего разговора не подтянут.",
+                                            )
+                                            .await
+                                        {
+                                            logging::error(&format!(
+                                                "telegram: session-switch notice failed: {}",
+                                                e
+                                            ));
+                                        }
+                                    }
+                                    // MEASURED 2026-12-03: this error used to be dropped, so a
+                                    // rejected answer left the chat silent and the log clean —
+                                    // the owner's "сделал или нет" had no evidence either way.
+                                    // reference: https://core.telegram.org/bots/api/formatting.md
+                                    // (fetched 2026-12-03): in legacy Markdown a single unescaped
+                                    // '_' opens an italic entity, so model text is rejected as
+                                    // "can't parse entities" until it is sent without parse_mode.
+                                    if let Err(e) = self.send(&answer).await {
+                                        logging::error(&format!(
+                                            "telegram: answer send failed ({} chars): {}",
+                                            answer.chars().count(),
+                                            e
+                                        ));
+                                    }
                                 }
                                 Ok(_) => {
                                     let _ = self
