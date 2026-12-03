@@ -392,3 +392,67 @@ async fn batch_preserves_images_in_input_order_across_failures() {
     assert_eq!(output.images[1].media_type, "image/png");
     assert!(output.output.contains("Completed: 2 succeeded, 1 failed"));
 }
+
+#[test]
+fn coerces_quoted_scalars_against_the_tool_schema() {
+    let schema = json!({"type": "object", "properties": {
+        "limit": {"type": "integer"},
+        "ratio": {"type": "number"},
+        "all": {"type": "boolean"},
+        "path": {"type": "string"}
+    }});
+    let mut params = json!({"limit": "12", "ratio": "0.5", "all": "true", "path": "5"});
+    coerce_scalar_strings(&mut params, &schema);
+    assert_eq!(params["limit"], json!(12));
+    assert_eq!(params["ratio"], json!(0.5));
+    assert_eq!(params["all"], json!(true));
+    // A string field must keep its digits: only the declared type decides.
+    assert_eq!(params["path"], json!("5"));
+}
+
+#[derive(serde::Deserialize)]
+struct IntArgs {
+    #[serde(default)]
+    limit: usize,
+}
+
+struct IntTool;
+
+#[async_trait::async_trait]
+impl Tool for IntTool {
+    fn name(&self) -> &str {
+        "int_tool"
+    }
+
+    fn description(&self) -> &str {
+        "Requires an integer"
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({"type": "object", "properties": {"limit": {"type": "integer"}}})
+    }
+
+    async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
+        let args: IntArgs = serde_json::from_value(input)?;
+        Ok(ToolOutput::new(format!("limit={}", args.limit)))
+    }
+}
+
+#[tokio::test]
+async fn batch_accepts_a_quoted_integer_argument() {
+    let registry = registry_with_batch_and_echo().await;
+    registry
+        .tools
+        .write()
+        .await
+        .insert("int_tool".into(), Arc::new(IntTool));
+    let output = registry
+        .execute(
+            "batch",
+            json!({"tool_calls": [{"tool": "int_tool", "parameters": {"limit": "7"}}]}),
+            test_context(),
+        )
+        .await
+        .unwrap();
+    assert!(output.output.contains("limit=7"), "{}", output.output);
+}
