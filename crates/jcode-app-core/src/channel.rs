@@ -1779,6 +1779,58 @@ fn store_telegram_working_dir(dir: &str) {
     }
 }
 
+/// Turn what a phone typed into the absolute directory the session will run in.
+///
+/// MEASURED against the code 2026-12-03: `/cwd proj` stored the string `proj`, and
+/// `attach()` sends that value to the server as `working_dir`, where it is resolved
+/// against the SERVER's working directory — not the one the phone meant. A leading
+/// `~` was not expanded at all and answered `no such directory: ~/.jcode`. Absolute,
+/// expanded input is the only thing the chat can rely on.
+///
+/// `std::fs::canonicalize` is deliberately not used: on Windows it returns the
+/// verbatim `\\?\C:\...` form, which is unreadable in a reply and surprising as a
+/// stored value.
+///
+/// reference: std::path::Path docs, https://doc.rust-lang.org/std/path/struct.Path.html
+/// (read 2026-12-03): `is_absolute` is true only for a prefix AND a root on Windows,
+/// and `join` adjoins a relative path to the current directory.
+fn normalize_dir_arg(raw: &str) -> String {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok();
+    let cwd = std::env::current_dir().ok();
+    normalize_dir_arg_with(raw, home.as_deref(), cwd.as_deref())
+}
+
+fn normalize_dir_arg_with(
+    raw: &str,
+    home: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let expanded = match (trimmed, home) {
+        ("~", Some(home)) => home.to_string(),
+        (rest, Some(home)) if rest.starts_with("~/") || rest.starts_with("~\\") => {
+            // Joining instead of concatenating keeps the platform separator: a plain
+            // `format!` produced `C:\Users\WorkShop1/proj` with a forward slash and
+            // the test caught it.
+            std::path::Path::new(home)
+                .join(&rest[2..])
+                .to_string_lossy()
+                .into_owned()
+        }
+        (rest, _) => rest.to_string(),
+    };
+    let path = std::path::Path::new(&expanded);
+    if path.is_absolute() {
+        return expanded;
+    }
+    match cwd {
+        Some(dir) => dir.join(path).to_string_lossy().into_owned(),
+        None => expanded,
+    }
+}
+
 /// Reply text for `/cwd` plus, when a valid path was given, the value to store.
 /// Pure so the three outcomes can be tested without touching the filesystem.
 fn telegram_cwd_reply(
@@ -1845,9 +1897,13 @@ fn telegram_cwd_command(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let rest = rest.trim().trim_matches('"').trim();
-    let arg = if rest.is_empty() { None } else { Some(rest) };
+    let arg = if rest.is_empty() {
+        None
+    } else {
+        Some(normalize_dir_arg(rest))
+    };
     let current = telegram_working_dir();
-    let (reply, persist) = telegram_cwd_reply(arg, current.as_deref(), &|candidate| {
+    let (reply, persist) = telegram_cwd_reply(arg.as_deref(), current.as_deref(), &|candidate| {
         std::path::Path::new(candidate).is_dir()
     });
     if let Some(dir) = persist {
@@ -2154,6 +2210,36 @@ mod tests {
         assert!(text.contains("chat 999"), "{text}");
         assert!(text.contains("bound to chat 110866594"), "{text}");
         assert!(text.starts_with("telegram: ignored"), "{text}");
+    }
+
+    #[test]
+    fn cwd_argument_is_expanded_and_made_absolute() {
+        // A relative path used to be stored verbatim and resolved by the SERVER, and
+        // `~` was not expanded at all (measured against the code 2026-12-03).
+        let cwd = std::path::Path::new("C:\\Users\\WorkShop1");
+        assert_eq!(
+            normalize_dir_arg_with("proj", Some("C:\\Users\\WorkShop1"), Some(cwd)),
+            "C:\\Users\\WorkShop1\\proj"
+        );
+        assert_eq!(
+            normalize_dir_arg_with("~/proj", Some("C:\\Users\\WorkShop1"), Some(cwd)),
+            "C:\\Users\\WorkShop1\\proj"
+        );
+        assert_eq!(
+            normalize_dir_arg_with("~", Some("C:\\Users\\WorkShop1"), Some(cwd)),
+            "C:\\Users\\WorkShop1"
+        );
+        // An already absolute path is left exactly as typed, so the reply quotes it
+        // back the way the owner wrote it.
+        assert_eq!(
+            normalize_dir_arg_with("D:\\Data", Some("C:\\Users\\WorkShop1"), Some(cwd)),
+            "D:\\Data"
+        );
+        // Quotes and padding from a phone keyboard are not part of the path.
+        assert_eq!(
+            normalize_dir_arg_with("  \"D:\\Data\"  ", None, Some(cwd)),
+            "D:\\Data"
+        );
     }
 
     #[test]
