@@ -2023,10 +2023,11 @@ impl App {
     /// Budget for holds the error itself proves transient: rate limits that
     /// publish a reset, and connection faults (DNS/TLS/reset/timeout).
     ///
-    /// These must not share the generic 3-attempt budget. Measured 2026-12-04:
-    /// a proxy restart took ~19s, the client spent its three 5s resumes inside
-    /// that window and stopped the turn seconds before the network returned,
-    /// while a fresh manual send succeeded immediately.
+    /// These must not share the generic 3-attempt auto-poke budget. Measured
+    /// 2026-12-04: karingService disappeared at 23:55:59 and returned at
+    /// 00:00:32, and provider sends were still failing at 00:01:01 (the proxy
+    /// needed about another 30s before it carried traffic). Three 5s resumes
+    /// cannot cover an outage of that length.
     const TRANSIENT_RETRY_MAX_ATTEMPTS: u8 = 10;
     /// Budget for completion-confidence gate nudges per auto-poke cycle.
     /// Observed live: a session that stopped updating its todos was re-nudged
