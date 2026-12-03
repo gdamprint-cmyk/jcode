@@ -65,6 +65,27 @@ struct UpdatesRequest {
 /// delivers.
 const USE_MARKDOWN_PARSE_MODE: bool = false;
 
+pub fn redact_bot_token(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("/bot") {
+        let split = index + 4;
+        let (head, tail) = rest.split_at(split);
+        out.push_str(head);
+        match tail.find('/') {
+            Some(end) if tail[..end].contains(':') => {
+                out.push_str("<token>");
+                rest = &tail[end..];
+            }
+            // `/bots/api` and any other path without a `id:secret` segment is not
+            // a token, so it stays readable.
+            _ => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn message_request(
     client: &reqwest::Client,
     url: &str,
@@ -283,6 +304,23 @@ pub async fn get_updates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_token_is_removed_from_anything_headed_for_a_log() {
+        // MEASURED 2026-12-03: nine log lines carried the real
+        // `https://api.telegram.org/bot<id>:<secret>/getUpdates` verbatim. The
+        // literal here is a fake that has the same shape on purpose: the real one
+        // must never enter the repository.
+        let error = "error sending request for url \
+                     (https://api.telegram.org/bot123456:FAKE-secret-for-test/getUpdates)";
+        let redacted = redact_bot_token(error);
+        assert!(!redacted.contains("FAKE-secret"), "{redacted}");
+        assert!(redacted.contains("/bot<token>/getUpdates"), "{redacted}");
+
+        // A documentation path must survive untouched.
+        let docs = "https://core.telegram.org/bots/api#getupdates";
+        assert_eq!(redact_bot_token(docs), docs);
+    }
 
     #[test]
     fn send_message_never_asks_telegram_to_parse_markdown() {

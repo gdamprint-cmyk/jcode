@@ -507,9 +507,10 @@ impl TelegramChannel {
                                 preview_id = id;
                                 last_sent = body;
                             }
-                            Err(e) => {
-                                logging::warn(&format!("telegram: progress preview failed: {e:#}"))
-                            }
+                            Err(e) => logging::warn(&format!(
+                                "telegram: progress preview failed: {}",
+                                crate::telegram::redact_bot_token(&format!("{e:#}"))
+                            )),
                         }
                     } else if crate::telegram::edit_message_text(
                         &self.client,
@@ -543,7 +544,8 @@ impl TelegramChannel {
         match crate::telegram::get_updates(&self.client, &self.token, offset, 30).await {
             Err(e) if transport_fault(&format!("{e:#}")) => {
                 logging::warn(&format!(
-                    "telegram: poll transport fault, retrying on a fresh connection ({e:#})"
+                    "telegram: poll transport fault, retrying on a fresh connection ({})",
+                    crate::telegram::redact_bot_token(&format!("{e:#}"))
                 ));
                 crate::telegram::get_updates(
                     &crate::provider::fresh_transport_client(),
@@ -734,7 +736,7 @@ impl MessageChannel for TelegramChannel {
                                         logging::error(&format!(
                                             "telegram: answer send failed ({} chars): {}",
                                             answer.chars().count(),
-                                            e
+                                            crate::telegram::redact_bot_token(&format!("{e:#}"))
                                         ));
                                     }
                                 }
@@ -764,7 +766,7 @@ impl MessageChannel for TelegramChannel {
                     // the owner's message was silently consumed by the other
                     // process. Name that cause instead of repeating it as a
                     // generic poll error.
-                    let text = e.to_string();
+                    let text = crate::telegram::redact_bot_token(&e.to_string());
                     if duplicate_poller_error(&text) {
                         if !DUPLICATE_POLLER_WARNED.swap(
                             true,
