@@ -73,3 +73,11 @@ captures/
 # deleted - see artifact-stray-746-provenance.md. Listed here as well as
 # in .brainignore because the Brain matcher and git are separate gates.
 /746
+
+# BMAD per-project state, created by `uv run _bmad/scripts/setup.py`.
+# It holds rendered workflows and the project's own config answers - generated
+# state, never product source - and it is large enough that an `git add -A`
+# from any session would sweep it in by accident. Measured 2026-12-03: after
+# setup in this checkout, `_bmad/` appeared as an untracked directory with no
+# ignore rule covering it.
+/_bmad/
