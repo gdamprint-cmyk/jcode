@@ -1106,6 +1106,27 @@ pub(super) async fn handle_client(
                     .await;
                     continue;
                 }
+                // A UI-only command is not a prompt, whichever transport carried
+                // it here. The TUI intercepts these before they leave the
+                // keyboard (crates/jcode-tui/src/tui/app/commands_dispatch.rs),
+                // `jcode run` and `jcode repl` refuse them (src/cli/dispatch.rs,
+                // crates/jcode-app-core/src/agent/turn_execution.rs), and a
+                // daemon client that forwards raw text (SDK, telegram, cloud,
+                // mobile) must not turn one into a model turn either.
+                //
+                // MEASURED 2026-12-02: `/resume` arrived twice as an ordinary
+                // user message in session_mouse_1796216572682_a7d8cdd100761967
+                // and the model was asked to answer it.
+                // reference: docs/RESUME_BEHAVIOR.md — local UI commands are not
+                // chat prompts.
+                if let Some(refusal) = crate::local_ui_command::refusal(&content) {
+                    let _ = client_event_tx.send(ServerEvent::Error {
+                        id,
+                        message: refusal,
+                        retry_after_secs: None,
+                    });
+                    continue;
+                }
                 if !client_is_processing {
                     // A live resume cannot replace stdin routing while the old
                     // turn owns the agent. Restore it when this client starts a

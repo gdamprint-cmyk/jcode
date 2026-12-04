@@ -1716,6 +1716,180 @@ async fn lightweight_comm_request_skips_full_session_initialization() {
     );
 }
 
+/// Counts model calls so a test can prove the model was NOT asked.
+struct CountingProvider {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl Provider for CountingProvider {
+    async fn complete(
+        &self,
+        _: &[Message],
+        _: &[ToolDefinition],
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<EventStream> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::pin(stream::iter(vec![Ok(StreamEvent::MessageEnd {
+            stop_reason: Some("end_turn".to_string()),
+        })])))
+    }
+
+    fn name(&self) -> &str {
+        "counting"
+    }
+
+    fn fork(&self) -> Arc<dyn Provider> {
+        Arc::new(Self {
+            calls: Arc::clone(&self.calls),
+        })
+    }
+}
+
+async fn next_event(reader: &mut BufReader<crate::transport::ReadHalf>) -> ServerEvent {
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+        .await
+        .expect("daemon event timeout")
+        .expect("read event line");
+    assert!(read > 0, "daemon closed the connection unexpectedly");
+    decode_request_or_event(&line)
+}
+
+/// A client that forwards raw text must not spend a model turn on a UI-only
+/// command, and text that merely MENTIONS one must still reach the model.
+///
+/// MEASURED 2026-12-02: `/resume` arrived twice as an ordinary user message in
+/// `session_mouse_1796216572682_a7d8cdd100761967` and the model answered it.
+/// The TUI intercepts these before they leave the keyboard and the CLI refuses
+/// them; the daemon is the shared entry every other transport goes through, so
+/// the refusal lives there too.
+#[tokio::test]
+async fn message_that_is_a_local_ui_command_is_refused_not_prompted() {
+    let _guard = crate::storage::lock_test_env();
+    let env = IsolatedReloadRecoveryEnv::new();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider: Arc<dyn Provider> = Arc::new(CountingProvider {
+        calls: Arc::clone(&calls),
+    });
+
+    let (server_stream, client_stream) = crate::transport::Stream::pair().expect("socket pair");
+    let (_global_event_tx, _) = broadcast::channel(8);
+    let server_task = tokio::spawn(handle_client(
+        server_stream,
+        Arc::new(crate::server::SessionManager::from_agents(HashMap::new())),
+        _global_event_tx,
+        provider,
+        Arc::new(RwLock::new(false)),
+        Arc::new(RwLock::new(String::new())),
+        Arc::new(RwLock::new(0usize)),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(HashMap::new())),
+        FileTouchService::new(),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ClientDebugState::default())),
+        broadcast::channel(8).0,
+        Arc::new(RwLock::new(std::collections::VecDeque::new())),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        broadcast::channel(8).0,
+        "jcode-test".to_string(),
+        "🧪".to_string(),
+        Arc::new(crate::mcp::SharedMcpPool::from_default_config()),
+        Arc::new(RwLock::new(HashMap::new())),
+        empty_interrupt_queues(),
+        AwaitMembersRuntime::default(),
+        SwarmMutationRuntime::default(),
+        crate::server::client_instance_sessions::new_client_instance_sessions(),
+    ));
+
+    let (client_reader, mut client_writer) = client_stream.into_split();
+    let mut client_reader = BufReader::new(client_reader);
+
+    let working_dir = env._home.path().to_string_lossy().into_owned();
+    let subscribe = serde_json::to_string(&subscribe_request(Some(&working_dir)))
+        .expect("serialize subscribe");
+    client_writer
+        .write_all((subscribe + "\n").as_bytes())
+        .await
+        .expect("write subscribe");
+    let mut session_ready = false;
+    for _ in 0..80 {
+        if matches!(next_event(&mut client_reader).await, ServerEvent::SessionId { .. }) {
+            session_ready = true;
+            break;
+        }
+    }
+    assert!(session_ready, "subscribe must hand out a session id");
+
+    let command = Request::Message {
+        id: 2,
+        content: "/resume".to_string(),
+        jarvis_voice: false,
+        images: Vec::new(),
+        system_reminder: None,
+        active_skill: None,
+        no_reply: false,
+    };
+    client_writer
+        .write_all((serde_json::to_string(&command).expect("serialize message") + "\n").as_bytes())
+        .await
+        .expect("write message");
+
+    let mut started_a_turn = false;
+    let refusal = loop {
+        match next_event(&mut client_reader).await {
+            ServerEvent::TurnStarted { .. } => started_a_turn = true,
+            ServerEvent::Error { id, message, .. } if id == 2 => break message,
+            _ => {}
+        }
+    };
+    assert!(
+        !started_a_turn,
+        "a UI-only command must be refused before any turn starts"
+    );
+    assert!(refusal.contains("`/resume`"), "{refusal}");
+    assert!(refusal.contains("jcode --resume"), "{refusal}");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the model must never be asked to answer a UI-only command"
+    );
+
+    // Negative control: the same words inside a sentence are prompt text and
+    // must reach the model. Without this, a guard that refused everything would
+    // still pass the assertions above.
+    let question = Request::Message {
+        id: 3,
+        content: "how do I use /resume?".to_string(),
+        jarvis_voice: false,
+        images: Vec::new(),
+        system_reminder: None,
+        active_skill: None,
+        no_reply: false,
+    };
+    client_writer
+        .write_all((serde_json::to_string(&question).expect("serialize message") + "\n").as_bytes())
+        .await
+        .expect("write message");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ordinary text that mentions a command must still reach the model");
+
+    drop(client_writer);
+    let _ = tokio::time::timeout(Duration::from_secs(10), server_task).await;
+}
+
 fn decode_request_or_event(line: &str) -> ServerEvent {
     serde_json::from_str(line.trim()).expect("decode server event")
 }
