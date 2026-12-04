@@ -54,6 +54,10 @@ mode cannot show.";
 
 const TERMINAL_VIEW: &str = "drives the interactive terminal view, which this mode has no view for.";
 
+const SCREENSHOT: &str = "triggers a screen capture that an external watcher performs on the \
+running interactive UI. Use it in the TUI with `/screenshot-mode` enabled, or capture the desktop \
+from your own tool.";
+
 const LIFECYCLE: &str = "reloads the running interactive client or builder, which this mode does not \
 have. Start jcode again instead.";
 
@@ -125,6 +129,14 @@ pub const LOCAL_UI_ONLY: &[LocalUiCommand] = &[
     LocalUiCommand {
         name: "/voice",
         guidance: TERMINAL_VIEW,
+    },
+    LocalUiCommand {
+        name: "/screenshot",
+        guidance: SCREENSHOT,
+    },
+    LocalUiCommand {
+        name: "/screenshot-mode",
+        guidance: SCREENSHOT,
     },
     LocalUiCommand {
         name: "/reload",

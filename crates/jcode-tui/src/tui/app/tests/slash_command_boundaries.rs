@@ -38,7 +38,38 @@ fn every_local_ui_only_command_is_claimed_by_the_tui_dispatcher() {
             "{} must not start an agent turn",
             command.name
         );
+        // `/screenshot-mode` flips a process-global capture flag. Leaving it on
+        // would make later tests write signal files, so reset it after every
+        // dispatch (a no-op for the other names).
+        crate::tui::screenshot::disable();
     }
+}
+
+#[test]
+fn bare_screenshot_command_shows_usage_instead_of_prompting_the_model() {
+    // The bare name is registered and offered by autocomplete, but only
+    // `/screenshot <state>` had a handler, so typing it and pressing Enter fell
+    // through the dispatcher into a model turn.
+    let mut app = create_test_app();
+
+    assert!(
+        super::commands_dispatch::dispatch_local_command(&mut app, "/screenshot"),
+        "/screenshot must be claimed locally"
+    );
+    assert!(!app.pending_turn && !app.is_processing);
+    let message = app
+        .display_messages()
+        .last()
+        .cloned()
+        .unwrap_or_else(|| panic!("/screenshot produced no display message"));
+    assert!(
+        message.content.contains("/screenshot <state>"),
+        "the bare command must name its required argument: {message:?}"
+    );
+    assert!(
+        message.content.contains("screenshot_watcher.sh"),
+        "the bare command must say what performs the capture: {message:?}"
+    );
 }
 
 #[test]

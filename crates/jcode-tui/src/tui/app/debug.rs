@@ -716,6 +716,22 @@ pub(super) fn handle_debug_command(app: &mut App, trimmed: &str) -> bool {
         return true;
     }
 
+    // The BARE name is registered and offered in autocomplete, but only the
+    // parameterised form above had a handler. Typing `/screenshot` and pressing
+    // Enter therefore fell through the whole dispatcher and started a model
+    // turn - the same class as `/quit` before its handler existed. It is a
+    // local UI command with a required argument, so answer with the usage.
+    if trimmed == "/screenshot" {
+        app.push_display_message(DisplayMessage::error(
+            "Usage: `/screenshot <state>` (for example `/screenshot idle`)\n\n\
+             Captures are driven by an external watcher. Enable the hooks with \
+             `/screenshot-mode`, then run `./scripts/screenshot_watcher.sh` in \
+             another terminal."
+                .to_string(),
+        ));
+        return true;
+    }
+
     if trimmed == "/record" || trimmed == "/record start" {
         use crate::tui::test_harness;
         test_harness::start_recording();

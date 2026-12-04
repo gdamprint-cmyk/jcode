@@ -66,7 +66,8 @@ A transport with no interactive client must not turn these into chat prompts:
 - session pickers and bookmarks: `/resume`, `/session`, `/sessions`, `/save`, `/unsave`
 - model picker: `/model`, `/models`
 - live sessions and windows: `/active`, `/catchup`, `/back`, `/fork`, `/split`, `/desktop`
-- terminal view: `/cls`, `/keys`, `/voice`
+- terminal view and capture hooks: `/cls`, `/keys`, `/voice`, `/screenshot`,
+  `/screenshot-mode`
 - client lifecycle: `/reload`, `/restart`, `/rebuild`, `/quit`
 
 Each is refused with the reason and, where one exists, what to use instead:
@@ -98,7 +99,9 @@ not traced end to end, so treat them as covered only if they forward through the
 daemon. `jcode repl` and the daemon were guarded after this document was first
 written.
 
-One registered command is claimed by no dispatcher at all, so even the interactive
-TUI sends it to the model: `/screenshot` (`Capture a screenshot debug state`). It
-is deliberately absent from the list above, because a name is added only when the
-TUI test can prove the dispatcher claims it.
+`/screenshot` was the last registered command with no handler for its bare name:
+only `/screenshot <state>` signalled a capture, so typing `/screenshot` and
+pressing Enter started a model turn (the same class as `/quit`). It now answers
+with its usage, and both it and `/screenshot-mode` are in the list above. A name
+is added only when the TUI test can prove the dispatcher claims it, so the two
+cannot drift apart again.
