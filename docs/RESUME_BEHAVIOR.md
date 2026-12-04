@@ -61,10 +61,19 @@ Env override: `JCODE_RESUME_OPEN_ELSEWHERE`.
 
 ## Transports without the picker
 
-`/resume`, `/session`, `/sessions`, `/save`, `/unsave`, `/model` and `/models` never
-reach a model. A mode that cannot show the picker refuses the command and says
-what to use instead: `jcode --resume <id>` to resume a session (`jcode --resume`
-lists them), `-m/--model <name>` to choose a model.
+A transport with no interactive client must not turn these into chat prompts:
+
+- session pickers and bookmarks: `/resume`, `/session`, `/sessions`, `/save`, `/unsave`
+- model picker: `/model`, `/models`
+- live sessions and windows: `/active`, `/catchup`, `/back`, `/fork`, `/split`, `/desktop`
+- terminal view: `/cls`, `/keys`, `/voice`
+- client lifecycle: `/reload`, `/restart`, `/rebuild`
+
+Each is refused with the reason and, where one exists, what to use instead:
+`jcode --resume <id>` to resume a session (`jcode --resume` lists them),
+`-m/--model <name>` to choose a model. `jcode run` (`src/cli/dispatch.rs`),
+`jcode repl` (`crates/jcode-app-core/src/agent/turn_execution.rs`) and the ACP
+prompt handler (`src/cli/acp.rs`) all refuse before starting a turn.
 
 The set lives in one place, `crates/jcode-base/src/local_ui_command.rs`. The TUI
 keeps a test asserting it still claims every name in that list, so a rename cannot
@@ -73,3 +82,14 @@ silently turn one of them into a chat prompt again.
 Only the first word is matched, and it must be exactly the command: prompt text
 that merely mentions one of them (`/resumes`, `/tmp/shot.png`, `how do I use
 /resume?`) still goes to the model.
+
+Not yet covered, same class but unguarded today: client transports that submit
+raw text through the daemon (`handle_client` in
+`crates/jcode-app-core/src/server/client_lifecycle.rs`), the telegram gateway,
+`jcode cloud ... message`, and mobile messages. `jcode repl` was in that list until
+this change guarded it.
+
+Two registered commands are claimed by no dispatcher at all, so even the
+interactive TUI sends them to the model: `/quit` and `/screenshot`. They are
+deliberately absent from the list above, because a name is added only when the
+TUI test can prove the dispatcher claims it.

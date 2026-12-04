@@ -61,3 +61,72 @@ fn version_exits_successfully_on_stdout() {
             .starts_with("jcode ")
     );
 }
+
+#[test]
+fn run_refuses_a_local_ui_command_instead_of_prompting_a_model() {
+    // End-to-end regression for the defect where `jcode run "/resume"` spent a real
+    // model turn answering the text (docs/RESUME_BEHAVIOR.md forbids it). Process
+    // level on purpose: the refusal must be wired into the real command, and an
+    // in-process call to `run_main` overflows the test stack.
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_jcode"))
+        .current_dir(root.path())
+        .env_clear()
+        .env("HOME", root.path())
+        .env("JCODE_HOME", root.path().join("jcode"))
+        .env("JCODE_NO_TELEMETRY", "1")
+        .env("NO_COLOR", "1")
+        .args(["run", "/resume", "--no-update"])
+        .output()
+        .expect("run jcode CLI");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a refused command is a CLI error, not a silent turn"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a refusal must not print a run report: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("`/resume`"), "{stderr}");
+    assert!(stderr.contains("interactive session picker"), "{stderr}");
+    assert!(
+        !root.path().join("jcode").join("sessions").exists(),
+        "a refused command must not create a session"
+    );
+}
+
+#[test]
+fn run_still_forwards_ordinary_prompt_text() {
+    // Negative control for the gate: text that merely mentions a local UI command is
+    // a prompt, so it must get past the refusal. The run itself then fails without
+    // credentials, which is fine - what is asserted is that it failed for a provider
+    // reason, not with the refusal.
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_jcode"))
+        .current_dir(root.path())
+        .env_clear()
+        .env("HOME", root.path())
+        .env("JCODE_HOME", root.path().join("jcode"))
+        .env("JCODE_NO_TELEMETRY", "1")
+        .env("NO_COLOR", "1")
+        .env("ZAI_API_KEY", "")
+        .args([
+            "run",
+            "how do I use /resume?",
+            "--no-update",
+            "--provider",
+            "zai",
+        ])
+        .output()
+        .expect("run jcode CLI");
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !stderr.contains("interactive session picker"),
+        "ordinary prompt text must not be refused: {stderr}"
+    );
+}

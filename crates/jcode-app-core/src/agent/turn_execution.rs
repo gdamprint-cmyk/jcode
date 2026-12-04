@@ -1442,6 +1442,17 @@ impl Agent {
                 continue;
             }
 
+            // A local-UI command has no meaning in this line-based REPL: there is no
+            // session or model picker here, so forwarding it would spend a turn on a
+            // sentence the user never addressed to the model. Checked before skill
+            // resolution, because `/resume` is a command and would otherwise be
+            // reported as an unknown skill.
+            if let Some(refusal) = crate::local_ui_command::refusal(input) {
+                println!("{refusal}");
+                println!();
+                continue;
+            }
+
             // Check for skill invocation. Resolve against the registry (not
             // the bare tokenizer) so a `SKILL.md` `name:` field containing
             // spaces, e.g. "My Custom Skill", can still be matched: the
@@ -1472,6 +1483,15 @@ impl Agent {
                     );
                     continue;
                 }
+            }
+
+            // A local-UI command has no meaning in this line-based REPL: there is no
+            // session or model picker here, so forwarding it would spend a turn on a
+            // sentence the user never addressed to the model.
+            if let Some(refusal) = crate::local_ui_command::refusal(input) {
+                println!("{refusal}");
+                println!();
+                continue;
             }
 
             if let Err(e) = self.run_once(input).await {

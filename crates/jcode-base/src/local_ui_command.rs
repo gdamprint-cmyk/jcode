@@ -5,6 +5,12 @@
 // prompt. Plus this repo's own contract, docs/RESUME_BEHAVIOR.md line 3: "/resume,
 // /session, and /sessions open the interactive session picker. They are local UI
 // commands and must not be sent as chat prompts."
+//
+// The MEMBERSHIP of the list is not from the web: no external source can know this
+// repository's commands. Each name below was read out of the TUI registry
+// (crates/jcode-tui/src/tui/app/state_ui_input_helpers.rs) and its handler, and the
+// TUI test in crates/jcode-tui/src/tui/app/tests/slash_command_boundaries.rs proves
+// the dispatcher still claims every one of them.
 
 //! Commands that only the interactive UI can act on.
 //!
@@ -37,11 +43,19 @@ pub struct LocalUiCommand {
 const SESSION_PICKER: &str = "opens the interactive session picker, which this mode cannot show. \
 Use `jcode --resume <id>` to resume a session, or `jcode --resume` to list them.";
 
-const SESSION_BOOKMARK: &str = "bookmarks a session in the interactive session picker, which this \
-mode cannot show.";
+const SESSION_BOOKMARK: &str = "bookmarks a session for the interactive session picker. Bookmark it \
+from the interactive TUI, which is the only place the bookmark is shown.";
 
 const MODEL_PICKER: &str = "opens the interactive model picker, which this mode cannot show. \
 Pass `-m/--model <name>` to choose the model instead.";
+
+const SESSION_WINDOWS: &str = "manages live sessions and windows in the interactive UI, which this \
+mode cannot show.";
+
+const TERMINAL_VIEW: &str = "drives the interactive terminal view, which this mode has no view for.";
+
+const LIFECYCLE: &str = "reloads the running interactive client or builder, which this mode does not \
+have. Start jcode again instead.";
 
 /// Commands that must never be sent to a model.
 pub const LOCAL_UI_ONLY: &[LocalUiCommand] = &[
@@ -72,6 +86,54 @@ pub const LOCAL_UI_ONLY: &[LocalUiCommand] = &[
     LocalUiCommand {
         name: "/models",
         guidance: MODEL_PICKER,
+    },
+    LocalUiCommand {
+        name: "/active",
+        guidance: SESSION_WINDOWS,
+    },
+    LocalUiCommand {
+        name: "/catchup",
+        guidance: SESSION_WINDOWS,
+    },
+    LocalUiCommand {
+        name: "/back",
+        guidance: SESSION_WINDOWS,
+    },
+    LocalUiCommand {
+        name: "/fork",
+        guidance: SESSION_WINDOWS,
+    },
+    LocalUiCommand {
+        name: "/split",
+        guidance: SESSION_WINDOWS,
+    },
+    LocalUiCommand {
+        name: "/desktop",
+        guidance: SESSION_WINDOWS,
+    },
+    LocalUiCommand {
+        name: "/cls",
+        guidance: TERMINAL_VIEW,
+    },
+    LocalUiCommand {
+        name: "/keys",
+        guidance: TERMINAL_VIEW,
+    },
+    LocalUiCommand {
+        name: "/voice",
+        guidance: TERMINAL_VIEW,
+    },
+    LocalUiCommand {
+        name: "/reload",
+        guidance: LIFECYCLE,
+    },
+    LocalUiCommand {
+        name: "/restart",
+        guidance: LIFECYCLE,
+    },
+    LocalUiCommand {
+        name: "/rebuild",
+        guidance: LIFECYCLE,
     },
 ];
 
