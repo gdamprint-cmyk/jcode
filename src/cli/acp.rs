@@ -644,6 +644,17 @@ impl AcpRuntime {
             return Ok(());
         };
 
+        // A local-UI command means nothing over ACP: there is no session picker and
+        // no model picker here, so forwarding it would spend a turn on text the
+        // model was never asked to answer (docs/RESUME_BEHAVIOR.md). Refuse with the
+        // shared guidance instead of prompting. Deliberately before the busy flag is
+        // taken, so a refusal never touches prompt_running.
+        if let Some(refusal) = crate::local_ui_command::refusal(&text) {
+            self.write_error_value(id, JSONRPC_INVALID_PARAMS, refusal)
+                .await?;
+            return Ok(());
+        }
+
         if session
             .prompt_running
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)

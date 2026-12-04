@@ -371,6 +371,15 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             json,
             ndjson,
         }) => {
+            // A local-UI command must never become a chat prompt. One-shot mode has
+            // no session picker or model picker, so forwarding the text spends a real
+            // turn on a sentence the user never addressed to the model, and does not
+            // perform the action. Refuse before the provider is even initialised.
+            // Reproduced 2026-12-04 on v1.4.343-dev: `jcode run "/resume"` spent
+            // 17 676 input tokens answering it instead of resuming anything.
+            if let Some(refusal) = crate::local_ui_command::refusal(&message) {
+                anyhow::bail!(refusal);
+            }
             register_on_demand_server_spawner_for_run(
                 args.provider,
                 args.model.clone(),

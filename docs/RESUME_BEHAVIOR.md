@@ -58,3 +58,18 @@ Env override: `JCODE_RESUME_OPEN_ELSEWHERE`.
 ## Saved sessions
 
 `/save [label]` bookmarks the current session so it appears in the saved section of the picker. `/unsave` removes that bookmark.
+
+## Transports without the picker
+
+`/resume`, `/session`, `/sessions`, `/save`, `/unsave`, `/model` and `/models` never
+reach a model. A mode that cannot show the picker refuses the command and says
+what to use instead: `jcode --resume <id>` to resume a session (`jcode --resume`
+lists them), `-m/--model <name>` to choose a model.
+
+The set lives in one place, `crates/jcode-base/src/local_ui_command.rs`. The TUI
+keeps a test asserting it still claims every name in that list, so a rename cannot
+silently turn one of them into a chat prompt again.
+
+Only the first word is matched, and it must be exactly the command: prompt text
+that merely mentions one of them (`/resumes`, `/tmp/shot.png`, `how do I use
+/resume?`) still goes to the model.

@@ -1,4 +1,52 @@
 #[test]
+fn every_local_ui_only_command_is_claimed_by_the_tui_dispatcher() {
+    // `jcode_base::local_ui_command` is the shared list of commands that must never
+    // reach a model: the TUI claims them here, and a transport without the picker
+    // refuses them. If the TUI ever stops claiming one, a user typing it gets a
+    // model prompt instead of the picker, which is the defect that list exists to
+    // prevent.
+    //
+    // The picker commands spawn a blocking session-list load, so this needs a
+    // runtime handle, exactly like the existing
+    // `slash_resume_opens_session_picker_overlay_locally`.
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _guard = runtime.enter();
+    for command in crate::local_ui_command::LOCAL_UI_ONLY {
+        let mut app = create_test_app();
+
+        assert!(
+            super::commands_dispatch::dispatch_local_command(&mut app, command.name),
+            "{} must be claimed by the local slash-command dispatcher",
+            command.name
+        );
+        assert!(
+            !app.pending_turn && !app.is_processing,
+            "{} must not start an agent turn",
+            command.name
+        );
+    }
+}
+
+#[test]
+fn local_ui_only_list_and_the_dispatcher_agree_on_near_misses() {
+    // The list must stay narrow: prompt text that merely mentions one of these
+    // commands has to keep flowing to the model. `/model-status` is deliberately
+    // NOT here - it is a real command (`/provider-test-coverage` alias), so the
+    // dispatcher is supposed to claim it.
+    for input in ["/resumes", "/savepoint", "/tmp/shot.png"] {
+        assert!(
+            crate::local_ui_command::classify(input).is_none(),
+            "{input} must not be classified as a local UI command"
+        );
+        let mut app = create_test_app();
+        assert!(
+            !super::commands_dispatch::dispatch_local_command(&mut app, input),
+            "{input} must not be claimed by the local dispatcher"
+        );
+    }
+}
+
+#[test]
 fn known_slash_commands_dispatch_locally_without_starting_a_turn() {
     for (input, expected) in [
         ("/help compact", "/compact"),

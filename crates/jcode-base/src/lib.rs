@@ -59,6 +59,7 @@ pub mod inherited_children;
 pub mod jev;
 pub mod kv_cache_monitor;
 pub mod live_tests;
+pub mod local_ui_command;
 pub mod logging;
 pub mod mcp;
 pub mod memory;
