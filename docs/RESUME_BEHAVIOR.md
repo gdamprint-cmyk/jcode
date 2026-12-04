@@ -83,11 +83,20 @@ Only the first word is matched, and it must be exactly the command: prompt text
 that merely mentions one of them (`/resumes`, `/tmp/shot.png`, `how do I use
 /resume?`) still goes to the model.
 
-Not yet covered, same class but unguarded today: client transports that submit
-raw text through the daemon (`handle_client` in
-`crates/jcode-app-core/src/server/client_lifecycle.rs`), the telegram gateway,
-`jcode cloud ... message`, and mobile messages. `jcode repl` was in that list until
-this change guarded it.
+The daemon refuses them too, in `handle_client`
+(`crates/jcode-app-core/src/server/client_lifecycle.rs`): a `Request::Message`
+whose text is one of these commands answers with the same wording instead of
+registering a turn, so no client that submits raw text through a daemon (SDK,
+desktop, and any bridge that forwards a `message` request) can spend a model turn
+on one. A socket test drives that path with a provider that counts calls and
+proves zero calls for `/resume` while `how do I use /resume?` still reaches the
+model.
+
+Not verified transport by transport: a path that runs its own turn loop without
+sending a daemon `message` request. The telegram gateway and mobile messages were
+not traced end to end, so treat them as covered only if they forward through the
+daemon. `jcode repl` and the daemon were guarded after this document was first
+written.
 
 One registered command is claimed by no dispatcher at all, so even the interactive
 TUI sends it to the model: `/screenshot` (`Capture a screenshot debug state`). It
