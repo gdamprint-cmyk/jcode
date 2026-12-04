@@ -67,7 +67,7 @@ A transport with no interactive client must not turn these into chat prompts:
 - model picker: `/model`, `/models`
 - live sessions and windows: `/active`, `/catchup`, `/back`, `/fork`, `/split`, `/desktop`
 - terminal view: `/cls`, `/keys`, `/voice`
-- client lifecycle: `/reload`, `/restart`, `/rebuild`
+- client lifecycle: `/reload`, `/restart`, `/rebuild`, `/quit`
 
 Each is refused with the reason and, where one exists, what to use instead:
 `jcode --resume <id>` to resume a session (`jcode --resume` lists them),
@@ -89,7 +89,7 @@ raw text through the daemon (`handle_client` in
 `jcode cloud ... message`, and mobile messages. `jcode repl` was in that list until
 this change guarded it.
 
-Two registered commands are claimed by no dispatcher at all, so even the
-interactive TUI sends them to the model: `/quit` and `/screenshot`. They are
-deliberately absent from the list above, because a name is added only when the
+One registered command is claimed by no dispatcher at all, so even the interactive
+TUI sends it to the model: `/screenshot` (`Capture a screenshot debug state`). It
+is deliberately absent from the list above, because a name is added only when the
 TUI test can prove the dispatcher claims it.

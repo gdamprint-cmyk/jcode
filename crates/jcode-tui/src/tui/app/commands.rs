@@ -735,6 +735,18 @@ fn handle_subagent_command(app: &mut App, trimmed: &str) -> bool {
     true
 }
 
+/// `/quit` exits the interactive client, exactly like the `q`-in-picker and the
+/// Ctrl+C paths already do. Until this handler existed the command was registered
+/// and advertised but had no dispatch, so typing it started a model turn instead
+/// (the same class of defect as `/cancel` in issue #496).
+pub(super) fn handle_quit_command(app: &mut App, trimmed: &str) -> bool {
+    if trimmed != "/quit" {
+        return false;
+    }
+    app.should_quit = true;
+    true
+}
+
 /// `/cancel` (and `/stop`) interrupt the in-flight turn, mirroring Ctrl+C
 /// while processing. The command has long been registered and advertised by
 /// interactive prompts, but had no top-level dispatch, so typing it outside a

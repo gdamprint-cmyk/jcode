@@ -1,4 +1,18 @@
 #[test]
+fn quit_command_asks_the_client_to_exit_instead_of_prompting_the_model() {
+    // `/quit` was registered and advertised but had no dispatch, so typing it started
+    // a model turn (same class as `/cancel` in issue #496).
+    let mut app = create_test_app();
+
+    assert!(
+        super::commands_dispatch::dispatch_local_command(&mut app, "/quit"),
+        "/quit must be claimed locally"
+    );
+    assert!(app.should_quit, "/quit must ask the client to exit");
+    assert!(!app.pending_turn && !app.is_processing);
+}
+
+#[test]
 fn every_local_ui_only_command_is_claimed_by_the_tui_dispatcher() {
     // `jcode_base::local_ui_command` is the shared list of commands that must never
     // reach a model: the TUI claims them here, and a transport without the picker

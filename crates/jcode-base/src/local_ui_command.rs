@@ -57,6 +57,9 @@ const TERMINAL_VIEW: &str = "drives the interactive terminal view, which this mo
 const LIFECYCLE: &str = "reloads the running interactive client or builder, which this mode does not \
 have. Start jcode again instead.";
 
+const QUIT: &str = "exits the interactive client. This mode exits on its own once the message is \
+answered.";
+
 /// Commands that must never be sent to a model.
 pub const LOCAL_UI_ONLY: &[LocalUiCommand] = &[
     LocalUiCommand {
@@ -134,6 +137,10 @@ pub const LOCAL_UI_ONLY: &[LocalUiCommand] = &[
     LocalUiCommand {
         name: "/rebuild",
         guidance: LIFECYCLE,
+    },
+    LocalUiCommand {
+        name: "/quit",
+        guidance: QUIT,
     },
 ];
 
