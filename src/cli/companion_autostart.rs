@@ -16,8 +16,9 @@ fn should_autostart(
 }
 
 /// Fire-and-forget: checks for a live companion off the UI thread and spawns
-/// a detached one if missing. Concurrent clients are safe: the companion
-/// refuses to start when another one already answers on the socket.
+/// a detached one if missing. Concurrent clients are safe: on Windows the
+/// companion holds a per-session named mutex (a named pipe would accept a
+/// second instance), and on Unix the socket bind is exclusive.
 pub fn spawn_if_needed(native_ssh: bool) {
     let enabled = crate::config::config().companion.autostart;
     let env_off = std::env::var("JCODE_COMPANION_AUTOSTART").as_deref() == Ok("0");

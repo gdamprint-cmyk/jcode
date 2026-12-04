@@ -330,12 +330,72 @@ fn terminal_command_from_request(
     }
 }
 
+/// Exclusive single-instance guard for this login session (Windows).
+///
+/// A Windows named pipe accepts several server instances on one name, so the
+/// "already running" probe in [`bind`] races when many clients autostart a
+/// companion at the same moment (measured: 16 idle companions after one logon).
+/// A named mutex is the authoritative guard; the socket probe stays for a
+/// companion started by an older build.
+#[cfg(windows)]
+struct InstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+
+// The handle names a process-wide kernel object; closing it from any thread is
+// valid, so the guard may travel with the async task.
+#[cfg(windows)]
+unsafe impl Send for InstanceGuard {}
+
+#[cfg(windows)]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+#[cfg(windows)]
+fn acquire_instance(socket: &Path) -> Result<Option<InstanceGuard>> {
+    use std::hash::{Hash, Hasher};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, SetLastError,
+    };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    socket.hash(&mut hasher);
+    // `Local\` keeps the guard per login session, matching the per-login helper.
+    let name: Vec<u16> = format!("Local\\jcode-companion-{:016x}", hasher.finish())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // A stale last-error would read as "already running" and silently skip the
+    // companion, so clear it before the call whose error decides the answer.
+    unsafe { SetLastError(0) };
+    let mutex = unsafe { CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr()) };
+    if mutex.is_null() {
+        return Err(std::io::Error::last_os_error()).context("create companion instance mutex");
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(mutex) };
+        return Ok(None);
+    }
+    Ok(Some(InstanceGuard(mutex)))
+}
+
 /// Run the companion until SIGTERM/SIGINT. Fails if another companion already
 /// owns the socket.
 pub async fn run(options: CompanionOptions) -> Result<()> {
     // Terminal spawns from this process must use the local launcher, never
     // loop back into the companion socket.
     jcode_base::env::set_var("JCODE_COMPANION", "1");
+
+    #[cfg(windows)]
+    let _instance = match acquire_instance(&options.socket)? {
+        Some(guard) => guard,
+        None => {
+            eprintln!("jcode companion is already running; exiting");
+            return Ok(());
+        }
+    };
 
     let listener = bind(&options.socket)?;
     // Windows named-pipe acceptance replaces the listening pipe instance.
@@ -498,6 +558,25 @@ async fn browser_bridge_updates() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: one logon burst spawned 16 companions because a Windows
+    /// named pipe accepts several instances on one name.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_companion_cannot_take_the_instance_guard() {
+        let socket = PathBuf::from(r"C:\Temp\jcode-companion-instance-test.sock");
+        let first = acquire_instance(&socket).expect("first guard");
+        assert!(first.is_some(), "the first companion must own the guard");
+        assert!(
+            acquire_instance(&socket).expect("second probe").is_none(),
+            "a second companion must see the instance as taken"
+        );
+        drop(first);
+        assert!(
+            acquire_instance(&socket).expect("third probe").is_some(),
+            "the guard must be released with its last holder"
+        );
+    }
 
     fn companion() -> Companion {
         companion_with_terminal_launcher(Arc::new(|_, _| Ok(true)))
