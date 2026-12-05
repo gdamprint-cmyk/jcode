@@ -473,6 +473,31 @@ async fn respawn_dead_server(
     }
 }
 
+/// Builds the fatal first-connect message.
+///
+/// A named pipe created by an ELEVATED server carries the elevated token's
+/// default DACL: Administrators full control, Everyone read-only. An
+/// unelevated client therefore cannot open it for read+write and gets
+/// `PermissionDenied` (Windows: "os error 5"), while the server is very much
+/// alive. Telling that user to check whether `jcode serve` is running sends
+/// them after a server that cannot be the problem, so the two cases get
+/// different text.
+pub(in crate::tui::app) fn connect_failure_message(error: &anyhow::Error) -> String {
+    let permission_denied = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+    });
+    if permission_denied {
+        return format!(
+            "Access denied connecting to the jcode server. It is running with higher privileges \
+             than this client (an elevated server with an unelevated terminal does this). \
+             Start both at the same privilege level. Error: {error}"
+        );
+    }
+    format!("Failed to connect to server. Is `jcode serve` running? Error: {error}")
+}
+
 pub(in crate::tui::app) async fn connect_with_retry(
     app: &mut App,
     terminal: &mut DefaultTerminal,
@@ -553,10 +578,7 @@ pub(in crate::tui::app) async fn connect_with_retry(
                         "Failed to connect to the SSH adapter for {host}: {e}"
                     ));
                 }
-                return Err(anyhow::anyhow!(
-                    "Failed to connect to server. Is `jcode serve` running? Error: {}",
-                    e
-                ));
+                return Err(anyhow::anyhow!(connect_failure_message(&e)));
             }
 
             let is_initial_server_start = app.server_spawning && state.reconnect_attempts == 0;
@@ -1182,5 +1204,27 @@ mod reconnect_context_tests {
         // A delayed second bootstrap still must not duplicate the recovery.
         finalize_reload_reconnect(&mut app, Some(&session_id), hints, true);
         assert_eq!(app.hidden_queued_system_messages.len(), 1);
+    }
+
+    #[test]
+    fn permission_denied_names_the_privilege_mismatch_not_a_missing_server() {
+        let error = anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        ))
+        .context("connect to socket");
+        let message = connect_failure_message(&error);
+        assert!(message.contains("Access denied"), "{message}");
+        assert!(message.contains("higher privileges"), "{message}");
+        assert!(!message.contains("Is `jcode serve` running?"), "{message}");
+    }
+
+    #[test]
+    fn other_connect_errors_keep_the_server_not_running_hint() {
+        let error = anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        ));
+        let message = connect_failure_message(&error);
+        assert!(message.contains("Is `jcode serve` running?"), "{message}");
+        assert!(!message.contains("Access denied"), "{message}");
     }
 }
