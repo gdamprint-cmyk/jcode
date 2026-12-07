@@ -462,6 +462,28 @@ fn completion_continuation_caps_named_todos() {
     assert!(message.contains(&format!("(and {} more)", 40 - GATE_NAMED_TODO_LIMIT)));
 }
 
+/// Evidence already recorded as `confidence` must not be demanded again through
+/// `completion_confidence`: completed cards leave the model-facing board, so the
+/// same list would otherwise return every turn (measured live: 18 cards, 17 of
+/// them already `verified`/`validated`).
+#[test]
+fn legacy_completion_confidence_satisfies_the_validation_gate() {
+    let mut legacy = todo("validated-earlier", "completed", None);
+    legacy.confidence = Some(ConfidenceState::Verified);
+    let mut weak = todo("weak-completion", "completed", None);
+    weak.confidence = Some(ConfidenceState::Plausible);
+    weak.completion_confidence = Some(ConfidenceState::Plausible);
+
+    let todos = [legacy, weak];
+    let targets = todos_needing_validation(&todos, &[]);
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].content, "weak-completion");
+
+    let message = build_todo_validation_continuation_message(&targets);
+    assert!(message.contains("completion_confidence"), "{message}");
+    assert!(is_auto_poke_message(&message), "{message}");
+}
+
 #[test]
 fn detailed_gate_continuations_are_not_mistaken_for_user_messages() {
     let mut item = todo("do the thing", "completed", None);

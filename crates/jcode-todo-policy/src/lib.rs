@@ -136,6 +136,18 @@ pub fn completion_confidence_passes(state: Option<ConfidenceState>) -> bool {
     state.is_some_and(|state| state >= ConfidenceState::Validated)
 }
 
+/// The completion evidence a card actually carries.
+///
+/// A write that completes a card usually sets `confidence` and only sometimes
+/// repeats it as `completion_confidence`; completed cards then leave the
+/// model-facing board, so the gate could demand the same field forever on cards
+/// whose evidence is already recorded. Treat the working confidence as the
+/// completion evidence when the explicit field is absent, matching
+/// `todo_telemetry::merge_confidence_history`.
+pub fn effective_completion_confidence(todo: &TodoItem) -> Option<ConfidenceState> {
+    todo.completion_confidence.or(todo.confidence)
+}
+
 /// Only delivery of the requested outcome clears the delivery gap, regardless
 /// of difficulty or verification.
 pub fn required_delivery_state(_difficulty: Option<Difficulty>) -> DeliveryState {
@@ -242,7 +254,7 @@ pub fn todos_needing_validation<'a>(
     todos
         .iter()
         .filter(|todo| todo_status_is_completed(&todo.status))
-        .filter(|todo| !completion_confidence_passes(todo.completion_confidence))
+        .filter(|todo| !completion_confidence_passes(effective_completion_confidence(todo)))
         .filter(|todo| {
             let group = normalized_group(todo.group.as_deref());
             !goals.iter().any(|goal| {
@@ -256,6 +268,13 @@ pub fn todos_needing_validation<'a>(
 pub fn build_todo_validation_continuation_message(targets: &[&TodoItem]) -> String {
     let mut message = String::from(TODO_COMPLETION_CONTINUATION_MESSAGE);
     append_named_todos(&mut message, "Validate further:", targets);
+    // The named cards are already completed, and completed cards leave the
+    // model-facing board, so the only missing artifact is the recorded
+    // evidence. Say so, or the model re-audits the work instead of closing the
+    // gate and the same list returns every turn.
+    message.push_str(
+        "\nRecord the evidence for each named item in its completion_confidence with the todo tool, or reopen it; one write, not another audit.",
+    );
     message
 }
 
@@ -813,13 +832,13 @@ pub fn build_todo_completion_continuation_message(todos: &[TodoItem]) -> String 
     let missing: Vec<&TodoItem> = completed
         .iter()
         .copied()
-        .filter(|todo| todo.completion_confidence.is_none())
+        .filter(|todo| effective_completion_confidence(todo).is_none())
         .collect();
     let weak: Vec<&TodoItem> = completed
         .iter()
         .copied()
         .filter(|todo| {
-            todo.completion_confidence
+            effective_completion_confidence(todo)
                 .is_some_and(|state| !completion_confidence_passes(Some(state)))
         })
         .collect();

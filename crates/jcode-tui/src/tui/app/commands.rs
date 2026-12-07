@@ -2626,7 +2626,7 @@ pub(super) fn todo_confidence_summary(todos: &[crate::todo::TodoItem]) -> TodoCo
         completed
             .iter()
             .filter_map(|todo| {
-                todo.completion_confidence
+                crate::todo::effective_completion_confidence(todo)
                     .map(|state| (*todo, state, todo_confidence_weight(&todo.priority)))
             })
             .collect();
@@ -2637,7 +2637,7 @@ pub(super) fn todo_confidence_summary(todos: &[crate::todo::TodoItem]) -> TodoCo
     );
     let missing_completion_confidence = completed
         .iter()
-        .filter(|todo| todo.completion_confidence.is_none())
+        .filter(|todo| crate::todo::effective_completion_confidence(todo).is_none())
         .count();
     let below_threshold_count = completion_states
         .iter()

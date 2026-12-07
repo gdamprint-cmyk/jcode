@@ -551,7 +551,7 @@ impl ConfidenceSummary {
             .collect();
         let (mut sum, mut weight) = (0u32, 0u32);
         for todo in &completed {
-            if let Some(state) = todo.completion_confidence {
+            if let Some(state) = crate::effective_completion_confidence(todo) {
                 let w = priority_weight(&todo.priority);
                 sum += u32::from(state.level()) * w;
                 weight += w;
@@ -560,10 +560,9 @@ impl ConfidenceSummary {
         let average =
             (weight > 0).then(|| ConfidenceState::from_level(((sum + weight / 2) / weight) as u8));
         let needs_validation = !completed.is_empty()
-            && completed.iter().any(|todo| {
-                todo.completion_confidence.is_none()
-                    || !completion_confidence_passes(todo.completion_confidence)
-            });
+            && completed
+                .iter()
+                .any(|todo| !completion_confidence_passes(crate::effective_completion_confidence(todo)));
         Self {
             average,
             needs_validation,
