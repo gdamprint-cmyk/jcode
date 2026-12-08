@@ -142,7 +142,7 @@ mod control_requests;
 impl IsolatedRuntimeDir {
     fn new() -> Self {
         let temp = tempfile::TempDir::new().expect("runtime dir");
-        let prev_runtime = std::env::var_os("JCODE_RUNTIME_DIR");
+        let prev_runtime = jcode_env::var_os("JCODE_RUNTIME_DIR");
         crate::env::set_var("JCODE_RUNTIME_DIR", temp.path());
         crate::server::clear_reload_marker();
         Self {
@@ -156,8 +156,8 @@ impl IsolatedReloadRecoveryEnv {
     pub(super) fn new() -> Self {
         let home = tempfile::TempDir::new().expect("jcode home");
         let runtime = tempfile::TempDir::new().expect("runtime dir");
-        let prev_home = std::env::var_os("JCODE_HOME");
-        let prev_runtime = std::env::var_os("JCODE_RUNTIME_DIR");
+        let prev_home = jcode_env::var_os("JCODE_HOME");
+        let prev_runtime = jcode_env::var_os("JCODE_RUNTIME_DIR");
         crate::env::set_var("JCODE_HOME", home.path());
         crate::env::set_var("JCODE_RUNTIME_DIR", runtime.path());
         crate::server::clear_reload_marker();

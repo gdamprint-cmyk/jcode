@@ -94,6 +94,51 @@ where
     efforts
 }
 
+/// Claude effort choices in picker order, including the local swarm mode.
+pub fn anthropic_selectable_efforts(model: &str) -> Vec<&'static str> {
+    let caps = crate::anthropic_reasoning_caps(model);
+    if !caps.supports_reasoning_effort() {
+        return Vec::new();
+    }
+    let mut efforts = vec!["none", "low", "medium", "high"];
+    if caps.xhigh_effort {
+        efforts.push("xhigh");
+    }
+    if caps.max_effort {
+        efforts.push("max");
+    }
+    efforts.push("swarm");
+    efforts
+}
+
+/// Infer the selectable effort ladder for an Antigravity model when the live
+/// catalog is not yet available (for example during remote TUI bootstrap).
+fn inferred_antigravity_efforts(model: &str) -> Vec<&'static str> {
+    let trimmed = crate::strip_own_model_prefix(model, "antigravity:");
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        // Default Antigravity fallback model is `gemini-4-neon-low`.
+        return vec!["low", "medium", "high", "xhigh", "swarm"];
+    }
+    let Some((base, effort)) = split_antigravity_model_effort(trimmed) else {
+        return Vec::new();
+    };
+    let base_lower = base.to_ascii_lowercase();
+    if base_lower.starts_with("gpt-oss-") {
+        // Antigravity only ships a single `-medium` tier for `gpt-oss-*`.
+        return Vec::new();
+    }
+    if base_lower == "gemini-3.1-pro" {
+        return vec!["low", "high", "swarm"];
+    }
+    if base_lower.ends_with("-tiered") {
+        return vec!["high", "xhigh", "swarm"];
+    }
+    if base_lower == "gemini-4-neon" || base_lower == "gemini-4-hydrogen" || effort == "xhigh" {
+        return vec!["low", "medium", "high", "xhigh", "swarm"];
+    }
+    vec!["low", "medium", "high", "swarm"]
+}
+
 /// Convert a provider-advertised OpenAI/OpenRouter effort into the canonical
 /// static value used by the provider trait.
 pub fn canonical_reasoning_effort(value: &str) -> Option<&'static str> {
@@ -162,19 +207,7 @@ pub fn inferred_reasoning_efforts(
         || provider.contains("claude")
         || model.starts_with("claude-");
     if is_anthropic {
-        let caps = crate::anthropic_reasoning_caps(&model);
-        if !caps.supports_reasoning_effort() {
-            return Vec::new();
-        }
-        let mut efforts = vec!["none", "low", "medium", "high"];
-        if caps.xhigh_effort {
-            efforts.push("xhigh");
-        }
-        if caps.max_effort {
-            efforts.push("max");
-        }
-        efforts.push("swarm");
-        return efforts;
+        return anthropic_selectable_efforts(&model);
     }
 
     let is_openai = provider.contains("openai") || provider.contains("codex") || is_openai_model;

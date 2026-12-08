@@ -31,6 +31,7 @@
 //! [`RiskLevel::Confirm`] is a reflection prompt rather than a hard block, and
 //! why the catastrophic tier is a small, absolute, path-based deny that does
 //! not depend on parsing the command correctly.
+#![deny(unsafe_code)]
 
 mod gate;
 mod paths;
@@ -135,7 +136,7 @@ impl RiskContext {
         Self {
             working_dir,
             home_dir: dirs_home(),
-            scratch_dir: std::env::var_os("JCODE_SCRATCH_DIR")
+            scratch_dir: jcode_env::var_os("JCODE_SCRATCH_DIR")
                 .filter(|value| !value.is_empty())
                 .map(std::path::PathBuf::from),
         }
@@ -147,7 +148,7 @@ fn dirs_home() -> Option<std::path::PathBuf> {
     // is the native equivalent. Without this fallback `rm -rf C:/Users/<u>`
     // cannot be recognised as catastrophic on a Windows host.
     for key in ["HOME", "USERPROFILE"] {
-        if let Some(value) = std::env::var_os(key)
+        if let Some(value) = jcode_env::var_os(key)
             && !value.is_empty()
         {
             return Some(std::path::PathBuf::from(value));

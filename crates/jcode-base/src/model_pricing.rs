@@ -344,10 +344,10 @@ pub fn schedule_refresh() {
     // JCODE_FORCE_PRICING_REFRESH=1 re-enables the fetch for manual e2e checks
     // (e.g. `cargo run --example pricing_e2e_check`, which builds with
     // test-support unified in).
-    let forced = std::env::var_os("JCODE_FORCE_PRICING_REFRESH").is_some();
+    let forced = jcode_env::var_os("JCODE_FORCE_PRICING_REFRESH").is_some();
     if !forced
         && (cfg!(any(test, feature = "test-support"))
-            || std::env::var_os("JCODE_DISABLE_PRICING_REFRESH").is_some())
+            || jcode_env::var_os("JCODE_DISABLE_PRICING_REFRESH").is_some())
     {
         return;
     }
@@ -519,7 +519,7 @@ mod tests {
     fn save_cache_moves_backing_allocations_and_preserves_disk_and_lookup() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::tempdir().expect("tempdir");
-        let prev_home = std::env::var_os("JCODE_HOME");
+        let prev_home = jcode_env::var_os("JCODE_HOME");
         crate::env::set_var("JCODE_HOME", temp.path());
         clear_memory_cache_for_tests();
 
@@ -615,7 +615,7 @@ mod tests {
     fn resellers_fall_back_to_vendor_pricing_seen_elsewhere() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::tempdir().expect("tempdir");
-        let prev_home = std::env::var_os("JCODE_HOME");
+        let prev_home = jcode_env::var_os("JCODE_HOME");
         crate::env::set_var("JCODE_HOME", temp.path());
         clear_memory_cache_for_tests();
 
@@ -756,7 +756,7 @@ mod tests {
     fn local_profiles_do_not_borrow_hosted_pricing() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::tempdir().expect("tempdir");
-        let prev_home = std::env::var_os("JCODE_HOME");
+        let prev_home = jcode_env::var_os("JCODE_HOME");
         crate::env::set_var("JCODE_HOME", temp.path());
         clear_memory_cache_for_tests();
 
@@ -814,7 +814,7 @@ mod tests {
     fn mapped_compatible_profiles_do_not_borrow_foreign_pricing() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::tempdir().expect("tempdir");
-        let prev_home = std::env::var_os("JCODE_HOME");
+        let prev_home = jcode_env::var_os("JCODE_HOME");
         crate::env::set_var("JCODE_HOME", temp.path());
         clear_memory_cache_for_tests();
 
@@ -863,7 +863,7 @@ mod tests {
     fn missing_cache_rates_do_not_merge_with_free_ones() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::tempdir().expect("tempdir");
-        let prev_home = std::env::var_os("JCODE_HOME");
+        let prev_home = jcode_env::var_os("JCODE_HOME");
         crate::env::set_var("JCODE_HOME", temp.path());
         clear_memory_cache_for_tests();
 
@@ -1084,7 +1084,7 @@ mod tests {
     fn lookup_normalizes_model_ids() {
         let _guard = crate::storage::lock_test_env();
         let temp = tempfile::tempdir().expect("tempdir");
-        let prev_home = std::env::var_os("JCODE_HOME");
+        let prev_home = jcode_env::var_os("JCODE_HOME");
         crate::env::set_var("JCODE_HOME", temp.path());
         clear_memory_cache_for_tests();
 

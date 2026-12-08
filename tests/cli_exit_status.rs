@@ -1,9 +1,9 @@
 //! Process-level regressions for clap's CLI exit status and output streams.
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn invoke(args: &[&str]) -> Output {
     let root = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_jcode"))
+    let output = jcode_env::command(env!("CARGO_BIN_EXE_jcode"))
         .current_dir(root.path())
         .env_clear()
         .env("HOME", root.path())
@@ -69,7 +69,7 @@ fn run_refuses_a_local_ui_command_instead_of_prompting_a_model() {
     // level on purpose: the refusal must be wired into the real command, and an
     // in-process call to `run_main` overflows the test stack.
     let root = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_jcode"))
+    let output = jcode_env::command(env!("CARGO_BIN_EXE_jcode"))
         .current_dir(root.path())
         .env_clear()
         .env("HOME", root.path())
@@ -106,7 +106,7 @@ fn run_still_forwards_ordinary_prompt_text() {
     // credentials, which is fine - what is asserted is that it failed for a provider
     // reason, not with the refusal.
     let root = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_jcode"))
+    let output = jcode_env::command(env!("CARGO_BIN_EXE_jcode"))
         .current_dir(root.path())
         .env_clear()
         .env("HOME", root.path())

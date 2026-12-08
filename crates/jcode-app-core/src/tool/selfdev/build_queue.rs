@@ -143,7 +143,7 @@ impl SelfDevTool {
             );
         }
 
-        let mut cmd = tokio::process::Command::new(&command.program);
+        let mut cmd = jcode_env::tokio_command(&command.program);
         cmd.args(&command.args)
             .envs(command.env.iter().cloned())
             .current_dir(&repo_dir)

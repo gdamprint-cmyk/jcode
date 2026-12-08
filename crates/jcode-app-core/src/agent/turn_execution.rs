@@ -4,62 +4,20 @@ mod tool_unlock;
 use super::*;
 use crate::{terminal_eprintln as eprintln, terminal_println as println};
 
+#[path = "session_memory_extraction.rs"]
+mod session_memory_extraction;
 #[path = "session_restore.rs"]
 mod session_restore;
 
+#[path = "session_lease_check.rs"]
+mod session_lease_check;
+
 impl Agent {
-    /// Refuse to run a model turn when this session moved to another machine
-    /// or this in-memory copy is older than the transcript on disk.
-    pub(crate) fn ensure_session_lease(&self) -> Result<()> {
-        let account_route = self
-            .session
-            .route_api_method
-            .as_deref()
-            .or(self.session.provider_key.as_deref());
-        if let Some(expected) = account_route.and_then(jcode_provider_core::oauth_account_label)
-            && self.provider.oauth_account_label().as_deref() != Some(expected)
-        {
-            anyhow::bail!(
-                "Saved account '{}' could not be restored for this session. Select an available account using /model or /login before sending a request.",
-                expected
-            );
-        }
-        match self.session.migration_lease_block() {
-            Some(block) => Err(anyhow::anyhow!("Session is not runnable here: {block}")),
-            None => Ok(()),
-        }
-    }
-
-    /// True when this copy may not run turns on this machine.
-    pub(crate) fn session_lease_blocked(&self) -> bool {
-        self.session.migration_lease_block().is_some()
-    }
-
-    /// True when a newer migrated transcript replaced this copy on disk.
-    pub(crate) fn session_copy_is_stale(&self) -> bool {
-        matches!(
-            self.session.migration_lease_block(),
-            Some(crate::storage::SessionLeaseBlock::StaleCopy { .. })
-        )
-    }
-
     /// Run a single turn with the given user message
     pub async fn run_once(&mut self, user_message: &str) -> Result<()> {
         let _turn = self.claim_server_turn()?;
         let _runtime_activity =
             crate::runtime_activity::global().try_enter_session(&self.session.id)?;
-        // A real user message is a new request: the plan for it has to be
-        // declared before any work tool runs.
-        // reference: crates/jcode-app-core/src/tool/plan_declaration.rs
-        // (note_user_request - the runtime state this arms).
-        crate::tool::plan_declaration::note_user_request(&self.session.id, user_message, false);
-        // The reminder travels with the prompt, so the analysis pass is not
-        // blocked by the gate and the declaration is still asked for.
-        if crate::tool::plan_declaration::plan_declaration_state(&self.session.id)
-            == crate::tool::plan_declaration::PlanDeclarationState::AwaitingDeclaration
-        {
-            self.append_turn_system_reminder(crate::tool::plan_declaration::plan_declaration_reminder())?;
-        }
         self.announce_late_mcp_tools().await;
         self.announce_late_skills();
         let input_id = self.add_message(
@@ -86,7 +44,6 @@ impl Agent {
         // `jcode run` uses this path, so headless turns fire the same
         // lifecycle hooks as streaming turns (docs/HOOKS.md).
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
-        self.maybe_run_skill_review(start_message_index).await;
         result
     }
 
@@ -123,21 +80,7 @@ impl Agent {
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
         }
-        let turn_started_at = Instant::now();
-        let start_message_index = self.message_count();
-        // Swarm workers use this path (`server/swarm.rs` calls `run_once_capture`).
-        // Without the lifecycle hooks their turns are invisible to every
-        // external integration that observes turns - Entire.io checkpoints,
-        // status bars, turn counters - so a whole swarm produces no provenance.
-        // Mirror `run_once`, which fires the same pair.
-        self.fire_turn_start_hook("capture");
-        let result = self.run_turn(false).await;
-        let hook_result = match &result {
-            Ok(_) => Ok(()),
-            Err(error) => Err(anyhow::anyhow!("{error}")),
-        };
-        self.fire_turn_end_hook(&hook_result, turn_started_at, start_message_index);
-        result
+        self.run_turn(false).await
     }
 
     /// Run one conversation turn with streaming events via mpsc channel (per-client)
@@ -238,7 +181,11 @@ impl Agent {
             display_role,
             continues_turn,
         )?;
-        if continues_turn || display_role.is_some() {
+        // Jarvis input already has a user echo (or a turn-start pickup).
+        if continues_turn
+            || display_role
+                .is_some_and(|role| role != crate::session::StoredDisplayRole::JarvisUser)
+        {
             self.emit_context_messages_since(input_start, &event_tx);
         }
         // The per-turn reminder (swarm DM wake, mission continuation, ...) goes
@@ -246,15 +193,6 @@ impl Agent {
         // The system prompt precedes every message, so changing it for one turn
         // invalidated the whole cached conversation on that turn and again on
         // the next turn when it disappeared.
-        let awaiting_plan = display_role.is_none()
-            && !user_message.trim().is_empty()
-            && !crate::todo::declaration::is_synthetic_request(&user_message)
-            && crate::tool::plan_declaration::plan_declaration_state(&self.session.id)
-                == crate::tool::plan_declaration::PlanDeclarationState::AwaitingDeclaration;
-        let system_reminder = crate::todo::declaration::with_plan_declaration_reminder(
-            system_reminder,
-            awaiting_plan,
-        );
         if let Some(reminder) = system_reminder {
             let reminder_start = self.session.messages.len();
             self.append_turn_system_reminder(&reminder)?;
@@ -266,7 +204,6 @@ impl Agent {
         self.fire_turn_start_hook("chat");
         let result = self.run_turn_streaming_mpsc(event_tx).await;
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
-        self.maybe_run_skill_review(start_message_index).await;
         result
     }
 
@@ -292,7 +229,6 @@ impl Agent {
         self.fire_turn_start_hook("failover");
         let result = self.run_turn_streaming_mpsc(event_tx).await;
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
-        self.maybe_run_skill_review(start_message_index).await;
         result
     }
 
@@ -319,6 +255,7 @@ impl Agent {
                     content,
                     display_role: Some(
                         match message.display_role {
+                            Some(crate::session::StoredDisplayRole::JarvisUser) => "jarvis_user",
                             Some(crate::session::StoredDisplayRole::FileActivity) => {
                                 "file_activity"
                             }
@@ -688,12 +625,14 @@ impl Agent {
 
     /// Whether this session exposes MCP tools through provider-native deferred
     /// loading (see [`ToolDefinition::defer_loading`]). Eager mode keeps
-    /// top-level definitions; every other mode prefers the native path when
+    /// top-level definitions. Auto and deferred prefer the native path when
     /// the active provider supports it, and falls back to the fixed
     /// `mcp` search/call surface otherwise.
     pub(crate) fn native_deferred_mcp(&self) -> bool {
-        self.mcp_tools_mode != crate::config::McpToolsMode::Eager
-            && self.provider.supports_deferred_tools()
+        matches!(
+            self.mcp_tools_mode,
+            crate::config::McpToolsMode::Auto | crate::config::McpToolsMode::Deferred
+        ) && self.provider.supports_deferred_tools()
     }
 
     /// Tool list for the native deferred MCP path.
@@ -879,8 +818,8 @@ impl Agent {
     /// Only used on the fixed `mcp` search/call surface (providers
     /// without native deferred loading, in any mode but `eager`). The cached
     /// tool list must never change, so this appended note, which carries
-    /// each tool's name and short description, is how the model learns about
-    /// servers that finished connecting mid-session. Each tool is announced once.
+    /// each tool's input schema, is how the model learns about servers that
+    /// finished connecting mid-session. Each tool is announced once.
     pub(crate) async fn announce_late_mcp_tools(&mut self) {
         if self.mcp_tools_mode == crate::config::McpToolsMode::Eager || self.native_deferred_mcp() {
             return;
@@ -897,7 +836,7 @@ impl Agent {
             return;
         }
         let mut text = String::from(
-            "<system-reminder>\nNew MCP tools are available. They are not in your tool list; \
+            "<system-reminder>\nNew MCP tools are available. They are not in your tool list. \
              Before first use, get a tool's input_schema with mcp action=search (query: tool name), \
              then call it with mcp action=call (server, tool, arguments).\n",
         );
@@ -941,11 +880,6 @@ impl Agent {
             "Announcing {} late MCP tool(s) in the transcript (tool list stays cache-stable)",
             fresh.len()
         ));
-        // This is a server-written notice, not the user's own words. Persist it
-        // as Role::User (the model must treat it as a continuation prompt) but
-        // tag the display role so a transcript reader does not show it as the
-        // user's message. MEASURED 2026-11-12: these entries appeared as
-        // unattributed user messages in live journals.
         self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
@@ -986,17 +920,7 @@ impl Agent {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            // A user-invoked-only skill must be marked as such here too: this
-            // announcement is how the model learns the skill exists, and
-            // without the marker it would look auto-loadable.
-            if skill.user_invoked_only {
-                text.push_str(&format!(
-                    "- `/{} ` - {} (user-invoked only; load it only when the user asks)\n",
-                    skill.name, description
-                ));
-            } else {
-                text.push_str(&format!("- `/{} ` - {}\n", skill.name, description));
-            }
+            text.push_str(&format!("- `/{} ` - {}\n", skill.name, description));
         }
         text.push_str("</system-reminder>");
         for skill in &fresh {
@@ -1442,17 +1366,6 @@ impl Agent {
                 continue;
             }
 
-            // A local-UI command has no meaning in this line-based REPL: there is no
-            // session or model picker here, so forwarding it would spend a turn on a
-            // sentence the user never addressed to the model. Checked before skill
-            // resolution, because `/resume` is a command and would otherwise be
-            // reported as an unknown skill.
-            if let Some(refusal) = crate::local_ui_command::refusal(input) {
-                println!("{refusal}");
-                println!();
-                continue;
-            }
-
             // Check for skill invocation. Resolve against the registry (not
             // the bare tokenizer) so a `SKILL.md` `name:` field containing
             // spaces, e.g. "My Custom Skill", can still be matched: the
@@ -1485,15 +1398,6 @@ impl Agent {
                 }
             }
 
-            // A local-UI command has no meaning in this line-based REPL: there is no
-            // session or model picker here, so forwarding it would spend a turn on a
-            // sentence the user never addressed to the model.
-            if let Some(refusal) = crate::local_ui_command::refusal(input) {
-                println!("{refusal}");
-                println!();
-                continue;
-            }
-
             if let Err(e) = self.run_once(input).await {
                 eprintln!("\nError: {}\n", e);
             }
@@ -1502,49 +1406,26 @@ impl Agent {
         }
 
         // Extract memories from session before exiting
-        //
-        // MEASURED 2026-11-11 (Jev removal, 4950764e1): local sidecar extraction
-        // is gone; retention is Hindsight's retain pipeline (the turn_end hook).
-        // Calling the old extractor here would have returned 0 on every turn, so it
-        // is not called at all rather than called and discarded.
+        self.extract_session_memories().await;
 
         Ok(())
-    }
-
-    /// Extract memories from the session transcript.
-    ///
-    /// MEASURED 2026-11-11 (Jev removal, 4950764e1): retained memory is owned by
-    /// Hindsight's retain pipeline, so there is no local extraction to force. The
-    /// `trigger_extraction` debug command still exists and now reports that
-    /// retention is Hindsight-owned; the returned count is always 0.
-    pub async fn extract_session_memories(&self) -> usize {
-        0
     }
 }
 
 #[path = "turn_usage.rs"]
 mod turn_usage;
 use turn_usage::turn_token_usage_after;
-/// Cap on tools listed in one late-MCP transcript announcement.
-const MAX_ANNOUNCED_MCP_TOOLS: usize = 32;
-const MAX_ANNOUNCED_DESCRIPTION_CHARS: usize = 120;
-
-/// Split a registry key `mcp__<server>__<tool>` into (server, tool).
-/// Server names cannot contain `__`, so the first separator is the split.
-fn split_mcp_dispatch_name(name: &str) -> (&str, &str) {
-    name.strip_prefix("mcp__")
-        .and_then(|rest| rest.split_once("__"))
-        .unwrap_or(("", name))
-}
-
-/// Stable header of the late-MCP transcript announcement; used to recognize
-/// earlier announcements when a session is restored.
-const LATE_MCP_ANNOUNCEMENT_MARKER: &str = "New MCP tools are available.";
-
-/// Stable header of the late-skill transcript announcement; used to recognize
-/// earlier announcements when a session is restored.
-const LATE_SKILL_ANNOUNCEMENT_MARKER: &str = "New skills were installed.";
+#[path = "late_tool_announcements.rs"]
+mod late_tool_announcements;
+use late_tool_announcements::{
+    LATE_MCP_ANNOUNCEMENT_MARKER, LATE_SKILL_ANNOUNCEMENT_MARKER, MAX_ANNOUNCED_DESCRIPTION_CHARS,
+    MAX_ANNOUNCED_MCP_TOOLS, split_mcp_dispatch_name,
+};
 
 #[cfg(test)]
 #[path = "turn_token_usage_tests.rs"]
 mod turn_token_usage_tests;
+
+#[cfg(test)]
+#[path = "serverless_route_safety_tests.rs"]
+mod serverless_route_safety_tests;

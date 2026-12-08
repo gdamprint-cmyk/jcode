@@ -1,38 +1,9 @@
-use std::ffi::OsStr;
-
-/// Mutate the process environment for jcode runtime configuration.
-///
-/// Rust 2024 makes environment mutation unsafe because it can race with
-/// concurrent environment access in foreign code. jcode intentionally mutates
-/// process-local env vars to coordinate provider/runtime bootstrap before or
-/// during task execution. We centralize that unsafety here so call sites remain
-/// auditable.
-pub fn set_var<K, V>(key: K, value: V)
-where
-    K: AsRef<OsStr>,
-    V: AsRef<OsStr>,
-{
-    // SAFETY: jcode treats these mutations as process-global configuration.
-    // They are a pre-existing design choice used throughout startup, auth,
-    // provider bootstrap, tests, and self-dev flows. Centralizing the unsafe
-    // operation here makes the Rust 2024 requirement explicit without
-    // scattering unsafe blocks across hundreds of call sites.
-    unsafe {
-        std::env::set_var(key, value);
-    }
-}
-
-/// Remove a process environment variable used by jcode runtime configuration.
-pub fn remove_var<K>(key: K)
-where
-    K: AsRef<OsStr>,
-{
-    // SAFETY: see `set_var` above; this is the corresponding centralized
-    // removal operation for the same process-global configuration surface.
-    unsafe {
-        std::env::remove_var(key);
-    }
-}
+//! jcode's environment access. See [`jcode_env`]: mutations go to an
+//! in-process overlay rather than the real (unsafe to mutate) process env.
+pub use jcode_env::{
+    EnvVarGuard, apply, apply_tokio, cache_dir, command, config_dir, data_dir, home_dir,
+    overlay_entries, remove_var, set_var, tokio_command, var, var_os, vars, vars_os,
+};
 
 /// Parse `reg query HKCU\Environment` output into `(name, value)` pairs.
 ///
@@ -107,7 +78,7 @@ pub fn refresh_persisted_user_env(key_prefix: &str) -> Vec<String> {
     };
     let text = String::from_utf8_lossy(&output.stdout);
     let changes = selected_persisted_changes(&text, key_prefix, &|name| {
-        std::env::var(name).ok()
+        jcode_env::var(name).ok()
     });
     let mut changed = Vec::with_capacity(changes.len());
     for (name, value) in changes {
@@ -186,3 +157,4 @@ HKEY_CURRENT_USER\\Environment\r\n\
         assert!(!changes.iter().any(|(name, _)| name == "Path"));
     }
 }
+

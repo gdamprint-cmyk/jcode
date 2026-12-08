@@ -7,7 +7,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::process::Command;
 use std::sync::LazyLock;
 
 /// The ImageMagick binary to use for Sixel conversion, if any.
@@ -19,7 +18,7 @@ use std::sync::LazyLock;
 /// unambiguous `magick` binary.
 fn imagemagick_binary() -> Option<&'static str> {
     for candidate in ["magick", "convert"] {
-        let Ok(output) = Command::new(candidate).arg("--version").output() else {
+        let Ok(output) = jcode_env::command(candidate).arg("--version").output() else {
             continue;
         };
         if !output.status.success() {
@@ -64,19 +63,19 @@ impl ImageProtocol {
     /// Detect the best available image protocol for the current terminal
     pub fn detect() -> Self {
         // Check for Kitty first (most capable)
-        if std::env::var("KITTY_WINDOW_ID").is_ok() {
+        if jcode_env::var("KITTY_WINDOW_ID").is_ok() {
             return Self::Kitty;
         }
 
         // Check TERM for Kitty-compatible terminals.
-        if let Ok(term) = std::env::var("TERM")
+        if let Ok(term) = jcode_env::var("TERM")
             && is_kitty_terminal_name(&term)
         {
             return Self::Kitty;
         }
 
         // Check TERM_PROGRAM for Kitty-compatible terminals.
-        if let Ok(term_program) = std::env::var("TERM_PROGRAM") {
+        if let Ok(term_program) = jcode_env::var("TERM_PROGRAM") {
             if is_kitty_terminal_name(&term_program) {
                 return Self::Kitty;
             }
@@ -90,7 +89,7 @@ impl ImageProtocol {
         }
 
         // Check LC_TERMINAL for iTerm2
-        if let Ok(lc_terminal) = std::env::var("LC_TERMINAL")
+        if let Ok(lc_terminal) = jcode_env::var("LC_TERMINAL")
             && lc_terminal == "iTerm2"
         {
             return iterm2_protocol();
@@ -111,7 +110,7 @@ impl ImageProtocol {
             return false;
         }
 
-        if let Ok(term) = std::env::var("TERM") {
+        if let Ok(term) = jcode_env::var("TERM") {
             let term_lower = term.to_lowercase();
             // Known Sixel-capable terminals
             if term_lower.contains("xterm")
@@ -126,7 +125,7 @@ impl ImageProtocol {
         }
 
         // Check TERM_PROGRAM for other Sixel terminals
-        if let Ok(prog) = std::env::var("TERM_PROGRAM")
+        if let Ok(prog) = jcode_env::var("TERM_PROGRAM")
             && (prog == "mintty" || prog == "contour")
         {
             return true;
@@ -154,8 +153,8 @@ fn escape_tmux(is_tmux: bool) -> (&'static str, &'static str, &'static str) {
 }
 
 fn in_tmux() -> bool {
-    std::env::var("TMUX").is_ok_and(|v| !v.trim().is_empty())
-        || std::env::var("TERM").is_ok_and(|t| t.starts_with("tmux"))
+    jcode_env::var("TMUX").is_ok_and(|v| !v.trim().is_empty())
+        || jcode_env::var("TERM").is_ok_and(|t| t.starts_with("tmux"))
 }
 
 /// iTerm2's inline-image protocol corrupts jcode's TUI output in real iTerm2,
@@ -163,7 +162,7 @@ fn in_tmux() -> bool {
 /// `JCODE_ITERM2_IMAGES=1`.
 fn iterm2_images_enabled() -> bool {
     matches!(
-        std::env::var("JCODE_ITERM2_IMAGES")
+        jcode_env::var("JCODE_ITERM2_IMAGES")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -491,7 +490,7 @@ fn display_sixel(
     // -geometry: resize to fit
     // -colors 256: limit palette for Sixel
     // sixel:-: output Sixel to stdout
-    let mut command = Command::new(binary);
+    let mut command = jcode_env::command(binary);
     if binary == "magick" {
         // ImageMagick 7 needs the `magick` subcommand before the input file.
         command.arg("convert");
@@ -592,11 +591,11 @@ mod tests {
     fn jcode_desktop_environment_uses_kitty_graphics() {
         // Isolate environment-dependent detection from the parallel test suite.
         const CHILD: &str = "JCODE_TEST_DESKTOP_IMAGE_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        if jcode_env::var_os(CHILD).is_some() {
             assert_eq!(ImageProtocol::detect(), ImageProtocol::Kitty);
             return;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = jcode_env::command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "display::tests::jcode_desktop_environment_uses_kitty_graphics",

@@ -433,7 +433,8 @@ async fn respawn_dead_server(
     terminal: &mut DefaultTerminal,
     state: &mut RemoteRunState,
 ) -> Result<bool> {
-    if !should_respawn_dead_server(state, crate::tui::is_ssh_remote(), Instant::now())
+    if crate::server_spawn::BACKGROUND_STARTUP.pending()?
+        || !should_respawn_dead_server(state, crate::tui::is_ssh_remote(), Instant::now())
         || reload_handoff_active(state)
         || crate::server_spawn::is_running().await
     {
@@ -473,11 +474,6 @@ async fn respawn_dead_server(
     }
 }
 
-/// Builds the fatal first-connect message.
-///
-/// A named pipe created by an ELEVATED server carries the elevated token's
-/// default DACL: Administrators full control, Everyone read-only. An
-/// unelevated client therefore cannot open it for read+write and gets
 /// `PermissionDenied` (Windows: "os error 5"), while the server is very much
 /// alive. Telling that user to check whether `jcode serve` is running sends
 /// them after a server that cannot be the problem, so the two cases get
@@ -506,6 +502,7 @@ pub(in crate::tui::app) async fn connect_with_retry(
     session_to_resume: Option<&str>,
     remote_working_dir: Option<&str>,
 ) -> Result<ConnectOutcome> {
+    crate::server_spawn::BACKGROUND_STARTUP.pending()?;
     if let Some(outcome) =
         wait_for_reload_handoff_before_reconnect(app, terminal, event_stream, state).await?
     {
@@ -690,16 +687,15 @@ pub(in crate::tui::app) async fn connect_with_retry(
                 return Ok(ConnectOutcome::Retry);
             }
 
-            let backoff = if (state.initial_server_start && state.reconnect_attempts <= 20)
-                || state.reconnect_attempts <= 2
-            {
-                Duration::from_millis(100)
-            } else {
-                if state.initial_server_start {
-                    state.initial_server_start = false;
-                }
-                Duration::from_secs((1u64 << (state.reconnect_attempts - 2).min(5)).min(30))
-            };
+            let startup_pending = crate::server_spawn::BACKGROUND_STARTUP.pending()?;
+            let backoff = reconnect_backoff(
+                state.initial_server_start,
+                state.reconnect_attempts,
+                startup_pending,
+            );
+            if !startup_pending && state.reconnect_attempts > 20 {
+                state.initial_server_start = false;
+            }
             let sleep = tokio::time::sleep(backoff);
             tokio::pin!(sleep);
             let mut redraw = disconnected_redraw_interval(false, state);
@@ -729,6 +725,46 @@ pub(in crate::tui::app) async fn connect_with_retry(
 
             Ok(ConnectOutcome::Retry)
         }
+    }
+}
+
+// A slow but bounded cloud bootstrap is not a lost connection. Keep probing
+// promptly until it completes instead of backing off for 30 seconds just as
+// its socket becomes ready.
+fn reconnect_backoff(initial_start: bool, attempts: u32, startup_pending: bool) -> Duration {
+    if startup_pending || (initial_start && attempts <= 20) || attempts <= 2 {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs((1u64 << (attempts - 2).min(5)).min(30))
+    }
+}
+
+#[cfg(test)]
+mod startup_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn slow_cloud_bootstrap_never_enters_disconnect_backoff() {
+        for attempts in [0, 2, 20, 21, 22, 100, u32::MAX] {
+            assert_eq!(
+                reconnect_backoff(true, attempts, true),
+                Duration::from_millis(100)
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_disconnects_keep_exponential_backoff() {
+        assert_eq!(
+            reconnect_backoff(false, 2, false),
+            Duration::from_millis(100)
+        );
+        assert_eq!(reconnect_backoff(false, 3, false), Duration::from_secs(2));
+        assert_eq!(
+            reconnect_backoff(true, 20, false),
+            Duration::from_millis(100)
+        );
+        assert_eq!(reconnect_backoff(true, 22, false), Duration::from_secs(30));
     }
 }
 
@@ -800,18 +836,13 @@ pub(in crate::tui::app) async fn handle_post_connect<B: ratatui::backend::Backen
             return Ok(PostConnectOutcome::Quit);
         }
 
-        let reload_details = if !app.reload_info.is_empty() {
-            format!("\n  {}", app.reload_info.join("\n  "))
+        if !app.reload_info.is_empty() {
+            app.push_display_message(DisplayMessage::system(app.reload_info.join(" · ")));
         } else if has_reload_ctx_for_session {
-            "\n  Reload context restored".to_string()
-        } else {
-            String::new()
-        };
-
-        app.push_display_message(DisplayMessage::system(format!(
-            "✓ Reconnected successfully.{}",
-            reload_details
-        )));
+            app.push_display_message(DisplayMessage::system(
+                "Reload context restored.".to_string(),
+            ));
+        }
     }
 
     let reload_ctx_available = hints.reload_ctx_for_session.is_some();
@@ -1173,58 +1204,5 @@ pub(in crate::tui::app) fn finalize_reload_reconnect(
 }
 
 #[cfg(test)]
-mod reconnect_context_tests {
-    use super::*;
-    use crate::tui::app::tests::create_test_app;
-
-    #[test]
-    fn reconnect_preserves_peeked_context_after_file_is_consumed() {
-        let _env_guard = crate::storage::lock_test_env();
-        let mut app = create_test_app();
-        let session_id = crate::id::new_id("reload_context_race");
-        let ctx = ReloadContext {
-            task_context: None,
-            version_before: "before".to_string(),
-            version_after: "after".to_string(),
-            session_id: session_id.clone(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
-        };
-        ctx.save().unwrap();
-        let hints = load_reload_reconnect_hints(&mut app, Some(&session_id));
-        assert!(hints.reload_ctx_for_session.is_some());
-        ReloadContext::load_for_session(&session_id)
-            .unwrap()
-            .unwrap();
-
-        finalize_reload_reconnect(&mut app, Some(&session_id), hints.clone(), true);
-        assert_eq!(app.hidden_queued_system_messages.len(), 1);
-        assert!(app.hidden_queued_system_messages[0].contains("before → after"));
-        assert!(app.reload_recovery_dispatch_pending);
-
-        // A delayed second bootstrap still must not duplicate the recovery.
-        finalize_reload_reconnect(&mut app, Some(&session_id), hints, true);
-        assert_eq!(app.hidden_queued_system_messages.len(), 1);
-    }
-
-    #[test]
-    fn permission_denied_names_the_privilege_mismatch_not_a_missing_server() {
-        let error = anyhow::Error::new(std::io::Error::from(
-            std::io::ErrorKind::PermissionDenied,
-        ))
-        .context("connect to socket");
-        let message = connect_failure_message(&error);
-        assert!(message.contains("Access denied"), "{message}");
-        assert!(message.contains("higher privileges"), "{message}");
-        assert!(!message.contains("Is `jcode serve` running?"), "{message}");
-    }
-
-    #[test]
-    fn other_connect_errors_keep_the_server_not_running_hint() {
-        let error = anyhow::Error::new(std::io::Error::from(
-            std::io::ErrorKind::ConnectionRefused,
-        ));
-        let message = connect_failure_message(&error);
-        assert!(message.contains("Is `jcode serve` running?"), "{message}");
-        assert!(!message.contains("Access denied"), "{message}");
-    }
-}
+#[path = "reconnect_context_tests.rs"]
+mod reconnect_context_tests;

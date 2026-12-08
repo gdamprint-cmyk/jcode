@@ -25,8 +25,11 @@ const INHERITED_THEME_ENV: &str = "JCODE_TUI_INHERITED_THEME";
 // would arrive as literal text and land in the composer as symbols, which is the
 // reported "mouse movement gets typed into my message" glitch. The wheel modes
 // 1000/1002 carry the wheel translation above without motion noise.
+// Mode 1015 (urxvt encoding) is NOT armed either: hosts that honor it emit
+// `ESC[67;x;yM` reports that ConPTY's input parser cannot translate, so they
+// leak into the prompt as literal text. The disable sequence clears both.
 #[cfg(any(windows, test))]
-const WINDOWS_VT_MOUSE_ENABLE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1015h\x1b[?1006h";
+const WINDOWS_VT_MOUSE_ENABLE: &[u8] = b"\x1b[?1015l\x1b[?1003l\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 #[cfg(any(windows, test))]
 const WINDOWS_VT_MOUSE_DISABLE: &[u8] = b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 
@@ -199,7 +202,7 @@ pub fn install_panic_hook() {
                 telemetry::record_crash(&provider, &model, telemetry::SessionEndReason::Panic);
             }
 
-            if std::env::var_os("JCODE_SSH_REMOTE").is_none()
+            if jcode_env::var_os("JCODE_SSH_REMOTE").is_none()
                 && let Ok(mut session) = session::Session::load(&session_id)
                 && should_record_panic_as_crash(&session.status)
             {
@@ -211,7 +214,7 @@ pub fn install_panic_hook() {
 }
 
 pub fn mark_current_session_crashed(message: String) {
-    if std::env::var_os("JCODE_SSH_REMOTE").is_some() {
+    if jcode_env::var_os("JCODE_SSH_REMOTE").is_some() {
         return;
     }
     if let Some(session_id) = get_current_session() {
@@ -362,9 +365,9 @@ fn init_tui_terminal(inherited_terminal: bool) -> Result<ratatui::DefaultTermina
 }
 
 pub fn init_tui_runtime() -> Result<(ratatui::DefaultTerminal, TuiRuntimeGuard)> {
-    let is_resuming = std::env::var_os("JCODE_RESUMING").is_some();
-    let inherited_theme = std::env::var(INHERITED_THEME_ENV).ok();
-    let inherited_modes_raw = std::env::var(INHERITED_MODES_ENV).ok();
+    let is_resuming = jcode_env::var_os("JCODE_RESUMING").is_some();
+    let inherited_theme = jcode_env::var(INHERITED_THEME_ENV).ok();
+    let inherited_modes_raw = jcode_env::var(INHERITED_MODES_ENV).ok();
     let inherited_modes = inherited_modes_raw
         .as_deref()
         .and_then(InheritedTerminalModes::decode);
@@ -914,9 +917,16 @@ mod tests {
         // Wheel translation needs only the button/any-button modes. Mode 1003
         // reports pointer MOTION, which crossterm's Windows backend cannot
         // parse; enabling it typed the pointer position into the composer.
+        // 1015 (urxvt) leaks raw reports through ConPTY, so it is never armed.
+        assert!(
+            !enable.contains("?1015h"),
+            "urxvt mouse encoding leaks raw reports through ConPTY"
+        );
+        assert!(!enable.contains("?1003h"), "motion reports must stay off");
+        assert!(disable.contains("?1015l"), "still clear stale urxvt mode");
         for mode in [
             "1000", "1002", // wheel/button tracking
-            "1015", "1006", // SGR report format
+            "1006", // SGR report format
         ] {
             assert!(
                 enable.contains(&format!("?{mode}h")),

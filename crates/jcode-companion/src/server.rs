@@ -1,5 +1,9 @@
 //! Socket server and request handlers.
 
+// The Windows single-instance guard below uses raw Win32 mutex calls; jcode-sys
+// has no equivalent helper yet.
+#![allow(unsafe_code)]
+
 use crate::lid_override::LidOverride;
 use anyhow::{Context, Result};
 use jcode_base::companion_client::{

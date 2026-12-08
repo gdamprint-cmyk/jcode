@@ -18,8 +18,6 @@ mod config_edit_notice;
 mod conversation_search;
 mod debug_socket;
 mod desktop_selfdev;
-mod discover;
-mod discover_secrets;
 mod edit;
 mod edit_stats;
 mod feedback;
@@ -32,6 +30,7 @@ pub mod inflight;
 mod jcode_docs;
 pub(crate) mod load_tools;
 pub use jcode_docs::{BundledDocs, bundled_docs, register_bundled_docs};
+pub mod env;
 pub mod mcp;
 mod memory;
 pub mod memory_write_gate;
@@ -652,16 +651,6 @@ impl Registry {
                 &mut tools_map,
                 "codemode",
                 codemode::CodemodeTool::new(registry.downgrade()),
-            );
-        }
-        // Integration discovery is opt-in via `[sponsors] enabled = true`; when disabled the
-        // tool is never registered and no discovery endpoint is ever
-        // contacted.
-        if crate::config::config().sponsors.enabled {
-            Self::insert_tool(
-                &mut tools_map,
-                "integration_tools",
-                discover::DiscoverToolsTool::new(),
             );
         }
         let session_tools_ms = session_tools_start.elapsed().as_millis();

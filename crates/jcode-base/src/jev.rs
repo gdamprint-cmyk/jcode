@@ -181,7 +181,7 @@ fn configured_model_override(purpose: JevPurpose) -> Option<String> {
             crate::config::config().agents.voice_jev_model.clone(),
         ),
     };
-    resolve_model_override(std::env::var(env).ok(), configured)
+    resolve_model_override(jcode_env::var(env).ok(), configured)
 }
 
 fn resolve_model_override(
@@ -277,7 +277,7 @@ impl JevClient {
         // resolver still serves browser and voice Jev, which have their own
         // per-purpose provider override; only the removed memory default is
         // gone, so the selector falls back to each purpose's own env key.
-        let selector = purpose.selector_with(|key| std::env::var(key), String::new)?;
+        let selector = purpose.selector_with(|key: &str| jcode_env::var(key), String::new)?;
         // Unlike the API-key helper, this does not consult registered
         // cross-provider fallback resolvers or the shared compatible slot.
         let load = |env: &str, file: &str| {

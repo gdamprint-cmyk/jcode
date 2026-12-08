@@ -118,11 +118,11 @@ pub(crate) fn scheduled_notification_text(
     }
     let next = info.next_reminder_wake.as_deref()?;
     let suffix = if info.reminder_count > 1 {
-        format!(" · {} queued", info.reminder_count)
+        format!(" В· {} queued", info.reminder_count)
     } else {
         String::new()
     };
-    Some(format!("⏰ next scheduled task {}{}", next, suffix))
+    Some(format!("вЏ° next scheduled task {}{}", next, suffix))
 }
 
 pub(crate) use self::core::DisplayMessageRoleExt;
@@ -145,7 +145,7 @@ fn keyboard_enhancement_flags() -> crossterm::event::KeyboardEnhancementFlags {
 /// only in the Unix implementation (`event/sys/unix/parse.rs`), while the
 /// Windows backend reads Win32 console key records. A terminal that reports
 /// keys in that encoding therefore delivers the sequences to the application
-/// as literal text — the tail of a released key arrives as `[101;1:3u`.
+/// as literal text вЂ” the tail of a released key arrives as `[101;1:3u`.
 ///
 /// Windows Terminal translates those sequences for native console
 /// applications, so the protocol appears to work there. A multiplexer such as
@@ -338,7 +338,7 @@ pub fn adopt_keyboard_enhancement_ownership() {
 }
 
 fn inside_tmux() -> bool {
-    std::env::var_os("TMUX").is_some_and(|value| !value.is_empty())
+    jcode_env::var_os("TMUX").is_some_and(|value| !value.is_empty())
 }
 
 fn enable_keyboard_enhancement_to(
@@ -553,7 +553,9 @@ pub(crate) fn reapply_terminal_modes_to(
     }
     if MOUSE_TRACKING_ENABLED {
         if mouse_capture {
-            writer.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h")?;
+            // Arm only wheel/button modes and SGR; 1003 (motion) and 1015
+            // (urxvt) leak raw reports through ConPTY, so they stay cleared.
+            writer.write_all(b"\x1b[?1015l\x1b[?1003l\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
         }
     } else {
         // The VT mouse-tracking modes are NOT enabled on Windows, and they are
@@ -667,7 +669,7 @@ mod terminal_mode_tests {
         reset_keyboard_enhancement_ownership_for_test();
 
         // Greptile #4228894613: after an exec handoff the entry is already on
-        // the stack, so adopting must only record ownership — no push bytes —
+        // the stack, so adopting must only record ownership вЂ” no push bytes вЂ”
         // and the pop must then balance the inherited entry.
         super::adopt_keyboard_enhancement_ownership();
         assert!(kitty_keyboard_push_active().load(std::sync::atomic::Ordering::Acquire));
@@ -1215,7 +1217,7 @@ pub trait TuiState {
     fn session_display_name(&self) -> Option<String>;
     /// Server display name (modifier like "running" or "blazing") - only set in remote mode
     fn server_display_name(&self) -> Option<String>;
-    /// Server icon (e.g., "🔥", "🌫️") - only set in remote mode
+    /// Server icon (e.g., "рџ”Ґ", "рџЊ«пёЏ") - only set in remote mode
     fn server_display_icon(&self) -> Option<String>;
     /// Server binary version (e.g., "v0.25.19-dev (abc1234)") - remote mode only
     fn server_display_version(&self) -> Option<String> {
@@ -1254,8 +1256,8 @@ pub trait TuiState {
     fn learn_hint(&self) -> Option<String> {
         None
     }
-    /// Inline hotkey feedback: "you just pressed X → does Y" for rarely-used
-    /// known chords, or "X isn't bound · nearest ..." for unknown chords.
+    /// Inline hotkey feedback: "you just pressed X в†’ does Y" for rarely-used
+    /// known chords, or "X isn't bound В· nearest ..." for unknown chords.
     fn hotkey_feedback(&self) -> Option<String> {
         None
     }
@@ -1610,12 +1612,12 @@ pub fn debug_copy_selection_text_for_bench(range: CopySelectionRange) -> Option<
 pub(crate) fn connection_type_icon(connection_type: Option<&str>) -> Option<&'static str> {
     let normalized = connection_type?.trim().to_ascii_lowercase();
     if normalized.contains("websocket") || normalized == "ws" || normalized == "wss" {
-        // 🔌 is a single emoji-default codepoint. The previous 🕸️ (U+1F578 +
+        // рџ”Њ is a single emoji-default codepoint. The previous рџ•ёпёЏ (U+1F578 +
         // VS16) is text-default and rendered as a monochrome outline/tofu in
         // macOS window titles (Ghostty/Terminal ignore the VS16 selector there).
-        Some("🔌")
+        Some("рџ”Њ")
     } else if normalized.contains("http") {
-        Some("🌐")
+        Some("рџЊђ")
     } else {
         None
     }
@@ -1667,7 +1669,7 @@ pub(crate) fn format_compact_age(secs: u64) -> String {
 }
 
 impl CacheTtlInfo {
-    /// How long before expiry the `⏳ cache ...` countdown should appear.
+    /// How long before expiry the `вЏі cache ...` countdown should appear.
     ///
     /// A fixed 60s window is fine for a 5-minute TTL but far too easy to miss
     /// on a 1-hour (or 24-hour) TTL where stepping away is exactly the failure
@@ -1742,7 +1744,7 @@ pub struct VoiceComposerPreview {
     /// Recent RMS levels, oldest first.
     pub levels: Vec<f32>,
     pub live: String,
-    /// Trailing key hint, e.g. `Ctrl+Space send · Esc cancel`.
+    /// Trailing key hint, e.g. `Ctrl+Space send В· Esc cancel`.
     pub hint: String,
 }
 
@@ -1832,8 +1834,31 @@ pub enum OnboardingWelcomeKind {
         yes_highlighted: bool,
         seconds_left: u64,
     },
+    /// Turn on the serverless runtime by creating a Jcode account.
+    Serverless(ServerlessView),
     /// The starter prompt-suggestion cards (default).
     Suggestions,
+}
+
+/// Render snapshot of the serverless onboarding page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerlessView {
+    pub step: ServerlessViewStep,
+    /// (label, caption, is_skip) per choosable row.
+    pub options: Vec<(String, String, bool)>,
+    pub cursor: usize,
+    pub input: String,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub free_hours: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerlessViewStep {
+    Choose,
+    EnterEmail,
+    EnterCode { email: String },
+    Browser,
 }
 
 /// Render-friendly snapshot of the single-screen login-import checkbox list.
@@ -1957,8 +1982,8 @@ impl PickerKind {
                 secondary_label: "PROVIDER",
                 secondary_preview_label: "PROVIDER",
                 tertiary_label: "METHOD",
-                preview_submit_hint: "  ↵ open",
-                active_submit_hint: "  ↑↓ ←→ ↵ Esc",
+                preview_submit_hint: "  в†µ open",
+                active_submit_hint: "  в†‘в†“ в†ђв†’ в†µ Esc",
                 shows_default_shortcut_hint: true,
                 preview_activation_column: 2,
             },
@@ -1968,8 +1993,8 @@ impl PickerKind {
                 secondary_label: "STATE",
                 secondary_preview_label: "STATE",
                 tertiary_label: "",
-                preview_submit_hint: "  ↵ select",
-                active_submit_hint: "  ↑↓/jk ↵ Esc",
+                preview_submit_hint: "  в†µ select",
+                active_submit_hint: "  в†‘в†“/jk в†µ Esc",
                 shows_default_shortcut_hint: false,
                 preview_activation_column: 0,
             },
@@ -1979,8 +2004,8 @@ impl PickerKind {
                 secondary_label: "PROVIDER",
                 secondary_preview_label: "PROVIDER",
                 tertiary_label: "ACTION",
-                preview_submit_hint: "  ↵ open",
-                active_submit_hint: "  ↑↓ ←→ ↵ Esc",
+                preview_submit_hint: "  в†µ open",
+                active_submit_hint: "  в†‘в†“ в†ђв†’ в†µ Esc",
                 shows_default_shortcut_hint: true,
                 preview_activation_column: 2,
             },
@@ -1990,8 +2015,8 @@ impl PickerKind {
                 secondary_label: "STATUS",
                 secondary_preview_label: "ITEM",
                 tertiary_label: "WINDOW",
-                preview_submit_hint: "  ↵ inspect",
-                active_submit_hint: "  ↑↓ ←→ ↵ Esc",
+                preview_submit_hint: "  в†µ inspect",
+                active_submit_hint: "  в†‘в†“ в†ђв†’ в†µ Esc",
                 shows_default_shortcut_hint: false,
                 preview_activation_column: 2,
             },
@@ -2101,8 +2126,8 @@ impl InlineInteractiveState {
                 secondary_label: "MODEL",
                 secondary_preview_label: "MODEL",
                 tertiary_label: "CONFIG",
-                preview_submit_hint: "  ↵ open",
-                active_submit_hint: "  ↑↓ ←→ ↵ Esc",
+                preview_submit_hint: "  в†µ open",
+                active_submit_hint: "  в†‘в†“ в†ђв†’ в†µ Esc",
                 shows_default_shortcut_hint: false,
                 preview_activation_column: 2,
             }
@@ -2308,7 +2333,7 @@ pub struct PickerOption {
 /// An SSH-backed socket is not a shared-filesystem local daemon. Keep this
 /// distinct from `App::is_remote`, which also describes ordinary local clients.
 pub(crate) fn ssh_remote_host() -> Option<String> {
-    std::env::var("JCODE_SSH_REMOTE")
+    jcode_env::var("JCODE_SSH_REMOTE")
         .ok()
         .filter(|host| !host.trim().is_empty())
 }
@@ -2317,13 +2342,13 @@ pub(crate) fn ssh_remote_host() -> Option<String> {
 /// a serverless runtime (e.g. `jcode --serverless`, `JCODE_SERVERLESS_RUNTIME`,
 /// or a `jcode-runtime-*` socket).
 pub(crate) fn serverless_runtime_label() -> Option<String> {
-    if let Ok(val) = std::env::var("JCODE_SERVERLESS_RUNTIME") {
+    if let Ok(val) = jcode_env::var("JCODE_SERVERLESS_RUNTIME") {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             return Some(if trimmed.to_ascii_lowercase().contains("serverless") {
                 trimmed.to_string()
             } else {
-                format!("serverless · {trimmed}")
+                format!("serverless В· {trimmed}")
             });
         }
     }
@@ -2335,14 +2360,14 @@ pub(crate) fn serverless_runtime_label() -> Option<String> {
         .position(|a| a == "--socket")
         .and_then(|i| args.get(i + 1))
         .cloned()
-        .or_else(|| std::env::var("JCODE_SOCKET").ok());
+        .or_else(|| jcode_env::var("JCODE_SOCKET").ok());
 
     if let Some(sock) = socket_arg.as_deref() {
         let lower = sock.to_ascii_lowercase();
         if let Some(rest) = lower.split("jcode-runtime-").nth(1) {
             let name = rest.trim_end_matches(".sock").trim();
             if !name.is_empty() {
-                return Some(format!("serverless · runtime-{name}"));
+                return Some(format!("serverless В· runtime-{name}"));
             }
             return Some("serverless".to_string());
         }

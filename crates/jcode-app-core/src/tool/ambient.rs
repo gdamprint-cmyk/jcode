@@ -878,7 +878,7 @@ impl ScheduleTool {
             .working_dir
             .as_ref()
             .and_then(|wd| {
-                std::process::Command::new("git")
+                jcode_env::command("git")
                     .args(["rev-parse", "--abbrev-ref", "HEAD"])
                     .current_dir(wd)
                     .output()
