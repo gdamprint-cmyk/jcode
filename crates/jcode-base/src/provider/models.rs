@@ -282,14 +282,18 @@ use model_catalog_state::{
     model_ids_with_context_aliases, observed_at_unix_secs, persist_scoped_model_catalog,
     save_persisted_model_catalog_store, system_time_from_unix_secs,
 };
-/// Test-only: clear the process-global in-memory model catalogs. The catalog
-/// services are statics shared by every test in the process; a test that
-/// hydrates a scope (directly or via `persist_*` + `cached_*`) otherwise leaks
-/// fixture models into later tests' `known_*_model_ids()` validation.
+/// Test-only: clear the process-global in-memory model catalogs and the
+/// context-limit cache. The catalog services are statics shared by every test
+/// in the process; a test that hydrates a scope (directly or via `persist_*` +
+/// `cached_*`) otherwise leaks fixture models and fixture context windows into
+/// later tests' `known_*_model_ids()` validation and context-limit resolution.
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_model_catalog_services_for_tests() {
     OPENAI_MODEL_CATALOG_SERVICE.reset_for_tests();
     ANTHROPIC_MODEL_CATALOG_SERVICE.reset_for_tests();
+    if let Ok(mut cache) = CONTEXT_LIMIT_CACHE.write() {
+        cache.clear();
+    }
 }
 
 #[cfg(test)]

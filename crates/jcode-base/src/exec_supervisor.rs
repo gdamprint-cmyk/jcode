@@ -122,7 +122,10 @@ pub fn pane_handed_off() -> bool {
 /// Defaults to 0 when the variable is missing or malformed, so an unset
 /// environment behaves like a fresh client.
 pub fn supervisor_depth() -> u32 {
-    std::env::var(SUPERVISOR_DEPTH_ENV)
+    // Read through the environment overlay: this process' own view decides its
+    // depth, and the overlay falls back to the real environment value that
+    // `replace_process_reparented` hands to the successor.
+    jcode_env::var(SUPERVISOR_DEPTH_ENV)
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or(0)
