@@ -568,6 +568,19 @@ pub(super) fn now_unix_s() -> u64 {
         .unwrap_or(0)
 }
 
+pub(super) fn deployment_revision() -> String {
+    match jcode_env::var("JCODE_RUNTIME_VERSION") {
+        Ok(value) if !value.trim().is_empty() => value,
+        Ok(_) | Err(std::env::VarError::NotPresent) => {
+            format!("v{}", env!("CARGO_PKG_VERSION"))
+        }
+        Err(error) => {
+            crate::gateway::oplog::log(format!("gateway runtime version unavailable: {error}"));
+            format!("v{}", env!("CARGO_PKG_VERSION"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod closure_tests {
     use super::*;
@@ -612,18 +625,5 @@ mod closure_tests {
         assert!(legacy.closed_sessions.is_empty());
         assert!(legacy.tenant_entitlements.is_empty());
         assert_eq!(legacy.runtime_semver, None);
-    }
-}
-
-pub(super) fn deployment_revision() -> String {
-    match jcode_env::var("JCODE_RUNTIME_VERSION") {
-        Ok(value) if !value.trim().is_empty() => value,
-        Ok(_) | Err(std::env::VarError::NotPresent) => {
-            format!("v{}", env!("CARGO_PKG_VERSION"))
-        }
-        Err(error) => {
-            crate::gateway::oplog::log(format!("gateway runtime version unavailable: {error}"));
-            format!("v{}", env!("CARGO_PKG_VERSION"))
-        }
     }
 }
