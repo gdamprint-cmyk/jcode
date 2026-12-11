@@ -27,10 +27,7 @@ fn test_rewrite_command_with_full_path() {
     // If binary exists, it rewrites; if not, returns unchanged
     if browser_binary_path().exists() {
         assert!(result.contains("ping"));
-        assert!(result.contains(&format!(
-            "{}",
-            browser_binary_path().display()
-        )));
+        assert!(result.contains(&format!("{}", browser_binary_path().display())));
     } else {
         assert_eq!(result, cmd);
     }

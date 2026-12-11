@@ -1390,9 +1390,7 @@ pub(super) fn resolve_row_display_name(tool: &ToolCall) -> String {
     // Only MCP spellings carry (server, tool). Other tools have their own
     // `tool` field with a different meaning - `integration_tools` uses it for a
     // product name - so keying off the field alone would mislabel their rows.
-    let is_mcp = tool.name == "mcp"
-        || tool.name == "mcp_call"
-        || tool.name.starts_with("mcp__");
+    let is_mcp = tool.name == "mcp" || tool.name == "mcp_call" || tool.name.starts_with("mcp__");
     if !is_mcp {
         return resolved;
     }
@@ -1503,7 +1501,12 @@ pub(super) fn render_batch_subcall_line(
     let display_name = resolve_display_tool_name(&tool.name).to_string();
     let local_time = output_content
         .filter(|_| show_tool_call_local_time())
-        .map(|content| jcode_tui_messages::DisplayMessage::tool_start_local_label(content, chrono::Local::now()));
+        .map(|content| {
+            jcode_tui_messages::DisplayMessage::tool_start_local_label(
+                content,
+                chrono::Local::now(),
+            )
+        });
     let token_badge = output_content.map(|content| {
         let tokens = crate::util::estimate_tokens(content);
         let color = match crate::util::approx_tool_output_token_severity(tokens) {

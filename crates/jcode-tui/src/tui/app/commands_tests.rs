@@ -58,10 +58,7 @@ fn subagent_model_pins_a_concrete_model_name() {
         &mut app,
         "/subagent-model gpt-5.3-codex"
     ));
-    assert_eq!(
-        app.session.subagent_model.as_deref(),
-        Some("gpt-5.3-codex")
-    );
+    assert_eq!(app.session.subagent_model.as_deref(), Some("gpt-5.3-codex"));
 }
 
 /// The subagent model SUMMARY must treat every sentinel spelling as "inherit",
@@ -156,7 +153,10 @@ fn review_status_text_does_not_print_a_sentinel_as_an_override() {
     let _lock = crate::storage::lock_test_env();
     let original = {
         let config = crate::config::Config::load();
-        (config.autoreview.model.clone(), config.autojudge.model.clone())
+        (
+            config.autoreview.model.clone(),
+            config.autojudge.model.clone(),
+        )
     };
     struct Restore(Option<String>, Option<String>);
     impl Drop for Restore {

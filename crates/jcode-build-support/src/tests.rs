@@ -407,7 +407,10 @@ fn shared_server_candidate_prefers_approved_channel_over_current() {
         assert_eq!(candidate.1, "shared-server");
         // The channel entry is a COPY on Windows, so compare CONTENT, not paths.
         assert!(
-            same_binary_content(&candidate.0, &version_binary_path(approved_version).unwrap()),
+            same_binary_content(
+                &candidate.0,
+                &version_binary_path(approved_version).unwrap()
+            ),
             "the shared-server channel must serve the approved version binary"
         );
     });
@@ -431,7 +434,10 @@ fn normal_shared_server_candidate_repairs_stale_shared_channel_to_stable() {
         assert_eq!(candidate.1, "stable");
         // The channel entry is a COPY on Windows, so compare CONTENT, not paths.
         assert!(
-            same_binary_content(&candidate.0, &version_binary_path(installed_version).unwrap()),
+            same_binary_content(
+                &candidate.0,
+                &version_binary_path(installed_version).unwrap()
+            ),
             "the stable shared-server channel must serve the installed version binary"
         );
     });
@@ -909,7 +915,8 @@ fn normal_shared_server_candidate_keeps_older_shared_channel_out() {
         write_channel_binary("shared-server", base);
         write_channel_binary("stable", base + Duration::from_secs(60));
         write_channel_binary("current", base + Duration::from_secs(120));
-        std::fs::write(shared_server_version_file().unwrap(), "old-selfdev").expect("shared marker");
+        std::fs::write(shared_server_version_file().unwrap(), "old-selfdev")
+            .expect("shared marker");
         std::fs::write(stable_version_file().unwrap(), "new-stable").expect("stable marker");
         std::fs::write(current_version_file().unwrap(), "new-current").expect("current marker");
 

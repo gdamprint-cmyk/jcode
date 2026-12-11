@@ -63,9 +63,7 @@ pub fn recover_unfinished_landing() -> Option<LandingRecovery> {
     match recover_landing() {
         Ok(recovery) => recovery,
         Err(error) => {
-            crate::logging::warn(&format!(
-                "landing recovery failed at startup: {error:#}"
-            ));
+            crate::logging::warn(&format!("landing recovery failed at startup: {error:#}"));
             None
         }
     }

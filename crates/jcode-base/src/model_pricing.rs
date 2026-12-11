@@ -577,10 +577,7 @@ mod tests {
         // The caller still receives the moved allocation ...
         assert!(saved.providers.is_empty());
         // ... and a reader sees exactly that cache, because the write succeeded.
-        assert!(Arc::ptr_eq(
-            &saved,
-            &load_cache().expect("published cache")
-        ));
+        assert!(Arc::ptr_eq(&saved, &load_cache().expect("published cache")));
         assert!(!cache_path().is_dir(), "cache is a file, not a directory");
         assert_eq!(lookup("deepseek", "future-model"), None);
 

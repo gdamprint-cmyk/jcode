@@ -1381,7 +1381,9 @@ impl App {
             } else {
                 self.provider.reasoning_effort()
             },
-            remote_efforts: self.is_remote.then(|| self.remote_reasoning_effort_ladder()),
+            remote_efforts: self
+                .is_remote
+                .then(|| self.remote_reasoning_effort_ladder()),
             recent_authenticated_provider: self
                 .recent_authenticated_provider
                 .as_ref()

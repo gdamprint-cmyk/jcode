@@ -676,10 +676,10 @@ fn feedback_model_override(
         // AgentsConfig::is_swarm_inherit_sentinel is the single source of truth
         // for the sentinel vocabulary: any spelling of the sentinel means
         // "no explicit override", never a concrete reviewer model.
-        return ((
-            !crate::config::AgentsConfig::is_swarm_inherit_sentinel(&choice)
-        )
-        .then_some(choice), None);
+        return (
+            (!crate::config::AgentsConfig::is_swarm_inherit_sentinel(&choice)).then_some(choice),
+            None,
+        );
     }
     preferred_one_shot_review_override()
         .map(|(model, provider_key)| (Some(model), Some(provider_key)))
@@ -725,6 +725,7 @@ fn clone_session_for_prompt(app: &App) -> anyhow::Result<(String, String)> {
     child.replace_messages(app.session.messages.clone());
     child.compaction = app.session.compaction.clone();
     child.system_prompt = app.session.system_prompt.clone();
+    child.tool_allowlist = app.session.tool_allowlist.clone();
     child.working_dir = app.session.working_dir.clone();
     child.model = app.session.model.clone();
     child.provider_key = app.session.provider_key.clone();

@@ -77,9 +77,7 @@ pub fn refresh_persisted_user_env(key_prefix: &str) -> Vec<String> {
         _ => return Vec::new(),
     };
     let text = String::from_utf8_lossy(&output.stdout);
-    let changes = selected_persisted_changes(&text, key_prefix, &|name| {
-        jcode_env::var(name).ok()
-    });
+    let changes = selected_persisted_changes(&text, key_prefix, &|name| jcode_env::var(name).ok());
     let mut changed = Vec::with_capacity(changes.len());
     for (name, value) in changes {
         set_var(&name, &value);
@@ -157,4 +155,3 @@ HKEY_CURRENT_USER\\Environment\r\n\
         assert!(!changes.iter().any(|(name, _)| name == "Path"));
     }
 }
-

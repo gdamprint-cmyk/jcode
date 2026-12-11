@@ -1,4 +1,4 @@
-﻿// reference: https://datatracker.ietf.org/doc/rfc9110/ - RFC 9110 Section 6.4
+// reference: https://datatracker.ietf.org/doc/rfc9110/ - RFC 9110 Section 6.4
 //   (Content): a message body may carry several parts, and a recipient parses
 //   the body into the parts it needs rather than treating the whole body as
 //   one opaque value. This module's reload-recovery continuation travels as
@@ -661,9 +661,11 @@ mod tests {
         );
 
         // An unrelated reminder must not consume it either.
-        assert!(
-            !mark_delivered_if_matching_continuation(session_id, "some other message", "server-b")?
-        );
+        assert!(!mark_delivered_if_matching_continuation(
+            session_id,
+            "some other message",
+            "server-b"
+        )?);
         assert!(has_pending_for_session(session_id));
         Ok(())
     }

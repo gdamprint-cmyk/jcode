@@ -126,7 +126,9 @@ fn a_build_stages_the_version_and_moves_no_channel() {
             "a build must not move the client channel"
         );
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("aaa1111-dirty-2222"),
             "a build must not move the daemon channel"
         );
@@ -236,7 +238,11 @@ fn a_binary_built_from_another_commit_is_superseded() {
             &source,
             || Ok(()),
             |repo_dir, source| {
-                stage_local_current_build_for_source_with(repo_dir, source, report_for_hash("0ldhash"))
+                stage_local_current_build_for_source_with(
+                    repo_dir,
+                    source,
+                    report_for_hash("0ldhash"),
+                )
             },
         )
         .expect("the build reports an outcome");

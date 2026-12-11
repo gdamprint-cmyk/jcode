@@ -54,7 +54,7 @@ pub(crate) fn apply_kimi_coding_agent_headers(
 pub(crate) use jcode_base::provider_catalog::apply_opencode_session_header;
 
 #[cfg(test)]
-pub(crate) use jcode_base::provider_catalog::{is_opencode_api_base, OPENCODE_SESSION_HEADER};
+pub(crate) use jcode_base::provider_catalog::{OPENCODE_SESSION_HEADER, is_opencode_api_base};
 
 pub(crate) fn new_conversation_id() -> String {
     jcode_base::provider_catalog::new_opencode_conversation_id()

@@ -943,7 +943,8 @@ impl Tool for BgTool {
                 // stall watchdog for a fraction of the budget we are willing to block.
                 // A stall then returns with a reason and the output tail instead of a
                 // bare timeout.
-                let stall_armed = match derive_stall_window(params.stall_wake_seconds, capped_wait) {
+                let stall_armed = match derive_stall_window(params.stall_wake_seconds, capped_wait)
+                {
                     Some(requested) => manager.arm_stall_watchdog(&task_id, requested).await,
                     None => None,
                 };
@@ -1225,7 +1226,9 @@ mod tests {
             out.metadata
         );
         assert_eq!(
-            out.metadata.as_ref().and_then(|m| m.get("stall_wake_seconds")),
+            out.metadata
+                .as_ref()
+                .and_then(|m| m.get("stall_wake_seconds")),
             Some(&json!(300)),
             "the armed window must be reported back to the agent"
         );

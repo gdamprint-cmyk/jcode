@@ -75,8 +75,14 @@ fn a_cancelled_card_is_dropped_and_an_open_card_survives() {
         .iter()
         .filter_map(|entry| entry["name"].as_str())
         .collect();
-    assert!(names.contains(&"open"), "the open card must survive: {names:?}");
-    assert!(!names.contains(&"done"), "the finished card must be gone: {names:?}");
+    assert!(
+        names.contains(&"open"),
+        "the open card must survive: {names:?}"
+    );
+    assert!(
+        !names.contains(&"done"),
+        "the finished card must be gone: {names:?}"
+    );
     assert!(!names.contains(&"cancelled"), "{names:?}");
 }
 
@@ -202,8 +208,15 @@ fn a_finished_board_collapses_to_an_empty_array() {
     let public = super::public_todos_compact(&todos).expect("public todos");
     assert_eq!(public.as_array().map(Vec::len), Some(0));
     // The count travels as text after the JSON, never as a fake card.
-    let output = super::build_todo_output(todos, TodoPlan::default(), Vec::new(), None, None, Vec::new())
-        .expect("todo output");
+    let output = super::build_todo_output(
+        todos,
+        TodoPlan::default(),
+        Vec::new(),
+        None,
+        None,
+        Vec::new(),
+    )
+    .expect("todo output");
     assert!(
         output.output.contains("[100 finished cards omitted]"),
         "the omission count must be reported: {}",

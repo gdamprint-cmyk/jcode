@@ -46,7 +46,8 @@ impl Agent {
         // error. Reset whenever a request completes normally.
         let mut stream_error_retries = 0u32;
 
-        loop {
+        'turn_loop: loop {
+            self.ensure_creation_policy_provider()?;
             // Do not start another provider request once a cancel has been
             // observed; the loop is re-entered by several recovery paths
             // (issue #732, regression of #428).

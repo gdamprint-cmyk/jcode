@@ -8,7 +8,7 @@ pub use jcode_config_types::{
     CompactionMode, CrossProviderFailoverMode, CustomWebSearchConfig, CustomWebSearchMethod,
     DiagramDisplayMode, DiagramPanePosition, DiffDisplayMode, DisplayConfig, FeatureConfig,
     GatewayConfig, HookCommands, HooksConfig, KeybindingsConfig, LatexRenderingMode,
-    LaunchHotkeyEntry, LaunchHotkeysConfig, MarkdownSpacingMode, MenubarConfig, MemoryWriteGate,
+    LaunchHotkeyEntry, LaunchHotkeysConfig, MarkdownSpacingMode, MemoryWriteGate, MenubarConfig,
     NamedProviderAuth, NamedProviderConfig, NamedProviderModelConfig, NamedProviderType,
     NativeScrollbarConfig, NotificationsConfig, PowerConfig, ProviderCompactionConfig,
     ProviderConfig, ReasoningDisplayMode, ResearchGateConfig, ResumeOpenElsewhere, ResumeTimeMode,

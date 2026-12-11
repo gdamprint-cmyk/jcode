@@ -257,14 +257,22 @@ async fn read_only_bash_runs_before_the_plan_and_catastrophic_bash_does_not() {
         .await
         .expect_err("a catastrophic command must be refused before the plan is declared");
     assert!(error.to_string().contains("todo"), "{error}");
-    assert_eq!(ran_count(&ran), 1, "the catastrophic command must not have run");
+    assert_eq!(
+        ran_count(&ran),
+        1,
+        "the catastrophic command must not have run"
+    );
 
     let error = registry
         .execute("bash", serde_json::json!({}), gate_context(session))
         .await
         .expect_err("a bash call without a command must be refused before the plan is declared");
     assert!(error.to_string().contains("todo"), "{error}");
-    assert_eq!(ran_count(&ran), 1, "the commandless bash call must not have run");
+    assert_eq!(
+        ran_count(&ran),
+        1,
+        "the commandless bash call must not have run"
+    );
     plan_declaration::forget_plan_declaration(session);
 }
 
@@ -295,5 +303,8 @@ fn the_reminder_names_analysis_first_and_declaration_before_work() {
     let reminder = plan_declaration::plan_declaration_reminder();
     assert!(reminder.contains("todo"), "{reminder}");
     assert!(reminder.contains("first pass"), "{reminder}");
-    assert!(reminder.contains("before the first work tool"), "{reminder}");
+    assert!(
+        reminder.contains("before the first work tool"),
+        "{reminder}"
+    );
 }

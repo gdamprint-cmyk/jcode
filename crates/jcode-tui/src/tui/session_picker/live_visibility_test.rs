@@ -33,10 +33,7 @@ fn live_picker_lists_the_tv3_session() {
 
     // The session may not exist on another host: report and skip instead of
     // failing a shared test run.
-    if !sessions_dir
-        .join(format!("{TV3_SESSION_ID}.json"))
-        .exists()
-    {
+    if !sessions_dir.join(format!("{TV3_SESSION_ID}.json")).exists() {
         println!("live picker: {TV3_SESSION_ID} is absent on this host, skipping");
         return;
     }

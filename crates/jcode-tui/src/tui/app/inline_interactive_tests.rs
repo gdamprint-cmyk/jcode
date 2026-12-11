@@ -139,10 +139,7 @@ fn model_picker_hotkey_char_matching_is_case_insensitive() {
     assert!(!key_char_eq_ignore_ascii_case(KeyCode::Char('x'), 'f'));
 }
 
-fn model_picker_entry_sort_prefix(
-    entry: &PickerEntry,
-    recent: bool,
-) -> (bool, bool, bool, bool) {
+fn model_picker_entry_sort_prefix(entry: &PickerEntry, recent: bool) -> (bool, bool, bool, bool) {
     super::model_picker_entry_sort_prefix(entry, recent)
 }
 
@@ -161,13 +158,21 @@ fn model_picker_default_and_favorites_rank_ahead_of_unrelated_models() {
     let mut unrelated = picker_entry("unrelated", "OpenRouter", 100000);
     recent.options[0].detail = "recently added".to_string();
 
-    let mut rows = vec![unrelated.clone(), favorite.clone(), recent.clone(), default.clone(), current.clone()];
+    let mut rows = vec![
+        unrelated.clone(),
+        favorite.clone(),
+        recent.clone(),
+        default.clone(),
+        current.clone(),
+    ];
     rows.sort_by_key(|entry| {
         model_picker_entry_sort_prefix(entry, entry.options[0].detail.contains("recently added"))
     });
 
     assert_eq!(
-        rows.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+        rows.iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
         ["current", "default", "favorite", "recent", "unrelated"]
     );
 }
@@ -693,6 +698,12 @@ fn remote_model_catalog_cache_rejects_forged_or_oversized_routes() {
         )],
     );
     assert!(remote_model_catalog_snapshot_is_safe(&safe_snapshot));
+
+    let mut acp = safe_snapshot.clone();
+    acp.model_routes[0] = model_route("gemini-future", "Antigravity", "acp");
+    assert!(remote_model_catalog_snapshot_is_safe(&acp));
+    acp.model_routes[0].provider = "Unknown".into();
+    assert!(!remote_model_catalog_snapshot_is_safe(&acp));
 
     let mut forged = safe_snapshot.clone();
     forged.model_routes[0].api_method = "shell:steal-credentials".to_string();

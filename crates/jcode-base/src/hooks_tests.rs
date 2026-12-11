@@ -120,7 +120,10 @@ fn feedback_test_config(hook: &str, timeout_ms: u64) -> impl Drop + use<> {
         ),
     ]);
     crate::env::set_var("JCODE_HOOK_POST_TOOL_FEEDBACK", hook);
-    crate::env::set_var("JCODE_HOOK_POST_TOOL_FEEDBACK_TIMEOUT_MS", timeout_ms.to_string());
+    crate::env::set_var(
+        "JCODE_HOOK_POST_TOOL_FEEDBACK_TIMEOUT_MS",
+        timeout_ms.to_string(),
+    );
     reset
 }
 

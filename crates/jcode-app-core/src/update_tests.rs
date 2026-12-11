@@ -44,7 +44,11 @@ fn the_tarball_release_path_records_a_publication() {
         builder
             .append_data(&mut header, asset_name, &payload[..])
             .expect("append the asset to the archive");
-        builder.into_inner().expect("finish the archive").finish().expect("gzip");
+        builder
+            .into_inner()
+            .expect("finish the archive")
+            .finish()
+            .expect("gzip");
     }
 
     let extract_dir = temp.path().join("extract");

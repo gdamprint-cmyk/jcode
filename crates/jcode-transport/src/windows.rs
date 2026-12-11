@@ -1,4 +1,4 @@
-﻿use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256};
 use std::io;
 use std::path::Path;
 use std::task::Poll;
@@ -417,8 +417,7 @@ static WAKE_PROBE_LONG_PENDING: std::sync::atomic::AtomicBool =
 static WAKE_PROBE_LONG_PENDING_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 /// How often a long write was polled AGAIN while one was still pending.
-static WAKE_PROBE_LONG_REPOLLS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static WAKE_PROBE_LONG_REPOLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How often the wrapped waker was woken.
 static WAKE_PROBE_WAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How often the wrapped waker was woken while a long write was pending.
@@ -443,8 +442,7 @@ static WAKE_PROBE_INFLIGHT_PENDING: std::sync::atomic::AtomicU64 =
 static WAKE_PROBE_ARMED: std::sync::Mutex<Vec<(std::task::Waker, u64, bool)>> =
     std::sync::Mutex::new(Vec::new());
 /// How often a wake reached the waker of a PARKED writer.
-static WAKE_PROBE_WOKE_ARMED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static WAKE_PROBE_WOKE_ARMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How often a wake reached a waker that was NOT parked (a superseded slot).
 static WAKE_PROBE_WOKE_UNMATCHED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -1040,7 +1038,9 @@ mod tests {
         // probe would measure the wrong thing.
         let peer_task = tokio::spawn(async move {
             if prior_request {
-                peer.write_all(&[b'r'; 48]).await.expect("peer send request");
+                peer.write_all(&[b'r'; 48])
+                    .await
+                    .expect("peer send request");
                 peer.flush().await.expect("peer flush request");
             }
             let mut sink = vec![0u8; 4096];
@@ -1078,13 +1078,10 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let payload = vec![b'x'; payload_len];
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            async {
-                write.write_all(&payload).await.expect("write payload");
-                write.flush().await.expect("flush payload");
-            },
-        )
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            write.write_all(&payload).await.expect("write payload");
+            write.flush().await.expect("flush payload");
+        })
         .await;
         if let Some(pending) = pending {
             pending.abort();
@@ -1110,7 +1107,10 @@ mod tests {
         // The client sends one request and then stops reading, exactly like
         // the SDK client that writes a prompt and waits for the answer.
         let client_task = tokio::spawn(async move {
-            client.write_all(b"{\"type\":\"message\"}\n").await.expect("client write");
+            client
+                .write_all(b"{\"type\":\"message\"}\n")
+                .await
+                .expect("client write");
             client.flush().await.expect("client flush");
             // Deliberately do not read for a while: the server now writes.
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1132,12 +1132,9 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let payload = vec![b'x'; 539];
-        let write = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            async {
-                server_write.write_all(&payload).await
-            },
-        )
+        let write = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            server_write.write_all(&payload).await
+        })
         .await;
         pending_read.abort();
         client_task.abort();
@@ -1433,7 +1430,8 @@ mod tests {
             BUSY_PIPE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&long_dir).expect("create the long-named directory");
-        let short_dir = short_path_spelling(&long_dir).expect("the OS must produce an 8.3 spelling");
+        let short_dir =
+            short_path_spelling(&long_dir).expect("the OS must produce an 8.3 spelling");
         assert_ne!(short_dir, long_dir, "the 8.3 spelling must differ");
 
         assert_ne!(
@@ -1499,13 +1497,8 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
         let mut buffer = vec![0u16; wide.len() + 64];
-        let written = unsafe {
-            GetShortPathNameW(
-                wide.as_ptr(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-            )
-        };
+        let written =
+            unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
         if written == 0 || written as usize >= buffer.len() {
             return None;
         }
@@ -1738,35 +1731,24 @@ mod tests {
                             // write-after-write path.
                             let (read_half, mut write_half) = Stream::Server(server).into_split();
                             drop(read_half);
-                            timed_out = write_burst(
-                                &mut write_half,
-                                &event,
-                                opts,
-                                &mut outcome,
-                                iteration,
-                            )
-                            .await;
+                            timed_out =
+                                write_burst(&mut write_half, &event, opts, &mut outcome, iteration)
+                                    .await;
                         }
                         Reader::Split => {
                             if let Writer::Shared = opts.writer {
                                 // H1 needs the WHOLE stream: two `tokio::io::split`
                                 // halves over the same mio pipe.
-                                timed_out = shared_writers(
-                                    server,
-                                    &event,
-                                    opts,
-                                    &mut outcome,
-                                    iteration,
-                                )
-                                .await;
+                                timed_out =
+                                    shared_writers(server, &event, opts, &mut outcome, iteration)
+                                        .await;
                                 client_task.abort();
                                 break;
                             }
 
                             // The request reader keeps an overlapped read
                             // pending on the read half for the whole iteration.
-                            let (mut read_half, write_half) =
-                                Stream::Server(server).into_split();
+                            let (mut read_half, write_half) = Stream::Server(server).into_split();
                             let reader_task = tokio::spawn(async move {
                                 let mut buf = vec![0u8; 1024];
                                 loop {
@@ -1942,9 +1924,9 @@ mod tests {
             // ONE mio named pipe object, TWO `tokio::io::split` halves. Both
             // halves poll the SAME `NamedPipeServer`, so both register their
             // waker on the SAME tokio `ScheduledIo` write slot.
-            let shared = SharedStream(std::sync::Arc::new(std::sync::Mutex::new(
-                Stream::Server(server),
-            )));
+            let shared = SharedStream(std::sync::Arc::new(std::sync::Mutex::new(Stream::Server(
+                server,
+            ))));
             let (_read_a, mut write_a) = tokio::io::split(shared.clone());
             let (_read_b, mut write_b) = tokio::io::split(shared);
 
@@ -2014,9 +1996,9 @@ mod tests {
         /// `Arc<Mutex<Stream>>`), the same shape `shared_writers` uses and
         /// the same shape the jcode server has (`Arc<Mutex<WriteHalf>>`).
         pub async fn ack_then_event(server: NamedPipeServer, shape: AckThenEvent) -> bool {
-            let shared = SharedStream(std::sync::Arc::new(std::sync::Mutex::new(
-                Stream::Server(server),
-            )));
+            let shared = SharedStream(std::sync::Arc::new(std::sync::Mutex::new(Stream::Server(
+                server,
+            ))));
             let short = vec![b'a'; 22];
             let long = payload(545);
 
@@ -2026,13 +2008,10 @@ mod tests {
                     if writer.write_all(&short).await.is_err() {
                         return true;
                     }
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        writer.write_all(&long),
-                    )
-                    .await
-                    .map(|r| r.is_err())
-                    .unwrap_or(true)
+                    tokio::time::timeout(std::time::Duration::from_secs(5), writer.write_all(&long))
+                        .await
+                        .map(|r| r.is_err())
+                        .unwrap_or(true)
                 }
                 AckThenEvent::OneTaskViaChannel => {
                     // ONE writer task performs BOTH writes, so there is
@@ -2068,15 +2047,13 @@ mod tests {
                         let mut writer = event_writer;
                         writer.write_all(&long).await.is_ok()
                     });
-                    let timed_out = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        async {
+                    let timed_out =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), async {
                             let _ = ack.await;
                             let _ = event.await;
-                        },
-                    )
-                    .await
-                    .is_err();
+                        })
+                        .await
+                        .is_err();
                     timed_out
                 }
                 AckThenEvent::TwoTasks => {
@@ -2240,10 +2217,7 @@ mod tests {
         };
         let outcome = stress::run(&opts).await;
         stress::report("message_mode", &outcome);
-        assert_eq!(
-            outcome.hangs, 0,
-            "M2: message mode must not hang either"
-        );
+        assert_eq!(outcome.hangs, 0, "M2: message mode must not hang either");
     }
 
     /// The client requests something before it starts reading, so the server
@@ -2417,8 +2391,7 @@ mod tests {
         for _ in 0..stress::ITERATIONS {
             let (server, client) = stress::make_pair(None).await;
             let client_task = stress::spawn_client_reader(client, std::time::Duration::ZERO);
-            let timed_out =
-                stress::ack_then_event(server, stress::AckThenEvent::TwoTasks).await;
+            let timed_out = stress::ack_then_event(server, stress::AckThenEvent::TwoTasks).await;
             client_task.abort();
             iterations += 1;
             if timed_out {
@@ -2445,8 +2418,7 @@ mod tests {
         for _ in 0..stress::ITERATIONS {
             let (server, client) = stress::make_pair(None).await;
             let client_task = stress::spawn_client_reader(client, std::time::Duration::ZERO);
-            let timed_out =
-                stress::ack_then_event(server, stress::AckThenEvent::SameTask).await;
+            let timed_out = stress::ack_then_event(server, stress::AckThenEvent::SameTask).await;
             client_task.abort();
             iterations += 1;
             if timed_out {
@@ -2480,7 +2452,9 @@ mod tests {
             if timed_out {
                 hangs += 1;
                 if hangs == 1 {
-                    eprintln!("STRESS_HANG label=ack_then_event_one_writer_task iteration=1 bytes=545");
+                    eprintln!(
+                        "STRESS_HANG label=ack_then_event_one_writer_task iteration=1 bytes=545"
+                    );
                 }
             }
         }
@@ -2623,13 +2597,10 @@ mod tests {
                 write_b.write_all(&event_b).await.is_ok()
             });
 
-            let timed_out = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                async {
-                    let _ = task_a.await;
-                    let _ = task_b.await;
-                },
-            )
+            let timed_out = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let _ = task_a.await;
+                let _ = task_b.await;
+            })
             .await
             .is_err();
 
@@ -2857,20 +2828,17 @@ mod tests {
             // The ACTOR and the FORWARDER both only SEND.
             let actor_tx = tx.clone();
             let actor = tokio::spawn(async move {
-                actor_tx.send(b"{\"type\":\"ack\",\"id\":4}\n".to_vec()).is_ok()
+                actor_tx
+                    .send(b"{\"type\":\"ack\",\"id\":4}\n".to_vec())
+                    .is_ok()
             });
-            let forwarder = tokio::spawn(async move {
-                tx.send(vec![b'x'; 545]).is_ok()
-            });
+            let forwarder = tokio::spawn(async move { tx.send(vec![b'x'; 545]).is_ok() });
 
-            let timed_out = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                async {
-                    let _ = actor.await;
-                    let _ = forwarder.await;
-                    let _ = writer.await;
-                },
-            )
+            let timed_out = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let _ = actor.await;
+                let _ = forwarder.await;
+                let _ = writer.await;
+            })
             .await
             .is_err();
 
@@ -2973,13 +2941,10 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             });
 
-            let timed_out = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                async {
-                    let _ = actor.await;
-                    let _ = forwarder.await;
-                },
-            )
+            let timed_out = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let _ = actor.await;
+                let _ = forwarder.await;
+            })
             .await
             .is_err();
 
@@ -3082,13 +3047,10 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             });
 
-            let timed_out = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                async {
-                    let _ = actor.await;
-                    let _ = forwarder.await;
-                },
-            )
+            let timed_out = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let _ = actor.await;
+                let _ = forwarder.await;
+            })
             .await
             .is_err();
 
@@ -3451,13 +3413,10 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             });
 
-            let timed_out = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                async {
-                    let _ = actor.await;
-                    let _ = forwarder.await;
-                },
-            )
+            let timed_out = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let _ = actor.await;
+                let _ = forwarder.await;
+            })
             .await
             .is_err();
 
@@ -3585,13 +3544,10 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             });
 
-            let timed_out = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                async {
-                    let _ = actor.await;
-                    let _ = forwarder.await;
-                },
-            )
+            let timed_out = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let _ = actor.await;
+                let _ = forwarder.await;
+            })
             .await
             .is_err();
 
@@ -3718,13 +3674,10 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             });
 
-            let timed_out = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                async {
-                    let _ = actor.await;
-                    let _ = forwarder.await;
-                },
-            )
+            let timed_out = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let _ = actor.await;
+                let _ = forwarder.await;
+            })
             .await
             .is_err();
 
@@ -4070,7 +4023,8 @@ mod tests {
                 let writer_timeouts = std::sync::Arc::clone(&timeouts);
                 tasks.push(tokio::spawn(async move {
                     while let Some(frame) = rx.recv().await {
-                        ct_write(&writer_half, &frame, cell.write_timeout, &writer_timeouts).await?;
+                        ct_write(&writer_half, &frame, cell.write_timeout, &writer_timeouts)
+                            .await?;
                     }
                     Ok(())
                 }));
@@ -4111,7 +4065,8 @@ mod tests {
                 tasks.push(tokio::spawn(async move {
                     for size in [22usize, 115, 535] {
                         f_rx.recv().await.ok_or_else(ct_closed)?;
-                        ct_write(&f_half, &vec![b'f'; size], cell.write_timeout, &f_timeouts).await?;
+                        ct_write(&f_half, &vec![b'f'; size], cell.write_timeout, &f_timeouts)
+                            .await?;
                     }
                     Ok(())
                 }));
@@ -4120,7 +4075,8 @@ mod tests {
                 tasks.push(tokio::spawn(async move {
                     for size in [29usize, 48, 22] {
                         a_rx.recv().await.ok_or_else(ct_closed)?;
-                        ct_write(&a_half, &vec![b'a'; size], cell.write_timeout, &a_timeouts).await?;
+                        ct_write(&a_half, &vec![b'a'; size], cell.write_timeout, &a_timeouts)
+                            .await?;
                     }
                     Ok(())
                 }));
@@ -4152,7 +4108,13 @@ mod tests {
                 let f_half = std::sync::Arc::clone(&write_half);
                 let f_timeouts = std::sync::Arc::clone(&timeouts);
                 tasks.push(tokio::spawn(async move {
-                    ct_write(&f_half, &vec![b'x'; frame_len], cell.write_timeout, &f_timeouts).await
+                    ct_write(
+                        &f_half,
+                        &vec![b'x'; frame_len],
+                        cell.write_timeout,
+                        &f_timeouts,
+                    )
+                    .await
                 }));
             }
 

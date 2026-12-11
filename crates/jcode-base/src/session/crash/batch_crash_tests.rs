@@ -118,7 +118,10 @@ fn idle_dead_pid_session_is_not_reported_as_crashed() -> anyhow::Result<()> {
         }],
     );
     session.save()?;
-    assert!(session_path(&session.id)?.is_file(), "fixture must exist on disk");
+    assert!(
+        session_path(&session.id)?.is_file(),
+        "fixture must exist on disk"
+    );
 
     // Point the ownership marker at a dead PID and leave NO streaming marker:
     // exactly the state a clean daemon restart leaves behind.
@@ -127,7 +130,10 @@ fn idle_dead_pid_session_is_not_reported_as_crashed() -> anyhow::Result<()> {
     std::fs::write(dir.join(id), "999999")?;
     let streaming = storage::streaming_pids_dir().expect("streaming dir");
     std::fs::create_dir_all(&streaming)?;
-    assert!(!streaming.join(id).exists(), "no streaming marker means idle");
+    assert!(
+        !streaming.join(id).exists(),
+        "no streaming marker means idle"
+    );
 
     let crashed = find_recent_crashed_sessions();
     assert!(
@@ -158,7 +164,10 @@ fn interrupted_dead_pid_session_is_still_reported_as_crashed() -> anyhow::Result
         }],
     );
     session.save()?;
-    assert!(session_path(&session.id)?.is_file(), "fixture must exist on disk");
+    assert!(
+        session_path(&session.id)?.is_file(),
+        "fixture must exist on disk"
+    );
 
     let dir = active_pids_dir().expect("active_pids dir");
     std::fs::create_dir_all(&dir)?;
@@ -200,7 +209,10 @@ fn already_crashed_session_without_marker_stays_reported_as_crashed() -> anyhow:
         }],
     );
     session.save()?;
-    assert!(session_path(&session.id)?.is_file(), "fixture must exist on disk");
+    assert!(
+        session_path(&session.id)?.is_file(),
+        "fixture must exist on disk"
+    );
 
     let dir = active_pids_dir().expect("active_pids dir");
     std::fs::create_dir_all(&dir)?;

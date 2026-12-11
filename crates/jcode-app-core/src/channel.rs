@@ -364,7 +364,10 @@ impl TelegramChannel {
                 // elapsed, millisecond granularity, cancelled by dropping the future.
                 let mut attempt: u32 = 0;
                 while let Some(delay) = busy_retry_delay(attempt) {
-                    if stop.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    if stop
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
                         anyhow::bail!("turn stopped while waiting for the busy session");
                     }
                     tokio::time::sleep(delay).await;
@@ -373,16 +376,14 @@ impl TelegramChannel {
                         "telegram: stored session still busy, retry {attempt}"
                     ));
                     let mut retry_client = crate::server::Client::connect().await?;
-                    if Self::attach(&mut retry_client, target.clone()).await.is_err() {
+                    if Self::attach(&mut retry_client, target.clone())
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
-                    match Self::run_turn(
-                        &mut retry_client,
-                        text,
-                        progress.clone(),
-                        stop.clone(),
-                    )
-                    .await
+                    match Self::run_turn(&mut retry_client, text, progress.clone(), stop.clone())
+                        .await
                     {
                         Ok(answer) => return Ok(answer),
                         Err(retry_error) if session_busy_error(&retry_error.to_string()) => {
@@ -420,13 +421,14 @@ impl TelegramChannel {
         let Some(offset) = offset else {
             return false;
         };
-        let updates = match crate::telegram::get_updates(&self.client, &self.token, Some(offset), 0).await {
-            Ok(updates) => updates,
-            Err(e) => {
-                logging::debug(&format!("telegram: /stop probe failed: {}", e));
-                return false;
-            }
-        };
+        let updates =
+            match crate::telegram::get_updates(&self.client, &self.token, Some(offset), 0).await {
+                Ok(updates) => updates,
+                Err(e) => {
+                    logging::debug(&format!("telegram: /stop probe failed: {}", e));
+                    return false;
+                }
+            };
         for update in updates {
             let Some(message) = update.message else {
                 continue;
@@ -781,9 +783,8 @@ impl MessageChannel for TelegramChannel {
                                     // '_' opens an italic entity, so model text is rejected as
                                     // "can't parse entities" until it is sent without parse_mode.
                                     if let Err(e) = self.send(&answer).await {
-                                        let reason = crate::telegram::redact_bot_token(
-                                            &format!("{e:#}"),
-                                        );
+                                        let reason =
+                                            crate::telegram::redact_bot_token(&format!("{e:#}"));
                                         logging::error(&format!(
                                             "telegram: answer send failed ({} chars): {}",
                                             answer.chars().count(),
@@ -829,10 +830,8 @@ impl MessageChannel for TelegramChannel {
                     // generic poll error.
                     let text = crate::telegram::redact_bot_token(&e.to_string());
                     if duplicate_poller_error(&text) {
-                        if !DUPLICATE_POLLER_WARNED.swap(
-                            true,
-                            std::sync::atomic::Ordering::Relaxed,
-                        ) {
+                        if !DUPLICATE_POLLER_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
                             logging::warn(&format!(
                                 "telegram: another jcode process is polling this bot; \
                                  inbound updates can be lost until it exits ({})",
@@ -1348,9 +1347,7 @@ Answer a permission request with `allow <id>` or `deny <id>`.";
 /// Best effort by design: the same transport or API fault that rejected the answer
 /// can reject this line too, and the log line is the durable record either way.
 fn telegram_answer_send_failure_notice(chars: usize, reason: &str) -> String {
-    format!(
-        "⚠️ Ответ не отправлен ({chars} символов).\n\n{reason}"
-    )
+    format!("⚠️ Ответ не отправлен ({chars} символов).\n\n{reason}")
 }
 
 /// The command word of a message: lower-cased `/word`, with a group's `/word@bot`
@@ -1582,7 +1579,11 @@ fn store_telegram_session(session_id: &str) {
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
-        logging::warn(&format!("telegram: cannot create {}: {}", parent.display(), e));
+        logging::warn(&format!(
+            "telegram: cannot create {}: {}",
+            parent.display(),
+            e
+        ));
         return;
     }
     if let Err(e) = std::fs::write(&path, session_id) {
@@ -1601,11 +1602,7 @@ fn clear_telegram_session() {
     match std::fs::remove_file(&path) {
         Ok(()) => logging::info("telegram: cleared stored session id"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => logging::warn(&format!(
-            "telegram: cannot clear {}: {}",
-            path.display(),
-            e
-        )),
+        Err(e) => logging::warn(&format!("telegram: cannot clear {}: {}", path.display(), e)),
     }
 }
 
@@ -1670,7 +1667,11 @@ fn store_telegram_verbose(level: u8) {
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
-        logging::warn(&format!("telegram: cannot create {}: {}", parent.display(), e));
+        logging::warn(&format!(
+            "telegram: cannot create {}: {}",
+            parent.display(),
+            e
+        ));
         return;
     }
     if let Err(e) = std::fs::write(&path, level.to_string()) {
@@ -1737,7 +1738,11 @@ fn format_session_list(rows: &[SessionRow], current: Option<&str>) -> String {
             index + 1,
             session_label(row),
             row.dir.rsplit(['\\', '/']).next().unwrap_or(&row.dir),
-            if row.status.is_empty() { "-" } else { &row.status },
+            if row.status.is_empty() {
+                "-"
+            } else {
+                &row.status
+            },
             row.age_mins
         ));
     }
@@ -1755,10 +1760,16 @@ fn resolve_session_arg<'a>(arg: &str, rows: &'a [SessionRow]) -> Option<&'a Sess
     rows.iter()
         .find(|row| row.id == arg)
         .or_else(|| rows.iter().find(|row| row.name == arg))
-        .or_else(|| rows.iter().find(|row| row.id.starts_with(arg) || row.name.starts_with(arg)))
+        .or_else(|| {
+            rows.iter()
+                .find(|row| row.id.starts_with(arg) || row.name.starts_with(arg))
+        })
         // A phone user types a fragment, not a full id: `mouse` has to find
         // `session_mouse_1`. Newest wins because the list is already ordered.
-        .or_else(|| rows.iter().find(|row| row.id.contains(arg) || row.name.contains(arg)))
+        .or_else(|| {
+            rows.iter()
+                .find(|row| row.id.contains(arg) || row.name.contains(arg))
+        })
 }
 
 /// Recently active sessions, newest first. Files are sorted by mtime BEFORE any
@@ -1840,7 +1851,11 @@ fn telegram_use_reply(text: &str) -> String {
         "Bound to {} ({})\nin {}\nthe next message continues that session",
         session_label(row),
         row.id,
-        if row.dir.is_empty() { "its stored directory" } else { &row.dir }
+        if row.dir.is_empty() {
+            "its stored directory"
+        } else {
+            &row.dir
+        }
     )
 }
 
@@ -1907,11 +1922,7 @@ fn normalize_dir_arg(raw: &str) -> String {
     normalize_dir_arg_with(raw, home.as_deref(), cwd.as_deref())
 }
 
-fn normalize_dir_arg_with(
-    raw: &str,
-    home: Option<&str>,
-    cwd: Option<&std::path::Path>,
-) -> String {
+fn normalize_dir_arg_with(raw: &str, home: Option<&str>, cwd: Option<&std::path::Path>) -> String {
     let trimmed = raw.trim().trim_matches('"').trim();
     let expanded = match (trimmed, home) {
         ("~", Some(home)) => home.to_string(),
@@ -2100,10 +2111,16 @@ mod tests {
         ];
         let text = format_session_list(&rows, Some("session_mouse_1"));
         assert!(text.contains("1. panda · jcode · idle · 3m\n"), "{text}");
-        assert!(text.contains("2. session_mouse_1 · WorkShop1 · - · 42m ←"), "{text}");
+        assert!(
+            text.contains("2. session_mouse_1 · WorkShop1 · - · 42m ←"),
+            "{text}"
+        );
         assert!(text.contains("/use"));
         assert_eq!(resolve_session_arg("1", &rows).unwrap().id, "session_panda");
-        assert_eq!(resolve_session_arg("panda", &rows).unwrap().id, "session_panda");
+        assert_eq!(
+            resolve_session_arg("panda", &rows).unwrap().id,
+            "session_panda"
+        );
         assert_eq!(
             resolve_session_arg("mouse", &rows).unwrap().id,
             "session_mouse_1"
@@ -2235,10 +2252,7 @@ mod tests {
         cfg.telegram_reply_enabled = false;
         let reg = ChannelRegistry::from_config(&cfg);
         assert!(reg.channel_names().iter().any(|n| n == "telegram"));
-        assert!(reg
-            .send_enabled()
-            .iter()
-            .any(|c| c.name() == "telegram"));
+        assert!(reg.send_enabled().iter().any(|c| c.name() == "telegram"));
     }
 
     /// `/stop` must be recognized in every form a phone client produces, and
@@ -2269,7 +2283,10 @@ mod tests {
             "one message worth of report, got {} chars",
             out.chars().count()
         );
-        assert!(out.starts_with("яяя"), "the head is what a reader wants first");
+        assert!(
+            out.starts_with("яяя"),
+            "the head is what a reader wants first"
+        );
         assert!(out.contains("10000 символов всего"), "{out}");
         assert!(out.contains("last-report.md"), "{out}");
     }
@@ -2292,7 +2309,10 @@ mod tests {
 
         let status_reply = telegram_status_text(status, None, None);
         assert!(status_reply.contains("jcode: idle"), "{status_reply}");
-        assert!(status_reply.contains("queue 2 (1 overdue)"), "{status_reply}");
+        assert!(
+            status_reply.contains("queue 2 (1 overdue)"),
+            "{status_reply}"
+        );
         assert!(status_reply.contains("sessions 3"), "{status_reply}");
         assert!(status_reply.contains("nightly audit"), "{status_reply}");
         assert!(
@@ -2322,7 +2342,10 @@ mod tests {
         ]"#;
         let queue_reply = telegram_queue_text(queue);
         assert!(queue_reply.contains("nightly audit"), "{queue_reply}");
-        assert!(queue_reply.contains("! 2026-12-03T01:00:00Z"), "{queue_reply}");
+        assert!(
+            queue_reply.contains("! 2026-12-03T01:00:00Z"),
+            "{queue_reply}"
+        );
         assert!(queue_reply.contains("fallback text"), "{queue_reply}");
     }
 
@@ -2441,7 +2464,9 @@ mod tests {
             "Telegram getUpdates error: Conflict: terminated by other getUpdates request; \
              make sure that only one bot instance is running"
         ));
-        assert!(!duplicate_poller_error("Telegram getUpdates error: timed out"));
+        assert!(!duplicate_poller_error(
+            "Telegram getUpdates error: timed out"
+        ));
         assert!(!duplicate_poller_error("Conflict"));
     }
 
@@ -2629,9 +2654,11 @@ mod tests {
             .await
             .expect("attach a session to occupy");
         let busy_session = load_telegram_session().expect("the occupied session is stored");
-        busy.send_message("Run this shell command: Start-Sleep -Seconds 90 . Then reply slow-done.")
-            .await
-            .expect("start the slow turn");
+        busy.send_message(
+            "Run this shell command: Start-Sleep -Seconds 90 . Then reply slow-done.",
+        )
+        .await
+        .expect("start the slow turn");
 
         // Let the server actually start the turn before competing with it.
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;

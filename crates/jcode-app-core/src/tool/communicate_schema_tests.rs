@@ -183,11 +183,7 @@ fn spawning_actions_cannot_bypass_worker_model_policy() {
                 .is_err()
         );
         // The inherit sentinel requests no route override, so it stays valid.
-        assert!(
-            agents
-                .validate_swarm_model_request(Some("inherit"))
-                .is_ok()
-        );
+        assert!(agents.validate_swarm_model_request(Some("inherit")).is_ok());
         agents.swarm_model_selection = false;
     }
 }

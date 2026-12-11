@@ -168,20 +168,15 @@ mod tests {
 
     #[test]
     fn russian_ctrl_c_normalizes_to_latin_ctrl_c() {
-        let normalized = normalize_key_event(KeyEvent::new(
-            KeyCode::Char('с'),
-            KeyModifiers::CONTROL,
-        ));
+        let normalized =
+            normalize_key_event(KeyEvent::new(KeyCode::Char('с'), KeyModifiers::CONTROL));
         assert_eq!(normalized.code, KeyCode::Char('c'));
         assert!(normalized.modifiers.contains(KeyModifiers::CONTROL));
     }
 
     #[test]
     fn plain_cyrillic_is_left_alone() {
-        let normalized = normalize_key_event(KeyEvent::new(
-            KeyCode::Char('с'),
-            KeyModifiers::NONE,
-        ));
+        let normalized = normalize_key_event(KeyEvent::new(KeyCode::Char('с'), KeyModifiers::NONE));
         assert_eq!(normalized.code, KeyCode::Char('с'));
     }
 }

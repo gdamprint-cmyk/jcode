@@ -921,10 +921,7 @@ fn send_desktop(title: &str, body: &str, urgency: &str) {
                         ));
                     }
                     Err(e) => {
-                        logging::warn(&format!(
-                            "Desktop toast wait failed: {}: {}",
-                            e, log_title
-                        ));
+                        logging::warn(&format!("Desktop toast wait failed: {}: {}", e, log_title));
                     }
                 });
             }
@@ -1074,7 +1071,10 @@ fn format_cycle_body_report(transcript: &AmbientTranscript) -> String {
         transcript.memories_modified, transcript.compactions
     );
     if transcript.pending_permissions > 0 {
-        counts.push_str(&format!(" · ждут ответа {}", transcript.pending_permissions));
+        counts.push_str(&format!(
+            " · ждут ответа {}",
+            transcript.pending_permissions
+        ));
     }
     lines.push(counts);
 
@@ -1100,7 +1100,9 @@ fn report_points(summary: &str, max_points: usize, max_chars: usize) -> Vec<Stri
         }
         let cleaned = line
             .trim_start_matches(['#', '>'])
-            .trim_start_matches(|c: char| c == '-' || c == '*' || c == '.' || c == ')' || c.is_ascii_digit())
+            .trim_start_matches(|c: char| {
+                c == '-' || c == '*' || c == '.' || c == ')' || c.is_ascii_digit()
+            })
             .trim();
         if cleaned.is_empty() {
             continue;

@@ -143,8 +143,9 @@ async fn interrupting_a_coordinator_notifies_workers_without_cancelling_them() {
         .expect("session file");
     }
 
-    let sessions: super::super::SessionAgents =
-        Arc::new(crate::server::session_manager::SessionManager::from_agents(HashMap::new()));
+    let sessions: super::super::SessionAgents = Arc::new(
+        crate::server::session_manager::SessionManager::from_agents(HashMap::new()),
+    );
     let soft_interrupt_queues: super::super::SessionInterruptQueues =
         Arc::new(RwLock::new(HashMap::new()));
 
@@ -170,7 +171,8 @@ async fn interrupting_a_coordinator_notifies_workers_without_cancelling_them() {
     assert!(!stranger_signal.is_set(), "unrelated session untouched");
     let members = swarm_members.read().await;
     assert_eq!(
-        members[&id("worker")].status, "running",
+        members[&id("worker")].status,
+        "running",
         "a notified worker keeps running"
     );
     assert_eq!(members[&id("grandchild")].status, "running");

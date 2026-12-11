@@ -106,8 +106,14 @@ fn a_declared_plan_opens_the_gate() {
 // `RiskContext::from_env` resolves from USERPROFILE on Windows).
 #[test]
 fn read_only_bash_commands_pass_and_destructive_ones_do_not() {
-    assert!(bash_command_allowed_before_plan_declared("git log --oneline -5", None));
-    assert!(bash_command_allowed_before_plan_declared("cargo check -p jcode-todo-policy", None));
+    assert!(bash_command_allowed_before_plan_declared(
+        "git log --oneline -5",
+        None
+    ));
+    assert!(bash_command_allowed_before_plan_declared(
+        "cargo check -p jcode-todo-policy",
+        None
+    ));
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .expect("a home directory is required to test home destruction");
@@ -125,7 +131,10 @@ fn read_only_bash_commands_pass_and_destructive_ones_do_not() {
 #[test]
 fn an_unknown_tool_is_treated_as_work() {
     assert!(is_work_tool("some_future_tool"));
-    assert!(!tool_allowed_before_plan_declared("some_future_tool", false));
+    assert!(!tool_allowed_before_plan_declared(
+        "some_future_tool",
+        false
+    ));
 }
 
 /// A write that only touches the assessment does not declare work items.
@@ -184,8 +193,12 @@ fn the_reminder_allows_the_first_pass_and_asks_for_the_plan() {
 /// prefixed `[auto] ` or is a scheduled-task envelope.
 #[test]
 fn a_synthetic_continuation_is_not_a_new_request() {
-    assert!(is_synthetic_request(TODO_FINAL_RESPONSE_CONTINUATION_MESSAGE));
-    assert!(is_synthetic_request(TODO_INTENT_UNDERSTANDING_CONTINUATION_MESSAGE));
+    assert!(is_synthetic_request(
+        TODO_FINAL_RESPONSE_CONTINUATION_MESSAGE
+    ));
+    assert!(is_synthetic_request(
+        TODO_INTENT_UNDERSTANDING_CONTINUATION_MESSAGE
+    ));
     assert!(is_synthetic_request(TODO_LONG_SESSION_REVIEW_MESSAGE));
     assert!(is_synthetic_request(
         "[Scheduled task]\nA scheduled task for this session is now due."

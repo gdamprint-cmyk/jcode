@@ -197,9 +197,7 @@ pub(crate) fn configure(
         // channel is still live for in-flight calls, but the session is free
         // to be adopted by a new owner.
         anyhow::ensure!(
-            previous.owner == owner
-                || previous.owner.is_empty()
-                || previous.sender.is_none(),
+            previous.owner == owner || previous.owner.is_empty() || previous.sender.is_none(),
             "Session tools are owned by another client"
         );
     }
@@ -713,7 +711,10 @@ mod tests {
 
         crate::tool::sdk::release_connection_for_session(owner, left);
 
-        assert!(config(left).is_some(), "left session keeps its configuration");
+        assert!(
+            config(left).is_some(),
+            "left session keeps its configuration"
+        );
         let left_error = execute(left, "callback", Value::Null)
             .await
             .expect_err("left session's channel must be closed");

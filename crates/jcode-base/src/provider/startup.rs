@@ -429,7 +429,9 @@ impl MultiProvider {
                 Self::resolve_config_provider_selection(hint, crate::config::config())
             }),
             Some(selection::ConfigProviderSelection::NamedProfile(..))
-                | Some(selection::ConfigProviderSelection::OpenAiCompatibleProfile(..))
+                | Some(selection::ConfigProviderSelection::OpenAiCompatibleProfile(
+                    ..
+                ))
         ) {
             return false;
         }

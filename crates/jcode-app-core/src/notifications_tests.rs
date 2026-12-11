@@ -364,7 +364,11 @@ fn report_body_is_short_and_never_carries_the_transcript() {
     assert!(body.contains("ждут ответа 2"), "{body}");
     assert!(body.ends_with("Полный отчёт: /last"), "{body}");
     // A phone screen, not an essay.
-    assert!(body.chars().count() <= 900, "report is {} chars", body.chars().count());
+    assert!(
+        body.chars().count() <= 900,
+        "report is {} chars",
+        body.chars().count()
+    );
     let points: Vec<&str> = body
         .lines()
         .filter(|line| line.starts_with("Fixed") || line.starts_with("Verified"))

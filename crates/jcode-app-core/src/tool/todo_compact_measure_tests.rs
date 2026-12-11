@@ -66,7 +66,11 @@ fn finished_cards_leave_the_model_facing_board() {
     eprintln!("MEASURE_BEFORE_BYTES={}", before.len());
     eprintln!("MEASURE_AFTER_BYTES={}", output.output.len());
     assert_eq!(before.len(), 231_095, "measured full rendering size");
-    assert_eq!(output.output.len(), 118, "measured compacted rendering size");
+    assert_eq!(
+        output.output.len(),
+        118,
+        "measured compacted rendering size"
+    );
     assert!(
         output.output.len() * 10 < before.len(),
         "finished cards must be gone from the board: {} vs {} bytes",

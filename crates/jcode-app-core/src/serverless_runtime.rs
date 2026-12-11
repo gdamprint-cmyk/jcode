@@ -29,6 +29,8 @@ mod exact_route;
 mod native_transport;
 #[path = "serverless_runtime/routing.rs"]
 mod routing;
+#[path = "serverless_runtime/turn_usage.rs"]
+mod turn_usage;
 
 /// Missing optional configuration is normal, invalid Unicode is a configuration error.
 fn optional_env(key: &str) -> Option<String> {
@@ -86,7 +88,13 @@ fn account_verifier_with_storage(
                 let store = jcode_serverless::TenantStore::for_tenant(&root, tenant.clone())?;
                 let limit = me.serverless.map(|allowance| allowance.limit_seconds);
                 tokio::task::spawn_blocking(move || {
-                    jcode_serverless::gateway::set_verified_allowance(&store, limit)
+                    jcode_serverless::gateway::set_verified_account(
+                        &store,
+                        limit,
+                        &me.tier,
+                        me.status.eq_ignore_ascii_case("active"),
+                        me.account_created_at_unix_s,
+                    )
                 })
                 .await??;
             }
@@ -599,7 +607,11 @@ impl Provider for ByokTenantProvider {
             .map(|route| route.model.clone())
             .unwrap_or_else(|| {
                 let (key, fallback) = if self.provider_name == "openai" {
-                    ("JCODE_SERVERLESS_OPENAI_MODEL", "gpt-4o-mini")
+                    // gpt-4o-mini is rejected for ChatGPT (Codex) logins.
+                    (
+                        "JCODE_SERVERLESS_OPENAI_MODEL",
+                        jcode_provider_core::DEFAULT_OPENAI_MODEL,
+                    )
                 } else {
                     ("JCODE_SERVERLESS_ANTHROPIC_MODEL", "claude-sonnet-4-6")
                 };
@@ -792,6 +804,7 @@ impl ByokTenantProvider {
             &self.grant,
         )
         .await
+        .map(|stream| turn_usage::observe(model, stream))
     }
 }
 
@@ -838,6 +851,14 @@ pub fn byok_provider_factory() -> ProviderFactory {
     })
 }
 
+/// Marker recording that a session has had a client execution worker, so its
+/// tools never fall back to the runtime host after a restart.
+fn worker_marker(ctx: &jcode_serverless::TenantContext, session_id: &str) -> Option<PathBuf> {
+    ctx.store
+        .resolve(std::path::Path::new("workers").join(session_id))
+        .ok()
+}
+
 /// Start a `ServerlessGateway` backed by the real `Agent` loop and
 /// reverse-connected `remote_exec` workers.
 pub async fn start_agent_gateway(
@@ -848,13 +869,23 @@ pub async fn start_agent_gateway(
     provider_factory: ProviderFactory,
 ) -> Result<ServerlessGateway> {
     let worker_attach: WorkerAttachHandler =
-        Arc::new(|ctx, session_id, stream, workdir, env_name| {
+        Arc::new(|ctx, session_id, stream, workdir, env_name, client_env| {
             Box::pin(async move {
                 let scoped = scoped_session_id(&ctx.tenant_id, &session_id);
+                // Remember, across runtime restarts, that this session's
+                // workspace lives on a client device.
+                remote_exec::require_session_worker(scoped.clone());
+                if let Some(marker) = worker_marker(&ctx, &session_id)
+                    && let Some(parent) = marker.parent()
+                {
+                    let _ =
+                        std::fs::create_dir_all(parent).and_then(|()| std::fs::write(&marker, b""));
+                }
                 let (read_half, write_half) = stream.into_split();
                 let disconnected = remote_exec::attach_named_session_worker_stream(
                     scoped,
                     env_name,
+                    client_env,
                     read_half,
                     write_half,
                     workdir.map(PathBuf::from),
@@ -871,6 +902,9 @@ pub async fn start_agent_gateway(
         let provider_factory = Arc::clone(&provider_factory);
         Box::pin(async move {
             let scoped = scoped_session_id(&ctx.tenant_id, &session_id);
+            if worker_marker(&ctx, &session_id).is_some_and(|m| m.exists()) {
+                remote_exec::require_session_worker(scoped.clone());
+            }
             let provider = provider_factory(&ctx, &req.provider)?;
             if let Some(route) = req
                 .context
@@ -911,7 +945,7 @@ pub async fn start_agent_gateway(
             }
             let registry = serverless_registry(Arc::clone(&provider)).await;
             let mut session = Session::create(None, Some(format!("serverless:{session_id}")));
-            session.id = scoped;
+            session.id = scoped.clone();
             conversation::restore(&ctx, &session_id, &req, &mut session)?;
             session.model = Some(provider.model());
             session.reasoning_effort = provider.reasoning_effort();
@@ -941,7 +975,21 @@ pub async fn start_agent_gateway(
                 });
             let served = Arc::clone(&provider);
             let mut agent = Agent::new_with_session(provider, registry, session, None);
-            let mut result: TurnResult = conversation::execute(&mut agent).await?;
+            let (result, mut usage) = turn_usage::capture(
+                &req.provider,
+                &served.model(),
+                conversation::execute(&mut agent),
+            )
+            .await;
+            let mut result: TurnResult = result?;
+            (usage.execution_env, usage.execution_env_local) = remote_exec::selected_worker_usage(
+                &scoped,
+                req.context
+                    .as_ref()
+                    .and_then(|c| c.submitting_client_env.as_deref()),
+            )
+            .await;
+            result.usage = Some(usage);
             result.served_account = served.serving_account_key();
             Ok(result)
         })

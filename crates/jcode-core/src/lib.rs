@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 pub mod console;
-pub mod eol;
 pub mod env;
+pub mod eol;
 pub mod fs;
 pub mod id;
 pub mod output_style;

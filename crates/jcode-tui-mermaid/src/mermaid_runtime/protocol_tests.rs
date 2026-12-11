@@ -115,13 +115,7 @@ fn infer_protocol_reports_kitty_inside_herdr() {
     // protocol and let the half-block path draw.
     let expected = (!cfg!(windows)).then_some(ProtocolType::Kitty);
     assert_eq!(
-        infer_protocol_from_env(
-            Some("xterm-ghostty"),
-            Some("herdr"),
-            None,
-            None,
-            Some("1")
-        ),
+        infer_protocol_from_env(Some("xterm-ghostty"), Some("herdr"), None, None, Some("1")),
         expected
     );
     // Without HERDR_ENV the same env must stay unknown on every platform, so

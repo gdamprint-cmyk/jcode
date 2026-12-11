@@ -344,11 +344,9 @@ impl Tool for ScheduleAmbientTool {
         };
 
         let target = match params.session_id.as_deref().map(str::trim) {
-            Some(session_id) if !session_id.is_empty() => {
-                ScheduleTarget::Session {
-                    session_id: session_id.to_string(),
-                }
-            }
+            Some(session_id) if !session_id.is_empty() => ScheduleTarget::Session {
+                session_id: session_id.to_string(),
+            },
             _ => ScheduleTarget::Ambient,
         };
 
@@ -385,13 +383,11 @@ impl Tool for ScheduleAmbientTool {
             "in 30m (default)".to_string()
         };
 
-        Ok(
-            ToolOutput::new(format!(
-                "Scheduled ambient task {} for {}{}",
-                id, when, destination
-            ))
-            .with_title(format!("scheduled: {}", params.context)),
-        )
+        Ok(ToolOutput::new(format!(
+            "Scheduled ambient task {} for {}{}",
+            id, when, destination
+        ))
+        .with_title(format!("scheduled: {}", params.context)))
     }
 }
 

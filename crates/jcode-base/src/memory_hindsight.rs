@@ -1200,10 +1200,8 @@ impl BankEvent {
 /// carries no `+` at all, and the percent-encoding makes the value safe for
 /// any query parser.
 fn recent_memories_url(config: &HindsightConfig, since: DateTime<Utc>, limit: usize) -> String {
-    let start = urlencoding::encode(
-        &since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    )
-    .into_owned();
+    let start = urlencoding::encode(&since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .into_owned();
     format!(
         "{}/v1/default/banks/{}/memories/list?time_field=created_at&start_date={}&limit={}",
         config.base_url,
@@ -1366,10 +1364,7 @@ struct ReflectResponse {
 ///   object listing the memories, mental models, and directives the agent
 ///   actually used"; `structured_output_error` - "Why the structured view
 ///   could not be produced ... Treat its presence as retryable").
-pub fn assess_reopen(
-    config: &HindsightConfig,
-    query: &str,
-) -> Result<ReopenAssessment> {
+pub fn assess_reopen(config: &HindsightConfig, query: &str) -> Result<ReopenAssessment> {
     let url = format!(
         "{}/v1/default/banks/{}/reflect",
         config.base_url, config.bank
@@ -1541,8 +1536,14 @@ mod tests {
                 "every fact line must carry a date stamp, got: {line}"
             );
         }
-        assert!(block.contains("[2026-11-11]"), "the dated fact keeps its date");
-        assert!(block.contains("[undated]"), "the undated fact is marked honestly");
+        assert!(
+            block.contains("[2026-11-11]"),
+            "the dated fact keeps its date"
+        );
+        assert!(
+            block.contains("[undated]"),
+            "the undated fact is marked honestly"
+        );
     }
 
     #[test]
@@ -2126,7 +2127,10 @@ Third sentence about a different subject entirely. ";
     /// 40.3% of all delivered model slots.
     #[test]
     fn the_topic_surface_is_the_name_and_id_not_the_generation_prompt() {
-        let topic = format!("{} {}", "User profile and working preferences", "user-profile");
+        let topic = format!(
+            "{} {}",
+            "User profile and working preferences", "user-profile"
+        );
         let topic_tokens = query_tokens(&topic);
         assert!(
             topic_tokens.contains("profile") && topic_tokens.contains("preferences"),

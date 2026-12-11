@@ -186,9 +186,8 @@ pub(crate) fn render_tool_message(
     };
     let row_width = block_width.saturating_sub(1);
     let display_name = tools_ui::resolve_row_display_name(tc);
-    let local_time = tools_ui::show_tool_call_local_time().then(|| {
-        DisplayMessage::tool_start_local_label(&msg.content, chrono::Local::now())
-    });
+    let local_time = tools_ui::show_tool_call_local_time()
+        .then(|| DisplayMessage::tool_start_local_label(&msg.content, chrono::Local::now()));
     let local_time_prefix = local_time
         .as_ref()
         .map(|time| format!("{} ", time))
@@ -259,16 +258,20 @@ pub(crate) fn render_tool_message(
         summary
     };
 
-    let mut tool_line = vec![
-        Span::styled(format!("  {} ", icon), Style::default().fg(icon_color)),
-    ];
+    let mut tool_line = vec![Span::styled(
+        format!("  {} ", icon),
+        Style::default().fg(icon_color),
+    )];
     if let Some(time) = local_time.as_ref() {
         tool_line.push(Span::styled(
             format!("{} ", time),
             Style::default().fg(dim_color()),
         ));
     }
-    tool_line.push(Span::styled(display_name, Style::default().fg(tool_color())));
+    tool_line.push(Span::styled(
+        display_name,
+        Style::default().fg(tool_color()),
+    ));
     if let Some(intent) = intent {
         tool_line.push(Span::styled(" · ", Style::default().fg(dim_color())));
         tool_line.push(Span::styled(

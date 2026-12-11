@@ -49,6 +49,7 @@ impl Drop for Home {
 fn subscribe(target: &str) -> Request {
     Request::Subscribe {
         system_prompt: None,
+        tool_allowlist: None,
         supports_pdf_panels: false,
         supports_user_response: false,
         supports_server_failover: false,
@@ -290,9 +291,10 @@ async fn target_subscribe_reattaches_unpersisted_empty_session_after_server_relo
     let _lock = crate::storage::lock_test_env();
     let _home = Home::new();
 
+    let root = abs_root("jcode-desktop");
     let mut agent = Agent::new(Arc::new(NoRequests), Registry::empty());
     let session_id = agent.session_id().to_string();
-    agent.set_working_dir("/workspace/jcode-desktop");
+    agent.set_working_dir(&root);
     assert!(!crate::session::session_exists(&session_id));
 
     let pre_reload_sessions = Arc::new(crate::server::session_manager::SessionManager::new());
@@ -323,17 +325,14 @@ async fn target_subscribe_reattaches_unpersisted_empty_session_after_server_relo
     )
     .await
     .expect("reattaching empty session after reload must succeed");
-    assert_eq!(
-        initial_subscribe_working_dir(&request).unwrap(),
-        "/workspace/jcode-desktop"
-    );
+    assert_eq!(initial_subscribe_working_dir(&request).unwrap(), root);
 
     let mut restored = Agent::new(Arc::new(NoRequests), Registry::empty());
     let previous_status = restored
-        .restore_session_deferring_save(&session_id, Some("/workspace/jcode-desktop"))
+        .restore_session_deferring_save(&session_id, Some(&root))
         .expect("restore from reload handoff");
     assert_eq!(restored.session_id(), session_id);
-    assert_eq!(restored.working_dir(), Some("/workspace/jcode-desktop"));
+    assert_eq!(restored.working_dir(), Some(root.as_str()));
     assert!(
         !super::super::client_session::restored_session_was_interrupted(
             &session_id,

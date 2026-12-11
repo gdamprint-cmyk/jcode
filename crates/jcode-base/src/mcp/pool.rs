@@ -88,7 +88,11 @@ impl PoolKey {
     }
 
     /// The key a server resolves to for a given session directory.
-    fn for_dir(name: &str, config: &McpServerConfig, project_dir: Option<&std::path::Path>) -> Self {
+    fn for_dir(
+        name: &str,
+        config: &McpServerConfig,
+        project_dir: Option<&std::path::Path>,
+    ) -> Self {
         if config.per_project {
             Self {
                 name: name.to_string(),
@@ -365,7 +369,10 @@ impl SharedMcpPool {
     ) -> Option<McpHandle> {
         let key = PoolKey::for_dir(name, config, project_dir);
         let handles = self.handles.read().await;
-        handles.get(&key).filter(|handle| !handle.is_closed()).cloned()
+        handles
+            .get(&key)
+            .filter(|handle| !handle.is_closed())
+            .cloned()
     }
 
     /// Get all available tools from all connected servers
@@ -461,12 +468,7 @@ impl SharedMcpPool {
         ConnectAttempt::Leader(notify)
     }
 
-    async fn finish_connect(
-        &self,
-        key: &PoolKey,
-        notify: Arc<Notify>,
-        result: Result<McpClient>,
-    ) {
+    async fn finish_connect(&self, key: &PoolKey, notify: Arc<Notify>, result: Result<McpClient>) {
         match result {
             Ok(client) => {
                 let handle = client.handle();
@@ -562,8 +564,8 @@ impl SharedMcpPool {
                 // it resolves that project (a git repo, a language-server
                 // index) instead of the daemon's working directory.
                 let working_dir = key.project_dir.as_deref();
-                let result = McpClient::connect_in_dir(key.name.clone(), &config, working_dir)
-                    .await;
+                let result =
+                    McpClient::connect_in_dir(key.name.clone(), &config, working_dir).await;
                 let outcome = match &result {
                     Ok(_) => Ok(true),
                     Err(error) => Err(format!("{:#}", error)),

@@ -210,9 +210,7 @@ pub const FOCUS_REPORTING_ENABLED: bool = true;
 /// Write the focus-reporting mode for this platform.
 ///
 /// The enable form is `CSI ?1004h` and the reset form is `CSI ?1004l`.
-pub fn write_focus_reporting_mode_to(
-    writer: &mut impl std::io::Write,
-) -> std::io::Result<()> {
+pub fn write_focus_reporting_mode_to(writer: &mut impl std::io::Write) -> std::io::Result<()> {
     write_focus_reporting_mode_to_with(writer, FOCUS_REPORTING_ENABLED)
 }
 
@@ -1037,6 +1035,10 @@ pub trait TuiState {
     }
     /// Live build telemetry displayed below the pinned todo band.
     fn justrust_status(&self) -> Option<&justrust_status::StatusRow> {
+        None
+    }
+    /// Lane bottleneck summary shown at the top of the pinned todo band.
+    fn plan_balance_row(&self) -> Option<&str> {
         None
     }
     /// Synchronous wait-to-think/edit warning displayed below the pinned todo band when high.

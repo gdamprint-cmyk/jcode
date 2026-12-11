@@ -45,13 +45,12 @@ use cache::{cache_graph, cached_graph};
 pub(crate) use pending::set_pending_memory_for_project_with_selection;
 pub use pending::{
     PendingMemory, append_pending_memory_external, clear_all_injected_memories,
-    clear_all_pending_memory, clear_injected_memories, clear_pending_memory,
-    clear_pending_payload, has_any_pending_memory, has_pending_memory, is_memory_injected,
-    is_memory_injected_any, mark_memories_injected, mark_memories_known, note_tool_calls,
-    reset_tool_calls_since_refresh, set_pending_memory, set_pending_memory_external,
-    set_pending_memory_for_project, set_pending_memory_with_ids,
-    set_pending_memory_with_ids_and_display, sync_injected_memories, take_pending_memory,
-    take_pending_memory_for_project, tool_calls_since_refresh,
+    clear_all_pending_memory, clear_injected_memories, clear_pending_memory, clear_pending_payload,
+    has_any_pending_memory, has_pending_memory, is_memory_injected, is_memory_injected_any,
+    mark_memories_injected, mark_memories_known, note_tool_calls, reset_tool_calls_since_refresh,
+    set_pending_memory, set_pending_memory_external, set_pending_memory_for_project,
+    set_pending_memory_with_ids, set_pending_memory_with_ids_and_display, sync_injected_memories,
+    take_pending_memory, take_pending_memory_for_project, tool_calls_since_refresh,
 };
 #[cfg(test)]
 use pending::{backdate_injected_memory_for_test, insert_pending_memory_for_test};
@@ -979,9 +978,7 @@ impl MemoryManager {
         _transcript: &str,
         _session_id: &str,
     ) -> Result<Vec<String>> {
-        crate::logging::info(
-            "Memory transcript extraction skipped: retention is Hindsight-owned",
-        );
+        crate::logging::info("Memory transcript extraction skipped: retention is Hindsight-owned");
         Ok(Vec::new())
     }
 
@@ -995,7 +992,8 @@ impl MemoryManager {
         context: &str,
         max_candidates: usize,
     ) -> Result<Vec<MemoryEntry>> {
-        Ok(self.search_scoped(context, MemoryScope::All)?
+        Ok(self
+            .search_scoped(context, MemoryScope::All)?
             .into_iter()
             .take(max_candidates)
             .collect())

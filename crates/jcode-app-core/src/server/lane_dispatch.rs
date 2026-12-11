@@ -316,7 +316,11 @@ fn capacity_recovery_candidates(
         // Only this coordinator's own workers: a sibling coordinator's agents
         // are not ours to retire.
         .filter(|member| member.report_back_to_session_id.as_deref() == Some(session_id))
-        .filter(|member| !exclude.iter().any(|assigned| assigned == &member.session_id))
+        .filter(|member| {
+            !exclude
+                .iter()
+                .any(|assigned| assigned == &member.session_id)
+        })
         .map(|member| member.session_id.clone())
         .collect();
     ids.sort();

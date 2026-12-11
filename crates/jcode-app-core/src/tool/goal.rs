@@ -485,10 +485,8 @@ impl Tool for InitiativeTool {
                 if !notify {
                     output.push_str("\nNothing here needs the owner's attention right now.");
                 }
-                Ok(ToolOutput::new(output).with_title(format!(
-                    "{} goal(s) assessed",
-                    outcomes.len()
-                )))
+                Ok(ToolOutput::new(output)
+                    .with_title(format!("{} goal(s) assessed", outcomes.len())))
             }
             other => anyhow::bail!("unknown goal action: {}", other),
         }

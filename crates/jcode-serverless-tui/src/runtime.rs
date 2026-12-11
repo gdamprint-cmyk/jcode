@@ -25,6 +25,14 @@ pub(super) fn run() -> Result<()> {
         None => load_admin_token()?,
     };
 
+    if args.iter().any(|a| a == "--logs") {
+        return print_logs(
+            &gateway_url,
+            admin_token.as_deref(),
+            args.iter().any(|a| a == "--follow" || a == "-f"),
+        );
+    }
+
     let (snapshot, last_error) = if demo {
         (Some(demo_snapshot()), None)
     } else {
@@ -35,6 +43,7 @@ pub(super) fn run() -> Result<()> {
     };
 
     let state = DashboardState {
+        notice: None,
         gateway_url: gateway_url.clone(),
         demo,
         snapshot,
@@ -73,6 +82,7 @@ pub(super) fn run() -> Result<()> {
     let shared = Arc::new(Mutex::new(state));
     if !demo {
         billing::start(Arc::clone(&shared));
+        history::start(gateway_url.clone(), admin_token.clone());
     }
     let (refresh_tx, refresh_rx) = std::sync::mpsc::channel::<()>();
 
@@ -140,9 +150,49 @@ pub(super) fn run() -> Result<()> {
         if event::poll(Duration::from_millis(150))?
             && let Event::Key(k) = event::read()?
             && k.kind == KeyEventKind::Press
-            && !view.on_key(k.code, k.modifiers, &mut do_refresh)
         {
-            break;
+            dashboard_lock(&shared).notice = None;
+            if k.code == KeyCode::Enter
+                && view.focus == Panel::Workers
+                && matches!(view.tabs[Panel::Workers as usize], 0 | 4 | 5)
+            {
+                let target = snap.snapshot.as_ref().and_then(|s| {
+                    session_columns::selected_session(s, view.cursor[Panel::Workers as usize])
+                        .map(|(t, id)| (tenant_email(s, &t).to_owned(), t, id))
+                });
+                if let Some((email, tenant, session)) = target {
+                    let result =
+                        transcript::fetch(&gateway_url, admin_token.as_deref(), &tenant, &session)
+                            .and_then(|saved| {
+                                let mut file = transcript::to_session(
+                                    &saved,
+                                    &session,
+                                    &format!("{email} · {session}"),
+                                )?;
+                                if let Some(s) = snap.snapshot.as_ref() {
+                                    transcript::apply_live_metadata(
+                                        &mut file, s, &tenant, &session,
+                                    );
+                                }
+                                Ok(file)
+                            })
+                            .and_then(|file| {
+                                terminal_mode.restore()?;
+                                let shown = transcript::replay(&file, &session);
+                                enable_raw_mode()?;
+                                terminal_mode.0 = true;
+                                execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+                                terminal.clear()?;
+                                shown
+                            });
+                    if let Err(error) = result {
+                        dashboard_lock(&shared).notice =
+                            Some(format!("View session {session}: {error:#}"));
+                    }
+                }
+            } else if !view.on_key(k.code, k.modifiers, &mut do_refresh) {
+                break;
+            }
         }
         if do_refresh {
             refresh_tx.send(()).context("dashboard poller stopped")?;
@@ -204,6 +254,7 @@ mod tests {
     #[test]
     fn a_poisoned_dashboard_lock_keeps_the_last_snapshot_available() {
         let shared = Mutex::new(DashboardState {
+            notice: None,
             gateway_url: "http://unused".into(),
             demo: true,
             snapshot: Some(demo_snapshot()),
@@ -232,4 +283,32 @@ fn parse_dump_size(size: &str) -> Result<(u16, u16)> {
         "--dump dimensions must be positive"
     );
     Ok(size)
+}
+
+/// `--logs [--follow]`: print the gateway's operator log via the admin API.
+fn print_logs(gateway_url: &str, admin_token: Option<&str>, follow: bool) -> Result<()> {
+    let mut after = 0;
+    loop {
+        let body = admin_get(
+            gateway_url,
+            admin_token,
+            &format!("/v1/admin/logs?after={after}&limit=2000"),
+            10,
+        )?;
+        for l in serde_json::from_slice::<Vec<jcode_serverless::gateway::oplog::LogLine>>(&body)? {
+            let at = chrono::DateTime::from_timestamp(l.at_unix_s as i64, 0)
+                .map(|t| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%m-%d %H:%M:%S")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            println!("{at}  {}", l.line);
+            after = l.seq;
+        }
+        if !follow {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }

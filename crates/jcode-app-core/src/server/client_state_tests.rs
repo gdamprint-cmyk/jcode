@@ -865,12 +865,9 @@ async fn assert_history_service_tier_and_pdf_capability(
             .await
             .expect("history must not reacquire the racing turn's lock")
             .expect("write live history");
-        let turn_guard = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            &mut turn,
-        )
-        .await
-        .expect("racing turn must acquire the agent released after the snapshot");
+        let turn_guard = tokio::time::timeout(std::time::Duration::from_secs(2), &mut turn)
+            .await
+            .expect("racing turn must acquire the agent released after the snapshot");
         drop(turn_guard);
     } else {
         tokio::time::timeout(

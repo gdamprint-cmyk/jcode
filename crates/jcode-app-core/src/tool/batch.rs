@@ -329,8 +329,8 @@ impl Tool for BatchTool {
             let (tool_name, mut parameters) = tc.resolved_parameters();
             // Display and dispatch the canonical name (e.g. `functions.bash`
             // -> `bash`) while keeping SDK custom tool names intact.
-            let tool_name = Registry::resolve_tool_name_for_session(&ctx.session_id, &tool_name)
-                .to_string();
+            let tool_name =
+                Registry::resolve_tool_name_for_session(&ctx.session_id, &tool_name).to_string();
             // A quoted number is a caller mistake, not a reason to fail the
             // sub-call: the target tool's own schema says what it wanted.
             coerce_against_tool_schema(&registry, &tool_name, &mut parameters).await;

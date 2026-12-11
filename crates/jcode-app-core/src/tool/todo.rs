@@ -1247,8 +1247,7 @@ fn build_todo_output(
     let finished = todos
         .iter()
         .filter(|todo| {
-            todo.status == "completed"
-                || crate::todo::todo_status_is_cancelled(&todo.status)
+            todo.status == "completed" || crate::todo::todo_status_is_cancelled(&todo.status)
         })
         .count();
     let mut text = serde_json::to_string_pretty(&public_todos_compact(&todos)?)?;
@@ -1631,6 +1630,9 @@ impl Tool for TodoTool {
                 let (observations, mut nudges) =
                     record_reframe_observations(&plan, &goals, &todos, &previous);
                 nudges.extend(ignored_goals);
+                nudges.extend(crate::todo::throughput::imbalance_nudge_on_write(
+                    &previous, &todos,
+                ));
                 for observation in &observations {
                     let kind = match observation.kind {
                         GateObservationKind::IntentUnderstanding => {

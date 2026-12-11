@@ -150,7 +150,9 @@ const IMAGE_BASE64_BYTE_TARGET: usize = 9 * 1024 * 1024;
 /// Serialized size of a single content block, matching how the request body is
 /// measured. Used to price an image against the text marker replacing it.
 fn message_block_chars(block: &ContentBlock) -> usize {
-    serde_json::to_vec(block).map(|bytes| bytes.len()).unwrap_or(0)
+    serde_json::to_vec(block)
+        .map(|bytes| bytes.len())
+        .unwrap_or(0)
 }
 
 /// Text marker left where an inline image was dropped.

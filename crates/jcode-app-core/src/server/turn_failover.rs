@@ -213,16 +213,17 @@ pub(super) async fn process_reserved_message_with_server_failover(
     {
         crate::logging::warn(&format!("Could not rearm SSH loop on user turn: {error}"));
     }
-    let result = super::client_lifecycle::process_reserved_message_streaming_mpsc_with_display_role(
-        &mut guard,
-        lease,
-        content,
-        images,
-        system_reminder,
-        event_tx.clone(),
-        display_role,
-    )
-    .await;
+    let result =
+        super::client_lifecycle::process_reserved_message_streaming_mpsc_with_display_role(
+            &mut guard,
+            lease,
+            content,
+            images,
+            system_reminder,
+            event_tx.clone(),
+            display_role,
+        )
+        .await;
     if !enabled && result.is_err() {
         return result;
     }

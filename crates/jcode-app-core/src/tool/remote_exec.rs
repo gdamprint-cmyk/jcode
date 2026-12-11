@@ -77,6 +77,32 @@ const BACKGROUND_COMMAND_TIMEOUT_MS: u64 = 600_000;
 /// Set in the worker process so it executes locally instead of re-routing.
 static WORKER_MODE: AtomicBool = AtomicBool::new(false);
 
+/// Sessions whose workspace lives on a client device. Their routed tools must
+/// never fall back to running on the runtime host, even while the device's
+/// worker is disconnected (for example right after a runtime restart, when the
+/// in-memory worker registry is empty).
+static REQUIRED_WORKERS: std::sync::LazyLock<StdMutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(std::collections::HashSet::new()));
+
+/// How long a routed call waits for a required worker to reconnect before
+/// failing with guidance instead of running on the wrong machine.
+const REQUIRED_WORKER_RECONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Mark `session_id` as backed by a client-side execution worker.
+pub fn require_session_worker(session_id: impl Into<String>) {
+    REQUIRED_WORKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_id.into());
+}
+
+fn worker_required(session_id: &str) -> bool {
+    REQUIRED_WORKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(session_id)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Frame {
@@ -190,7 +216,8 @@ pub async fn attach_session_worker_stream<R, W>(
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let _disconnected =
-        attach_named_session_worker_stream(session_id, None, reader, writer, working_dir).await;
+        attach_named_session_worker_stream(session_id, None, None, reader, writer, working_dir)
+            .await;
 }
 
 /// Like [`attach_session_worker_stream`], but registers the stream as the
@@ -201,6 +228,7 @@ pub async fn attach_session_worker_stream<R, W>(
 pub async fn attach_named_session_worker_stream<R, W>(
     session_id: impl Into<String>,
     env_name: Option<String>,
+    client_env: Option<String>,
     reader: R,
     writer: W,
     working_dir: Option<PathBuf>,
@@ -210,11 +238,13 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let session_id = session_id.into();
-    let name = env_name
+    let announced = env_name
         .map(|n| sanitize_env_name(&n))
-        .filter(|n| !n.is_empty())
+        .filter(|n| !n.is_empty());
+    let name = announced
+        .clone()
         .unwrap_or_else(|| DEFAULT_ENV_NAME.to_string());
-    let (client, disconnected) = spawn_client_io(reader, writer, None);
+    let (client, disconnected) = spawn_client_io(reader, writer, None, announced, client_env);
     let config = SessionWorkerConfig {
         command: String::new(),
         working_dir,
@@ -455,6 +485,14 @@ fn session_worker_config(session_id: &str) -> Option<SessionWorkerConfig> {
     {
         return Some(cfg);
     }
+    if worker_required(session_id) {
+        // Routed, but with no command: `client_for` waits for the device to
+        // reattach instead of executing on the runtime host.
+        return Some(SessionWorkerConfig {
+            command: String::new(),
+            working_dir: None,
+        });
+    }
     worker_command().map(|command| SessionWorkerConfig {
         command,
         working_dir: jcode_env::var_os(WORKDIR_ENV).map(PathBuf::from),
@@ -477,6 +515,8 @@ type PendingEnv = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<WorkerEnvInfo
 type PendingHook = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<RemoteHookOutcome>>>>>;
 
 struct Client {
+    announced_name: Option<String>,
+    client_env: Option<String>,
     frames: mpsc::UnboundedSender<Frame>,
     alive: Arc<AtomicBool>,
     pending: Pending,
@@ -514,6 +554,8 @@ fn spawn_client_io<R, W>(
     reader: R,
     mut writer: W,
     child: Option<tokio::process::Child>,
+    announced_name: Option<String>,
+    client_env: Option<String>,
 ) -> (Arc<Client>, tokio::sync::oneshot::Receiver<()>)
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -638,6 +680,8 @@ where
 
     (
         Arc::new(Client {
+            announced_name,
+            client_env,
             frames,
             alive,
             pending,
@@ -648,7 +692,44 @@ where
     )
 }
 
+/// Observe the live dedicated client in the dispatch pool, without starting a
+/// worker or turning an anonymous slot's display label into a machine name.
+pub(crate) async fn selected_worker_usage(
+    session_id: &str,
+    submitting_env: Option<&str>,
+) -> (Option<String>, Option<bool>) {
+    let pool = CLIENTS.lock().await;
+    let Some(client) = pool
+        .get(session_id)
+        .filter(|c| c.alive.load(Ordering::Relaxed) && !c.frames.is_closed())
+    else {
+        return (None, None);
+    };
+    let local = submitting_env
+        .filter(|id| !id.is_empty())
+        .zip(client.client_env.as_deref().filter(|id| !id.is_empty()))
+        .map(|(origin, selected)| origin == selected);
+    (client.announced_name.clone(), local)
+}
+
 async fn client_for(session_id: &str) -> Result<(Arc<Client>, Option<PathBuf>)> {
+    match client_for_once(session_id).await {
+        Err(error) if worker_required(session_id) => {
+            // The device is offline. Wait (no tokens) for it to reattach,
+            // then retry once; never run on the runtime host instead.
+            match wait_for_env(session_id, None, REQUIRED_WORKER_RECONNECT_WAIT).await {
+                EnvWaitOutcome::Online(_) => client_for_once(session_id).await,
+                EnvWaitOutcome::TimedOut => Err(error.context(format!(
+                    "the execution environment for this session is offline, so the call was not run. \
+                     Use the `env` tool with action=wait to block until it reconnects."
+                ))),
+            }
+        }
+        other => other,
+    }
+}
+
+async fn client_for_once(session_id: &str) -> Result<(Arc<Client>, Option<PathBuf>)> {
     let has_dedicated = SESSION_WORKERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -685,7 +766,7 @@ async fn client_for(session_id: &str) -> Result<(Arc<Client>, Option<PathBuf>)> 
         .with_context(|| format!("could not start execution worker `{command}`"))?;
     let stdin = child.stdin.take().context("worker has no stdin")?;
     let stdout = child.stdout.take().context("worker has no stdout")?;
-    let (client, _) = spawn_client_io(stdout, stdin, Some(child));
+    let (client, _) = spawn_client_io(stdout, stdin, Some(child), None, None);
     pool.insert(pool_key, Arc::clone(&client));
     Ok((client, config.working_dir))
 }

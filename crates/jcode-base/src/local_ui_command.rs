@@ -52,7 +52,8 @@ Pass `-m/--model <name>` to choose the model instead.";
 const SESSION_WINDOWS: &str = "manages live sessions and windows in the interactive UI, which this \
 mode cannot show.";
 
-const TERMINAL_VIEW: &str = "drives the interactive terminal view, which this mode has no view for.";
+const TERMINAL_VIEW: &str =
+    "drives the interactive terminal view, which this mode has no view for.";
 
 const SCREENSHOT: &str = "triggers a screen capture that an external watcher performs on the \
 running interactive UI. Use it in the TUI with `/screenshot-mode` enabled, or capture the desktop \

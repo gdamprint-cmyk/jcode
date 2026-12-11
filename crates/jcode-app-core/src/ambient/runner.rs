@@ -538,9 +538,7 @@ impl AmbientRunnerHandle {
                 child.route_api_method = parent.route_api_method.clone();
                 child.model = parent
                     .effective_agent_model("ambient", crate::config::Config::load().ambient.model)
-                    .filter(|model| {
-                        !crate::config::AgentsConfig::is_swarm_inherit_sentinel(model)
-                    })
+                    .filter(|model| !crate::config::AgentsConfig::is_swarm_inherit_sentinel(model))
                     .or_else(|| parent.model.clone());
                 child.agent_model_overrides = parent.agent_model_overrides.clone();
                 child.subagent_model = parent.subagent_model.clone();
@@ -1227,10 +1225,8 @@ impl AmbientRunnerHandle {
             Some(error) => format!(
                 "Cycle failed before end_ambient_cycle (forced end after 2 attempts). Last provider error: {error}"
             ),
-            None => {
-                "Cycle ended without calling end_ambient_cycle (forced end after 2 attempts)"
-                    .to_string()
-            }
+            None => "Cycle ended without calling end_ambient_cycle (forced end after 2 attempts)"
+                .to_string(),
         };
         let forced = AmbientCycleResult {
             summary,
@@ -1352,12 +1348,11 @@ impl AmbientRunnerHandle {
             // The TUI never reported itself: the terminal opened, but
             // `jcode ambient run-visible` failed to launch. Fall back to
             // headless instead of blocking the whole cycle budget.
-            if std::time::Instant::now() >= start_grace && VisibleCycleContext::read_start().is_none()
+            if std::time::Instant::now() >= start_grace
+                && VisibleCycleContext::read_start().is_none()
             {
                 VisibleCycleContext::clear_start();
-                logging::warn(
-                    "Ambient visible: the TUI never started; falling back to headless",
-                );
+                logging::warn("Ambient visible: the TUI never started; falling back to headless");
                 return Ok(VisibleCycleOutcome::FallBackHeadless);
             }
 

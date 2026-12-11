@@ -383,37 +383,37 @@ impl MemoryAgent {
         // the injection, dedup and TTL machinery below is unchanged.
         if crate::memory_hindsight::provider_enabled() {
             // The trigger half of "reopen a good idea at the right time" runs on its
-    // OWN payload, and it is INDEPENDENT of the recall: a session that recalls
-    // no facts may still have a deferred goal whose condition just became
-    // true.
-    //
-    // MEASURED 2026-11-11 on the source: the notice used to be published
-    // INSIDE the `Ok(recall)` arm, so a session whose recall failed, whose
-    // recall config was invalid, or whose recall was skipped by the
-    // repeat-suppression guard received NO reopen notice at all. The
-    // comment claimed the opposite, and the truth was the reverse: the
-    // session that recalls LEAST was the one that lost the notice. The
-    // trigger reads the goal store and the bank, not the recall result, so
-    // it must not be gated on it.
-    //
-    // It is published AFTER the recall, because the recall publishes with a
-    // REPLACING setter: a notice published first would be displaced by the
-    // recall block. The notice itself publishes with the MERGING setter, so
-    // it lands ON TOP of the recall facts instead of replacing them.
-    //
-    // reference: crates/jcode-base/src/memory/pending.rs
-    //   (`append_pending_memory_external` - the merging publisher).
-    // reference: https://hindsight.vectorize.io/0.10/developer/api/reflect
-    //   (the upstream contract behind the notice: the trigger asks `reflect`
-    //   for a decision about a changed entity, and the decision - not the
-    //   recall - is what makes a deferred goal worth reopening).
-    // reference: C:/Users/WorkShop1/Documents/Codex/2026-11-08/new-chat/outputs/jcode-hindsight-implementation.md
-    //   ("When a trusted source reports a relevant change, resolve the
-    //   product or capability to its entity. Retrieve affected open goals,
-    //   candidate evidence about the change, the original constraint and any
-    //   later cancellation.").
+            // OWN payload, and it is INDEPENDENT of the recall: a session that recalls
+            // no facts may still have a deferred goal whose condition just became
+            // true.
+            //
+            // MEASURED 2026-11-11 on the source: the notice used to be published
+            // INSIDE the `Ok(recall)` arm, so a session whose recall failed, whose
+            // recall config was invalid, or whose recall was skipped by the
+            // repeat-suppression guard received NO reopen notice at all. The
+            // comment claimed the opposite, and the truth was the reverse: the
+            // session that recalls LEAST was the one that lost the notice. The
+            // trigger reads the goal store and the bank, not the recall result, so
+            // it must not be gated on it.
+            //
+            // It is published AFTER the recall, because the recall publishes with a
+            // REPLACING setter: a notice published first would be displaced by the
+            // recall block. The notice itself publishes with the MERGING setter, so
+            // it lands ON TOP of the recall facts instead of replacing them.
+            //
+            // reference: crates/jcode-base/src/memory/pending.rs
+            //   (`append_pending_memory_external` - the merging publisher).
+            // reference: https://hindsight.vectorize.io/0.10/developer/api/reflect
+            //   (the upstream contract behind the notice: the trigger asks `reflect`
+            //   for a decision about a changed entity, and the decision - not the
+            //   recall - is what makes a deferred goal worth reopening).
+            // reference: C:/Users/WorkShop1/Documents/Codex/2026-11-08/new-chat/outputs/jcode-hindsight-implementation.md
+            //   ("When a trusted source reports a relevant change, resolve the
+            //   product or capability to its entity. Retrieve affected open goals,
+            //   candidate evidence about the change, the original constraint and any
+            //   later cancellation.").
 
-    let recall = match crate::memory_hindsight::recall_configured() {
+            let recall = match crate::memory_hindsight::recall_configured() {
                 Ok(config) => crate::memory_hindsight::recall(&config, query.as_str()),
                 Err(error) => {
                     crate::memory_log::log_pending_discarded(
@@ -444,10 +444,7 @@ impl MemoryAgent {
                     // with a Hindsight fact id.
                     let selected_models = recall.models.len();
                     recall.models.retain(|model| {
-                        !memory::is_memory_injected(
-                            session_id,
-                            &format!("model:{}", model.id),
-                        )
+                        !memory::is_memory_injected(session_id, &format!("model:{}", model.id))
                     });
                     let suppressed_models = selected_models - recall.models.len();
                     if suppressed_models > 0 {

@@ -32,10 +32,8 @@ fn reconnect_preserves_peeked_context_after_file_is_consumed() {
 
 #[test]
 fn permission_denied_names_the_privilege_mismatch_not_a_missing_server() {
-    let error = anyhow::Error::new(std::io::Error::from(
-        std::io::ErrorKind::PermissionDenied,
-    ))
-    .context("connect to socket");
+    let error = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        .context("connect to socket");
     let message = connect_failure_message(&error);
     assert!(message.contains("Access denied"), "{message}");
     assert!(message.contains("higher privileges"), "{message}");
@@ -44,9 +42,7 @@ fn permission_denied_names_the_privilege_mismatch_not_a_missing_server() {
 
 #[test]
 fn other_connect_errors_keep_the_server_not_running_hint() {
-    let error = anyhow::Error::new(std::io::Error::from(
-        std::io::ErrorKind::ConnectionRefused,
-    ));
+    let error = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
     let message = connect_failure_message(&error);
     assert!(message.contains("Is `jcode serve` running?"), "{message}");
     assert!(!message.contains("Access denied"), "{message}");

@@ -1,4 +1,4 @@
-﻿// reference: https://socket.io/docs/v4/connection-state-recovery
+// reference: https://socket.io/docs/v4/connection-state-recovery
 //! A reconnecting client must reattach to its session, not mint a new one.
 //!
 //! MEASURED 2026-11-17: a client whose `SessionId` frame was never dispatched
@@ -13,8 +13,8 @@
 //! given the session id on the second Subscribe, exactly like the failing
 //! client.
 
-use super::*;
 use super::tests::IsolatedReloadRecoveryEnv;
+use super::*;
 use crate::message::{Message, ToolDefinition};
 use crate::provider::EventStream;
 use crate::server::client_instance_sessions::ClientInstanceSessions;
@@ -58,7 +58,8 @@ struct ReconnectHarness {
     swarm_coordinators: Arc<RwLock<HashMap<String, String>>>,
     file_touch: FileTouchService,
     channel_subscriptions: Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>,
-    channel_subscriptions_by_session: Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>,
+    channel_subscriptions_by_session:
+        Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>,
     client_debug_state: Arc<RwLock<ClientDebugState>>,
     debug_response_tx: broadcast::Sender<(u64, String)>,
     event_history: Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
@@ -103,7 +104,12 @@ impl ReconnectHarness {
         }
     }
 
-    fn connect(&self) -> (tokio::task::JoinHandle<Result<()>>, crate::transport::Stream) {
+    fn connect(
+        &self,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        crate::transport::Stream,
+    ) {
         let (server_stream, client_stream) = crate::transport::Stream::pair().expect("socket pair");
         let task = tokio::spawn(handle_client(
             server_stream,
@@ -185,6 +191,7 @@ async fn reconnect_without_target_reattaches_to_the_same_session() {
         &mut first_writer,
         serde_json::to_value(Request::Subscribe {
             system_prompt: None,
+            tool_allowlist: None,
             supports_pdf_panels: false,
             supports_user_response: false,
             supports_server_failover: false,
@@ -229,6 +236,7 @@ async fn reconnect_without_target_reattaches_to_the_same_session() {
         &mut second_writer,
         serde_json::to_value(Request::Subscribe {
             system_prompt: None,
+            tool_allowlist: None,
             supports_pdf_panels: false,
             supports_user_response: false,
             supports_server_failover: false,
@@ -283,6 +291,7 @@ async fn a_different_client_instance_does_not_inherit_the_session() {
         &mut first_writer,
         serde_json::to_value(Request::Subscribe {
             system_prompt: None,
+            tool_allowlist: None,
             supports_pdf_panels: false,
             supports_user_response: false,
             supports_server_failover: false,
@@ -320,6 +329,7 @@ async fn a_different_client_instance_does_not_inherit_the_session() {
         &mut second_writer,
         serde_json::to_value(Request::Subscribe {
             system_prompt: None,
+            tool_allowlist: None,
             supports_pdf_panels: false,
             supports_user_response: false,
             supports_server_failover: false,

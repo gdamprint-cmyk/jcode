@@ -124,7 +124,10 @@ pub fn tool_allowed_before_plan_declared(tool: &str, plan_declared: bool) -> boo
 // reference: crates/jcode-command-risk/src/lib.rs (assess / RiskLevel::is_absolute_deny)
 // reference: crates/jcode-app-core/src/tool/bash_destructive_gate.rs (the same
 // classifier the destructive gate uses).
-pub fn bash_command_allowed_before_plan_declared(command: &str, working_dir: Option<&Path>) -> bool {
+pub fn bash_command_allowed_before_plan_declared(
+    command: &str,
+    working_dir: Option<&Path>,
+) -> bool {
     let ctx = jcode_command_risk::RiskContext::from_env(working_dir.map(Path::to_path_buf));
     !jcode_command_risk::assess(command, &ctx)
         .level

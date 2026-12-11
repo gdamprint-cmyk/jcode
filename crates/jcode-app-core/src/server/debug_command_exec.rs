@@ -797,7 +797,10 @@ pub(super) async fn execute_debug_command(
 /// does; here the caller has just staged a specific build and wants THAT one
 /// landed. The downgrade guard is applied by the caller before this point,
 /// because the CLI skips it for an explicit version.
-fn debug_landing_command(versioned_binary: &std::path::Path, version: &str) -> std::process::Command {
+fn debug_landing_command(
+    versioned_binary: &std::path::Path,
+    version: &str,
+) -> std::process::Command {
     let mut command = std::process::Command::new(versioned_binary);
     command.arg("server").arg("land").arg(version).arg("--json");
     command
@@ -1016,8 +1019,7 @@ mod tests {
     /// not the launcher.
     #[test]
     fn selfdev_reload_lands_atomically_through_the_target_binary() {
-        let binary =
-            std::path::PathBuf::from("/tmp/builds/versions/abc123-dirty-def456/jcode.exe");
+        let binary = std::path::PathBuf::from("/tmp/builds/versions/abc123-dirty-def456/jcode.exe");
         let command = crate::tool::selfdev::SelfDevTool::landing_command_for_tests(
             &binary,
             "abc123-dirty-def456",

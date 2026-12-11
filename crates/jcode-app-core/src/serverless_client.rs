@@ -274,7 +274,7 @@ pub struct ServerlessGatewayProvider {
     selection: std::sync::Mutex<exact_route::Selection>,
     execution: exec_worker::ExecutionWorker,
     /// Vault account key the gateway reported for the latest turn.
-    served_account: std::sync::Mutex<Option<String>>,
+    served_account: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl ServerlessGatewayProvider {
@@ -371,6 +371,28 @@ impl ServerlessGatewayProvider {
 
 #[async_trait::async_trait]
 impl crate::provider::Provider for ServerlessGatewayProvider {
+    /// A login added or replaced a local account: push the new snapshot to the
+    /// cloud vault now so the next turn does not hit a stale vault.
+    fn on_auth_changed(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let gateway_url = self.gateway_url.clone();
+        let provider = self
+            .selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .provider
+            .clone();
+        handle.spawn(async move {
+            if let Err(error) = reupload_local_vault(&gateway_url, &provider).await {
+                crate::logging::warn(&format!(
+                    "serverless: vault re-upload after login failed: {error:#}"
+                ));
+            }
+        });
+    }
+
     async fn complete(
         &self,
         messages: &[crate::message::Message],
@@ -385,6 +407,7 @@ impl crate::provider::Provider for ServerlessGatewayProvider {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let (prompt, mut context) = conversation::prepare_turn(messages, _system)?;
+        context.submitting_client_env = Some(self.execution.client_env.to_string());
         context.route = selection.route;
         context.allow_account_failover = selection.allow_account_failover;
         context.reasoning_effort = selection.reasoning_effort;
@@ -398,26 +421,117 @@ impl crate::provider::Provider for ServerlessGatewayProvider {
             .execution
             .ensure_ready_for_turn(&self.gateway_url, &grant)
             .await?;
-        let (reply, served_account) = send_turn_detailed(
-            &self.gateway_url,
-            &sid,
-            &grant,
-            &selection.provider,
-            &prompt,
-            Some(context),
-        )
-        .await?;
-        *self
-            .served_account
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = served_account;
-        let events: Vec<Result<StreamEvent>> = vec![
-            Ok(StreamEvent::TextDelta(reply)),
-            Ok(StreamEvent::MessageEnd {
-                stop_reason: Some("end_turn".to_string()),
-            }),
-        ];
-        Ok(Box::pin(futures::stream::iter(events)))
+        // The gateway replies once the whole turn finishes. Stream live token
+        // counters polled from the gateway meanwhile, then the final reply.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<StreamEvent>>();
+        let gateway_url = self.gateway_url.clone();
+        let served_account_slot = std::sync::Arc::clone(&self.served_account);
+        tokio::spawn(async move {
+            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+            let forward_tx = tx.clone();
+            let streamed = std::sync::Arc::new(std::sync::Mutex::new(LiveRelay::default()));
+            let streamed_fwd = std::sync::Arc::clone(&streamed);
+            let forward = tokio::spawn(async move {
+                while let Some(p) = progress_rx.recv().await {
+                    let p: jcode_serverless::gateway::LiveTurnProgress = p;
+                    let events = streamed_fwd
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .advance(&p);
+                    for event in events {
+                        if forward_tx.send(Ok(event)).is_err() {
+                            return;
+                        }
+                    }
+                    if p.input_tokens.is_none() && p.output_tokens.is_none() {
+                        continue;
+                    }
+                    let event = StreamEvent::TokenUsage {
+                        input_tokens: p.input_tokens,
+                        output_tokens: p.output_tokens,
+                        cache_read_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                    };
+                    if forward_tx.send(Ok(event)).is_err() {
+                        return;
+                    }
+                }
+            });
+            let outcome = async {
+                let first = send_turn_detailed(
+                    &gateway_url,
+                    &sid,
+                    &grant,
+                    &selection.provider,
+                    &prompt,
+                    Some(context.clone()),
+                    Some(&progress_tx),
+                )
+                .await;
+                match first {
+                    // Another client of the same account replaced the tenant's vault
+                    // snapshot. Re-upload this machine's current accounts once and retry,
+                    // instead of asking the user to restart `jcode --serverless`.
+                    Err(error) if is_missing_vault_account(&error) => {
+                        crate::logging::warn(
+                            "serverless: selected account missing from vault; re-uploading local accounts",
+                        );
+                        reupload_local_vault(&gateway_url, &selection.provider)
+                            .await
+                            .map_err(|reupload| {
+                                error.context(format!(
+                                    "automatic vault re-upload failed: {reupload:#}"
+                                ))
+                            })?;
+                        send_turn_detailed(
+                            &gateway_url,
+                            &sid,
+                            &grant,
+                            &selection.provider,
+                            &prompt,
+                            Some(context),
+                            Some(&progress_tx),
+                        )
+                        .await
+                    }
+                    other => other,
+                }
+            };
+            // Dropping the stream (Stop, shutdown) abandons the request, as
+            // dropping the old awaited future did.
+            let outcome = tokio::select! {
+                outcome = outcome => outcome,
+                _ = tx.closed() => {
+                    forward.abort();
+                    return;
+                }
+            };
+            drop(progress_tx);
+            let _ = forward.await;
+            match outcome {
+                Ok((reply, served_account)) => {
+                    *served_account_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = served_account;
+                    let rest = streamed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .final_rest(reply);
+                    if !rest.is_empty() {
+                        let _ = tx.send(Ok(StreamEvent::TextDelta(rest)));
+                    }
+                    let _ = tx.send(Ok(StreamEvent::MessageEnd {
+                        stop_reason: Some("end_turn".to_string()),
+                    }));
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                }
+            }
+        });
+        Ok(Box::pin(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+        ))
     }
 
     fn set_session_id(&self, session_id: &str) {
@@ -429,6 +543,10 @@ impl crate::provider::Provider for ServerlessGatewayProvider {
     }
 
     fn owns_agent_loop(&self) -> bool {
+        true
+    }
+
+    fn relays_remote_agent_activity(&self) -> bool {
         true
     }
 
@@ -593,6 +711,108 @@ impl crate::provider::Provider for ServerlessGatewayProvider {
             served_account: Default::default(),
             execution: self.execution.fork(),
         })
+    }
+}
+
+/// Turns gateway live progress into local stream events, rendering the remote
+/// agent loop (text, reasoning, tool calls, tool results) like a local turn.
+#[derive(Default)]
+struct LiveRelay {
+    /// Text forwarded from the legacy `text` field, before any event arrived.
+    legacy_text: String,
+    /// Live events already handled.
+    events_seen: usize,
+    /// Text received through events, including text already shown via `legacy_text`.
+    event_text_len: usize,
+    /// Assistant text shown since the last tool call. The gateway's final
+    /// reply is the last assistant message, so it must extend this segment.
+    segment: String,
+    /// Whether any text was shown at all.
+    shown_any: bool,
+}
+
+impl LiveRelay {
+    fn advance(
+        &mut self,
+        p: &jcode_serverless::gateway::LiveTurnProgress,
+    ) -> Vec<crate::message::StreamEvent> {
+        use crate::message::StreamEvent;
+        use jcode_serverless::gateway::LiveTurnEvent as L;
+        let mut out = Vec::new();
+        if self.events_seen == 0 && p.events.is_empty() {
+            // Older gateway: only cumulative text is available.
+            if p.text.len() > self.legacy_text.len()
+                && p.text.starts_with(self.legacy_text.as_str())
+                && p.text.is_char_boundary(self.legacy_text.len())
+            {
+                let delta = p.text[self.legacy_text.len()..].to_string();
+                self.legacy_text.push_str(&delta);
+                self.push_text(delta, &mut out);
+            }
+            return out;
+        }
+        for event in p.events.iter().skip(self.events_seen) {
+            self.events_seen += 1;
+            match event.clone() {
+                L::Text { text } => {
+                    // Drop the part already shown through the legacy field.
+                    let start = self.event_text_len;
+                    self.event_text_len += text.len();
+                    let skip = self.legacy_text.len().saturating_sub(start).min(text.len());
+                    if let Some(delta) = text.get(skip..)
+                        && !delta.is_empty()
+                    {
+                        self.push_text(delta.to_string(), &mut out);
+                    }
+                }
+                L::Reasoning { text } => out.push(StreamEvent::ThinkingDelta(text)),
+                L::ReasoningDone { duration_secs } => out.push(StreamEvent::ThinkingDone {
+                    duration_secs: duration_secs.unwrap_or_default(),
+                }),
+                L::ToolStart { id, name } => {
+                    self.segment.clear();
+                    out.push(StreamEvent::ToolUseStart { id, name });
+                }
+                L::ToolInput {
+                    id: Some(id),
+                    delta,
+                } => out.push(StreamEvent::ToolInputDeltaFor { id, delta }),
+                L::ToolInput { id: None, delta } => out.push(StreamEvent::ToolInputDelta(delta)),
+                L::ToolExec { id } => out.push(StreamEvent::ToolUseEndFor { id }),
+                L::ToolDone {
+                    id,
+                    output,
+                    is_error,
+                } => out.push(StreamEvent::ToolResult {
+                    tool_use_id: id,
+                    content: output,
+                    is_error,
+                }),
+            }
+        }
+        out
+    }
+
+    fn push_text(&mut self, delta: String, out: &mut Vec<crate::message::StreamEvent>) {
+        self.segment.push_str(&delta);
+        self.shown_any = true;
+        out.push(crate::message::StreamEvent::TextDelta(delta));
+    }
+
+    /// The part of the final reply not yet shown live.
+    fn final_rest(&mut self, reply: String) -> String {
+        if !self.shown_any {
+            return reply;
+        }
+        if let Some(rest) = reply.strip_prefix(self.segment.as_str()) {
+            return rest.to_string();
+        }
+        if self.segment.trim() == reply.trim() {
+            return String::new();
+        }
+        // The final reply diverged from the live text (e.g. a retry); append
+        // it rather than lose content.
+        format!("\n\n{reply}")
     }
 }
 
@@ -992,6 +1212,52 @@ pub async fn exchange_grant_with_routing(
         .context("invalid JSON from /v1/auth/exchange")
 }
 
+/// Per-process count of hosted turns in flight, keyed by session.
+mod in_flight {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    fn map() -> &'static Mutex<HashMap<String, usize>> {
+        static MAP: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        MAP.get_or_init(Default::default)
+    }
+
+    pub(super) struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = map.get_mut(&self.0) {
+                *count -= 1;
+                if *count == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        }
+    }
+
+    /// Returns the guard and whether this is the only in-flight turn.
+    pub(super) fn enter(session_id: &str) -> (Guard, bool) {
+        let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
+        let count = map.entry(session_id.to_string()).or_default();
+        *count += 1;
+        (Guard(session_id.to_string()), *count == 1)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn only_sole_in_flight_turn_may_supersede() {
+            let (first, sole) = super::enter("in-flight-test");
+            assert!(sole);
+            let (_second, sole) = super::enter("in-flight-test");
+            assert!(!sole);
+            drop(first);
+            drop(_second);
+            assert!(super::enter("in-flight-test").1);
+        }
+    }
+}
+
 /// Execute a single turn on `POST /v1/sessions/<session_id>/turn`.
 pub async fn send_turn(
     gateway_url: &str,
@@ -1012,9 +1278,17 @@ pub async fn send_turn_with_context(
     prompt: &str,
     context: Option<jcode_serverless::gateway::TurnContext>,
 ) -> Result<String> {
-    send_turn_detailed(gateway_url, session_id, grant, provider, prompt, context)
-        .await
-        .map(|(reply, _)| reply)
+    send_turn_detailed(
+        gateway_url,
+        session_id,
+        grant,
+        provider,
+        prompt,
+        context,
+        None,
+    )
+    .await
+    .map(|(reply, _)| reply)
 }
 
 /// OAuth label inside a vault account key (`claude:work` -> `work`). API-key
@@ -1027,6 +1301,47 @@ fn served_oauth_label(account_key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+// Only explicit plan titles belong in turn metadata. Picker titles can fall
+// back to a lane name or other session content.
+fn turn_plan_title(session_id: &str) -> Option<String> {
+    // Session IDs can be supplied by the CLI and the todo store uses them as
+    // filenames. Only look up IDs accepted by the gateway.
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    bounded_plan_title(crate::todo::load_plan(session_id).ok()?.title.as_deref())
+}
+
+fn bounded_plan_title(title: Option<&str>) -> Option<String> {
+    let title = title?.trim();
+    (!title.is_empty()).then(|| title[..title.floor_char_boundary(256)].to_owned())
+}
+
+const MISSING_VAULT_ACCOUNT: &str = "The selected account is missing from the cloud vault.";
+
+fn is_missing_vault_account(error: &anyhow::Error) -> bool {
+    error.to_string().starts_with(MISSING_VAULT_ACCOUNT)
+}
+
+/// Upload this machine's current signed-in accounts as the tenant's vault
+/// snapshot, the same exchange `jcode --serverless` performs at launch.
+async fn reupload_local_vault(gateway_url: &str, provider: &str) -> Result<()> {
+    let account_token = crate::subscription_catalog::configured_api_key()
+        .context("Local account sign-in required to re-upload credentials")?;
+    refresh_local_oauth_accounts().await;
+    let (creds, vault_keys, api_slots) = collect_local_byok_upload();
+    anyhow::ensure!(!creds.is_empty(), "no signed-in local accounts to upload");
+    let routing = routing_manifest::collect(&creds, &vault_keys, &api_slots);
+    exchange_grant_with_routing(gateway_url, &account_token, provider, creds, Some(routing))
+        .await?;
+    Ok(())
+}
+
 /// Like [`send_turn_with_context`], also returning the vault account key the
 /// gateway reports as having served the turn.
 async fn send_turn_detailed(
@@ -1036,6 +1351,9 @@ async fn send_turn_detailed(
     provider: &str,
     prompt: &str,
     context: Option<jcode_serverless::gateway::TurnContext>,
+    progress: Option<
+        &tokio::sync::mpsc::UnboundedSender<jcode_serverless::gateway::LiveTurnProgress>,
+    >,
 ) -> Result<(String, Option<String>)> {
     if context.is_some() {
         conversation::require_context_support(
@@ -1063,31 +1381,142 @@ async fn send_turn_detailed(
             .any(|signal| signal.is_set()),
         "turn cancelled before remote submission"
     );
-    let resp = client
+    // If this process has no other turn in flight for the session, any turn
+    // the gateway still runs for it is orphaned (our server reloaded while it
+    // ran and nobody awaits it), so let the gateway supersede it instead of
+    // rejecting the resumed turn with 409.
+    let (_in_flight, supersede_stale) = in_flight::enter(session_id);
+    let request = client
         .post(&url)
         .header(jcode_serverless::gateway::TURN_ID_HEADER, &turn_id)
+        .header(
+            jcode_serverless::gateway::SUPERSEDE_STALE_TURN_HEADER,
+            if supersede_stale { "1" } else { "0" },
+        )
+        .header("x-jcode-client-os", std::env::consts::OS)
+        .header("x-jcode-client-version", jcode_build_meta::semver())
+        .header(jcode_serverless::gateway::STREAM_TURN_HEADER, "1")
         .header(GRANT_HEADER, grant)
         .json(&jcode_serverless::gateway::TurnRequest {
             prompt: prompt.to_string(),
+            plan_title: turn_plan_title(session_id),
             provider: provider.to_string(),
             context,
         })
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_connect() {
-                anyhow::Error::new(error).context(format!("failed to connect to {url}"))
-            } else {
-                anyhow::Error::new(error)
-                    .context("hosted turn outcome unknown: lost submission response")
+        .send();
+    let resp = match progress {
+        Some(progress) => {
+            let poll =
+                poll_turn_progress(&client, gateway_url, session_id, grant, &turn_id, progress);
+            tokio::pin!(request);
+            tokio::pin!(poll);
+            tokio::select! {
+                resp = &mut request => resp,
+                _ = &mut poll => request.await,
             }
-        })?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp
-            .text()
+        }
+        None => request.await,
+    }
+    .map_err(|error| {
+        if error.is_connect() {
+            anyhow::Error::new(error).context(format!("failed to connect to {url}"))
+        } else {
+            anyhow::Error::new(error)
+                .context("hosted turn outcome unknown: lost submission response")
+        }
+    })?;
+    let streamed = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"));
+    if streamed {
+        let (status, body) = read_turn_events(resp, progress).await?;
+        return turn_outcome(status, body);
+    }
+    let status = resp.status();
+    let body = if status.is_success() {
+        resp.text()
             .await
-            .unwrap_or_else(|error| format!("<could not read error response: {error}>"));
+            .context("hosted turn outcome unknown: unreadable turn response")?
+    } else {
+        resp.text()
+            .await
+            .unwrap_or_else(|error| format!("<could not read error response: {error}>"))
+    };
+    turn_outcome(status, body)
+}
+
+/// Read a streaming turn response: forward live progress, then return the
+/// terminal event's status and body, identical to a non-streaming reply.
+async fn read_turn_events(
+    resp: reqwest::Response,
+    progress: Option<
+        &tokio::sync::mpsc::UnboundedSender<jcode_serverless::gateway::LiveTurnProgress>,
+    >,
+) -> Result<(reqwest::StatusCode, String)> {
+    use futures::StreamExt;
+    let mut body = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut live = jcode_serverless::gateway::LiveTurnProgress::default();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.context("hosted turn outcome unknown: turn stream interrupted")?;
+        buf.extend_from_slice(&chunk);
+        while let Some(end) = buf.windows(2).position(|w| w == b"\n\n") {
+            let frame: Vec<u8> = buf.drain(..end + 2).collect();
+            let frame = String::from_utf8_lossy(&frame);
+            for line in frame.lines() {
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(event) = serde_json::from_str::<serde_json::Value>(data.trim_start()) else {
+                    continue;
+                };
+                match event["type"].as_str() {
+                    Some("progress") => {
+                        if let Some(text) = event["text"].as_str() {
+                            live.text.push_str(text);
+                        }
+                        if let Some(events) = event.get("events") {
+                            // Skip unknown kinds from newer gateways, keep the rest.
+                            for item in events.as_array().into_iter().flatten() {
+                                if let Ok(item) = serde_json::from_value(item.clone()) {
+                                    live.events.push(item);
+                                }
+                            }
+                        }
+                        if let Some(n) = event["input_tokens"].as_u64() {
+                            live.input_tokens = Some(n);
+                        }
+                        if let Some(n) = event["output_tokens"].as_u64() {
+                            live.output_tokens = Some(n);
+                        }
+                        live.seq += 1;
+                        if let Some(progress) = progress {
+                            let _ = progress.send(live.clone());
+                        }
+                    }
+                    Some("end") => {
+                        let status = event["status"]
+                            .as_str()
+                            .and_then(|s| s.split_whitespace().next())
+                            .and_then(|code| code.parse::<u16>().ok())
+                            .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+                            .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+                        let body = event["body"].as_str().unwrap_or_default().to_string();
+                        return Ok((status, body));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    anyhow::bail!("hosted turn outcome unknown: turn stream ended without a result")
+}
+
+/// Interpret a finished turn's HTTP status and body.
+fn turn_outcome(status: reqwest::StatusCode, body: String) -> Result<(String, Option<String>)> {
+    if !status.is_success() {
         if let Some(prompt) = routing_consent::from_response(&body) {
             anyhow::bail!("{}", prompt.to_error_message());
         }
@@ -1097,9 +1526,13 @@ async fn send_turn_detailed(
             );
         }
         let status = effective_turn_failure_status(status, &body);
-        if let Some(notice) = usage_notice::from_response(status, &body) {
-            // The next launch must reverify account entitlements after an
-            // upgrade instead of reusing a still-fresh free-tier grant.
+        let missing_account = status == reqwest::StatusCode::CONFLICT
+            && body.trim()
+                == "turn execution or persistence failed: selected serverless account is not in the uploaded vault";
+        let notice = usage_notice::from_response(status, &body);
+        if missing_account || notice.is_some() {
+            // A valid grant does not guarantee the tenant still has the same
+            // vault inventory. Force the next launch to exchange local routes.
             if let Some(path) = grant_cache_path()
                 && let Err(error) = std::fs::remove_file(path)
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -1108,18 +1541,78 @@ async fn send_turn_detailed(
                     "could not invalidate serverless grant cache: {error}"
                 ));
             }
+        }
+        if missing_account {
+            anyhow::bail!(
+                "{MISSING_VAULT_ACCOUNT} Check that the intended account is signed in locally (`/login`). Jcode re-uploads local credentials automatically once per failed turn."
+            );
+        }
+        if let Some(notice) = notice {
             anyhow::bail!("{notice}");
         }
         anyhow::bail!("turn failed ({status}): {}", body.trim());
     }
-    let val: serde_json::Value = resp
-        .json()
-        .await
+    let val: serde_json::Value = serde_json::from_str(&body)
         .context("hosted turn outcome unknown: unreadable turn response")?;
     Ok((
         val["response"].as_str().unwrap_or("").to_string(),
         val["served_account"].as_str().map(str::to_string),
     ))
+}
+
+/// Poll live token counters while the turn POST is open. Runs until the
+/// caller drops it. Older gateways without the endpoint are polled quietly.
+async fn poll_turn_progress(
+    client: &reqwest::Client,
+    gateway_url: &str,
+    session_id: &str,
+    grant: &str,
+    turn_id: &str,
+    progress: &tokio::sync::mpsc::UnboundedSender<jcode_serverless::gateway::LiveTurnProgress>,
+) {
+    let url = format!(
+        "{}/v1/sessions/{session_id}/turns/{turn_id}/progress",
+        gateway_url.trim_end_matches('/')
+    );
+    let mut last_seq = 0;
+    let mut misses = 0u32;
+    let mut interval = tokio::time::interval(Duration::from_millis(150));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let response = client
+            .get(&url)
+            .header(GRANT_HEADER, grant)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        let snapshot = match response {
+            Ok(r) if r.status().is_success() => r
+                .json::<jcode_serverless::gateway::LiveTurnProgress>()
+                .await
+                .ok(),
+            _ => None,
+        };
+        match snapshot {
+            Some(snapshot) => {
+                misses = 0;
+                if snapshot.seq != last_seq {
+                    last_seq = snapshot.seq;
+                    if progress.send(snapshot).is_err() {
+                        return;
+                    }
+                }
+            }
+            // The turn may not be registered yet, or the gateway predates the
+            // endpoint. Back off instead of hammering an old gateway.
+            None => {
+                misses += 1;
+                if misses > 10 {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        }
+    }
 }
 
 /// Older gateways wrapped every execution failure in HTTP 502. Recover the

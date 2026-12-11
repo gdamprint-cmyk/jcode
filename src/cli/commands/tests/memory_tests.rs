@@ -106,7 +106,9 @@ async fn memory_cli_semantic_uses_the_local_graph_and_keyword_search_stays_local
     for semantic in [false, true] {
         run_memory_command_for_dir(command(semantic), Some(project.clone()))
             .await
-            .unwrap_or_else(|e| panic!("semantic={semantic} must not require a remote backend: {e:#}"));
+            .unwrap_or_else(|e| {
+                panic!("semantic={semantic} must not require a remote backend: {e:#}")
+            });
     }
 
     // Scope still comes from the explicit directory, never the process cwd.
@@ -191,7 +193,7 @@ async fn memory_cli_import_is_gated_until_approved() {
         "the import must queue exactly one request: {pending:?}"
     );
 
-/// Approve the deterministic batch id, then the same import goes through.
+    /// Approve the deterministic batch id, then the same import goes through.
     let batch_id = crate::tool::memory_write_gate::memory_write_batch_id(
         "project",
         std::slice::from_ref(&entry),

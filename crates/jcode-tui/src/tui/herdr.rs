@@ -729,11 +729,7 @@ mod tests {
             guard.pending = Some(Job::Report(StateReport {
                 state: AgentState::Idle,
                 session_id: Some("session_a".into()),
-                resume_argv: Some(vec![
-                    "jcode".into(),
-                    "--resume".into(),
-                    "session_a".into(),
-                ]),
+                resume_argv: Some(vec!["jcode".into(), "--resume".into(), "session_a".into()]),
             }));
             guard.retry_at = None;
         }
@@ -821,7 +817,11 @@ mod tests {
         while calls.load(Ordering::Relaxed) < 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(calls.load(Ordering::Relaxed), 1, "the first report must go out");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "the first report must go out"
+        );
 
         // The pane is handed over to a successor: this process stops speaking
         // for the pane, including the heartbeat that would re-assert its last
@@ -835,7 +835,8 @@ mod tests {
         crate::exec_supervisor::clear_pane_handoff();
 
         assert_eq!(
-            after, before,
+            after,
+            before,
             "a handed-off pane must not be reported any more, got {} extra sends",
             after - before
         );
@@ -895,7 +896,10 @@ mod tests {
         let _ = worker.join();
         crate::exec_supervisor::clear_pane_handoff();
 
-        assert_eq!(sent, 0, "a report queued after the handover must not be sent");
+        assert_eq!(
+            sent, 0,
+            "a report queued after the handover must not be sent"
+        );
     }
 
     /// The handover is undone when the successor could not be spawned: this

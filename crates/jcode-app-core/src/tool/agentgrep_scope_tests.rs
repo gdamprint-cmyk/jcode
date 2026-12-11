@@ -100,13 +100,10 @@ fn grep_scoped_to_one_file_matches_the_directory_scoped_result() {
     .expect("agentgrep execute by file")
     .output;
 
-    let by_dir = execute_linked_agentgrep(
-        &dir_input("marker_fn"),
-        &scope_test_ctx(temp.path()),
-        None,
-    )
-    .expect("agentgrep execute by dir")
-    .output;
+    let by_dir =
+        execute_linked_agentgrep(&dir_input("marker_fn"), &scope_test_ctx(temp.path()), None)
+            .expect("agentgrep execute by dir")
+            .output;
 
     let count = |text: &str| text.matches("marker_fn").count();
     assert!(

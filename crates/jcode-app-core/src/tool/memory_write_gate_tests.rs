@@ -170,7 +170,11 @@ async fn gate_on_lets_the_write_through_after_approval() {
         )
         .await
         .expect("a gated write is held, not failed");
-    assert!(first.output.contains("pending approval"), "{}", first.output);
+    assert!(
+        first.output.contains("pending approval"),
+        "{}",
+        first.output
+    );
 
     let request_id = crate::tool::memory_write_gate::memory_write_request_id(
         "test-session",
@@ -306,7 +310,10 @@ fn batch_id_is_deterministic_and_batch_scoped() {
         first, reordered,
         "the id must not depend on the order the file listed the entries"
     );
-    assert_ne!(first, different, "a different batch must produce a different id");
+    assert_ne!(
+        first, different,
+        "a different batch must produce a different id"
+    );
     assert_ne!(
         first, other_scope,
         "the same content into a different scope is a different write"
@@ -324,11 +331,11 @@ async fn batch_gate_off_allows_the_import() {
         "batch-off-probe".to_string(),
     )];
 
-    let outcome = crate::tool::memory_write_gate::evaluate_memory_write_batch(
-        "project",
-        &entries,
+    let outcome = crate::tool::memory_write_gate::evaluate_memory_write_batch("project", &entries);
+    assert_eq!(
+        outcome,
+        crate::tool::memory_write_gate::GateOutcome::Allowed
     );
-    assert_eq!(outcome, crate::tool::memory_write_gate::GateOutcome::Allowed);
 }
 
 /// The gate on holds the whole batch and queues ONE request for it.
@@ -347,10 +354,7 @@ async fn batch_gate_on_holds_the_batch_and_queues_one_request() {
         ),
     ];
 
-    let outcome = crate::tool::memory_write_gate::evaluate_memory_write_batch(
-        "project",
-        &entries,
-    );
+    let outcome = crate::tool::memory_write_gate::evaluate_memory_write_batch("project", &entries);
 
     let crate::tool::memory_write_gate::GateOutcome::Pending { reason, .. } = &outcome else {
         panic!("a gated batch must be held: {outcome:?}");
@@ -370,7 +374,9 @@ async fn batch_gate_on_holds_the_batch_and_queues_one_request() {
         "one import must queue exactly one request: {pending:?}"
     );
     assert!(
-        pending.iter().any(|req| req.description.contains("2 memories")),
+        pending
+            .iter()
+            .any(|req| req.description.contains("2 memories")),
         "the request must describe the batch: {pending:?}"
     );
 }
@@ -385,12 +391,12 @@ async fn batch_gate_lets_the_import_through_after_approval() {
         "batch-approved-probe".to_string(),
     )];
 
-    let first = crate::tool::memory_write_gate::evaluate_memory_write_batch(
-        "project",
-        &entries,
-    );
+    let first = crate::tool::memory_write_gate::evaluate_memory_write_batch("project", &entries);
     assert!(
-        matches!(first, crate::tool::memory_write_gate::GateOutcome::Pending { .. }),
+        matches!(
+            first,
+            crate::tool::memory_write_gate::GateOutcome::Pending { .. }
+        ),
         "{first:?}"
     );
 
@@ -398,12 +404,10 @@ async fn batch_gate_lets_the_import_through_after_approval() {
     crate::safety::record_permission_via_file(&batch_id, true, "test", None)
         .expect("record the approval");
 
-    let second = crate::tool::memory_write_gate::evaluate_memory_write_batch(
-        "project",
-        &entries,
-    );
+    let second = crate::tool::memory_write_gate::evaluate_memory_write_batch("project", &entries);
     assert_eq!(
-        second, crate::tool::memory_write_gate::GateOutcome::Allowed,
+        second,
+        crate::tool::memory_write_gate::GateOutcome::Allowed,
         "the approved batch must go through"
     );
 }

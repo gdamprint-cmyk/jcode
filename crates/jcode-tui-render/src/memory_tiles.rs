@@ -671,11 +671,15 @@ mod tests {
         let tiles = group_into_tiles(parse_memory_display_entries(block));
         let categories: Vec<&str> = tiles.iter().map(|tile| tile.category.as_str()).collect();
         assert!(
-            !categories.iter().any(|category| category.contains("AS GIVEN")),
+            !categories
+                .iter()
+                .any(|category| category.contains("AS GIVEN")),
             "the preamble must not become a category: {categories:?}"
         );
         assert!(
-            !categories.iter().any(|category| category.contains("From memory")),
+            !categories
+                .iter()
+                .any(|category| category.contains("From memory")),
             "the preamble must not become a category: {categories:?}"
         );
         assert!(

@@ -44,7 +44,10 @@ impl ResponseOutput {
         // The rule is therefore inverted: a completion is normal unless the
         // provider says it was cut short, refused, or asked for a tool.
         self.ended_normally = !matches!(
-            stop_reason.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+            stop_reason
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
             Some(
                 // Truncated by a token/length budget.
                 "length" | "max_tokens" | "max_output_tokens" | "max_new_tokens" | "token_limit"

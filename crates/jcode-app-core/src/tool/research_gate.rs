@@ -67,22 +67,32 @@ const WRITE_TOOLS: [&str; 6] = [
 /// both python gates import, and this file mirrors it.
 /// reference: C:\Users\WorkShop1\.jcode\decisions\triviality.py
 const TRIVIAL_DIR_SEGMENTS: [&str; 13] = [
-    "scratch", "scratchpad", "tmp", "temp", "research", "probe", "probes",
-    "sandbox", "playground", "out", "output", "artifacts", "artifact",
+    "scratch",
+    "scratchpad",
+    "tmp",
+    "temp",
+    "research",
+    "probe",
+    "probes",
+    "sandbox",
+    "playground",
+    "out",
+    "output",
+    "artifacts",
+    "artifact",
 ];
 
 /// Directory segments that mean "this is a test".
 /// reference: C:\Users\WorkShop1\.jcode\decisions\triviality.py
-const TEST_DIR_SEGMENTS: [&str; 6] =
-    ["test", "tests", "testing", "__tests__", "spec", "specs"];
+const TEST_DIR_SEGMENTS: [&str; 6] = ["test", "tests", "testing", "__tests__", "spec", "specs"];
 
 /// Extensions that are SOURCE for this gate. Mirrors the python gate's
 /// `SOURCE_EXT`.
 // reference: ~/.jcode/decisions/reference_first.py - `SOURCE_EXT`.
 const SOURCE_EXTENSIONS: &[&str] = &[
     ".cs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".go", ".java", ".kt",
-    ".kts", ".c", ".h", ".cc", ".cpp", ".hpp", ".cshtml", ".vb", ".swift", ".m", ".mm", ".php", ".rb",
-    ".scala", ".dart", ".lua", ".pl",
+    ".kts", ".c", ".h", ".cc", ".cpp", ".hpp", ".cshtml", ".vb", ".swift", ".m", ".mm", ".php",
+    ".rb", ".scala", ".dart", ".lua", ".pl",
 ];
 
 /// Never source for the purposes of this gate. The first group is prose and data;
@@ -93,9 +103,31 @@ const SOURCE_EXTENSIONS: &[&str] = &[
 /// is the same set plus `.vb`, so the two gates agree on every extension.
 // reference: ~/.jcode/decisions/reference_first.py - `NEVER_SOURCE`.
 const NEVER_SOURCE_EXTENSIONS: &[&str] = &[
-    ".md", ".markdown", ".txt", ".json", ".jsonl", ".toml", ".yaml", ".yml", ".csv", ".log",
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".ps1", ".psm1", ".bat", ".cmd",
-    ".ini", ".cfg", ".xml", ".lock",
+    ".md",
+    ".markdown",
+    ".txt",
+    ".json",
+    ".jsonl",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".csv",
+    ".log",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".ico",
+    ".ps1",
+    ".psm1",
+    ".bat",
+    ".cmd",
+    ".ini",
+    ".cfg",
+    ".xml",
+    ".lock",
 ];
 
 /// Note that a qualifying research lookup happened for this session this turn.
@@ -216,18 +248,12 @@ fn is_test_path(path: &str) -> bool {
     // caught it. A later version split on `_` and over-matched: "specs.rs"
     // became a test file in Rust but not in Python.
     let is_test = |token: &str| {
-        token == "test"
-            || token == "tests"
-            || token == "testing"
-            || token == "conftest"
+        token == "test" || token == "tests" || token == "testing" || token == "conftest"
     };
     if is_test(stem) {
         return true;
     }
-    if stem.starts_with("test_")
-        || stem.starts_with("spec_")
-        || stem.starts_with("conftest")
-    {
+    if stem.starts_with("test_") || stem.starts_with("spec_") || stem.starts_with("conftest") {
         return true;
     }
     for suffix in ["_test", "_tests", "_spec"] {
@@ -262,13 +288,32 @@ fn is_trivial_path(path: &str) -> bool {
     // The python rule matches the probe words as SEPARATE tokens, separated by
     // `.`, `_` or `-`. Mirror that: a whole token must be one of the words.
     const PROBE_WORDS: [&str; 24] = [
-        "probe", "probes", "measure", "measurement", "check", "checker", "audit",
-        "verify", "validation", "scratch", "tmp", "temp", "scratchpad", "dump",
-        "diag", "diagnostic", "inspect", "inspector", "sniff", "count", "scan",
-        "sampler", "bench", "benchmark",
+        "probe",
+        "probes",
+        "measure",
+        "measurement",
+        "check",
+        "checker",
+        "audit",
+        "verify",
+        "validation",
+        "scratch",
+        "tmp",
+        "temp",
+        "scratchpad",
+        "dump",
+        "diag",
+        "diagnostic",
+        "inspect",
+        "inspector",
+        "sniff",
+        "count",
+        "scan",
+        "sampler",
+        "bench",
+        "benchmark",
     ];
-    stem
-        .split(['.', '_', '-'])
+    stem.split(['.', '_', '-'])
         .any(|token| PROBE_WORDS.contains(&token))
 }
 
@@ -406,7 +451,11 @@ fn is_substantial(text: &str, min_bytes: usize, min_lines: usize) -> bool {
     if stripped.len() >= min_bytes {
         return true;
     }
-    stripped.lines().filter(|line| !line.trim().is_empty()).count() >= min_lines
+    stripped
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+        >= min_lines
 }
 
 /// The block reason for a refused call. Escape FIRST, because the tail is
@@ -439,11 +488,7 @@ fn block_reason(path: &str, line_count: usize, tool: &str) -> String {
 /// yields `None`. A broken policy must never wedge the host.
 // reference: crates/jcode-app-core/src/tool/mod.rs - `Registry::execute` calls
 // this before `tool.execute`, after the plan-declaration gate.
-pub fn should_require_research(
-    tool: &str,
-    payload: &Value,
-    session_id: &str,
-) -> Option<String> {
+pub fn should_require_research(tool: &str, payload: &Value, session_id: &str) -> Option<String> {
     let config = &crate::config::config().research_gate;
     if !config.enabled {
         return None;

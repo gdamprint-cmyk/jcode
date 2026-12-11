@@ -28,13 +28,13 @@ pub use landing::{
     activate_clients_after_verified_daemon, advance_landing, begin_landing,
     clear_landing_transaction, daemon_identity_matches_version, daemon_identity_path,
     daemon_identity_proves_version, daemon_runs_version, decide_landing_recovery,
-    guard_landing_target_is_not_a_downgrade, is_main_channel_label,
-    is_release_version_label, is_valid_version_label, land_installed_version, land_release_version,
-    land_version, landing_command, landing_journal_path, landing_lock_path,
-    load_landing_transaction, log_landing_step, plan_release_landing, prepare_shared_server,
-    publish_daemon_identity, read_daemon_identity, record_handoff_requested, recover_landing,
-    recover_landing_locked, rollback_landing, save_landing_transaction, shared_server_is_pinned_to_selfdev,
-    stage_build, version_build_time, version_commit, wait_for_daemon_identity, would_downgrade,
+    guard_landing_target_is_not_a_downgrade, is_main_channel_label, is_release_version_label,
+    is_valid_version_label, land_installed_version, land_release_version, land_version,
+    landing_command, landing_journal_path, landing_lock_path, load_landing_transaction,
+    log_landing_step, plan_release_landing, prepare_shared_server, publish_daemon_identity,
+    read_daemon_identity, record_handoff_requested, recover_landing, recover_landing_locked,
+    rollback_landing, save_landing_transaction, shared_server_is_pinned_to_selfdev, stage_build,
+    version_build_time, version_commit, wait_for_daemon_identity, would_downgrade,
 };
 pub use linux_prerelease::{
     LinuxReleaseStatus, dispatch_linux_prerelease, linux_prerelease_candidate,
@@ -1370,9 +1370,9 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
-mod landing_tests;
-#[cfg(test)]
 mod deterministic_build_tests;
+#[cfg(test)]
+mod landing_tests;
 #[cfg(test)]
 mod publication_ledger_tests;
 #[cfg(test)]

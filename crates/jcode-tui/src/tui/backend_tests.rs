@@ -95,10 +95,8 @@ async fn recent_history_page_request_explicitly_selects_normal_transcript() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        matches!(serde_json::from_str::<Request>(&line).unwrap(),
-        Request::GetCompactedHistory { id: actual, visible_messages: 192, recent_history: true } if actual == id)
-    );
+    assert!(matches!(serde_json::from_str::<Request>(&line).unwrap(),
+        Request::GetCompactedHistory { id: actual, visible_messages: 192, recent_history: true } if actual == id));
 }
 
 #[tokio::test]

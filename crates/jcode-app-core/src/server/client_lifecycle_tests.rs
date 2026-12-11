@@ -518,6 +518,7 @@ fn ping_request_is_lightweight_control_request() {
 fn subscribe_request(working_dir: Option<&str>) -> Request {
     Request::Subscribe {
         system_prompt: None,
+        tool_allowlist: None,
         supports_pdf_panels: false,
         supports_user_response: false,
         supports_server_failover: false,
@@ -1730,8 +1731,7 @@ impl Provider for CountingProvider {
         _: &str,
         _: Option<&str>,
     ) -> Result<EventStream> {
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Box::pin(stream::iter(vec![Ok(StreamEvent::MessageEnd {
             stop_reason: Some("end_turn".to_string()),
         })])))
@@ -1813,15 +1813,18 @@ async fn message_that_is_a_local_ui_command_is_refused_not_prompted() {
     let mut client_reader = BufReader::new(client_reader);
 
     let working_dir = env._home.path().to_string_lossy().into_owned();
-    let subscribe = serde_json::to_string(&subscribe_request(Some(&working_dir)))
-        .expect("serialize subscribe");
+    let subscribe =
+        serde_json::to_string(&subscribe_request(Some(&working_dir))).expect("serialize subscribe");
     client_writer
         .write_all((subscribe + "\n").as_bytes())
         .await
         .expect("write subscribe");
     let mut session_ready = false;
     for _ in 0..80 {
-        if matches!(next_event(&mut client_reader).await, ServerEvent::SessionId { .. }) {
+        if matches!(
+            next_event(&mut client_reader).await,
+            ServerEvent::SessionId { .. }
+        ) {
             session_ready = true;
             break;
         }
@@ -1894,13 +1897,8 @@ fn decode_request_or_event(line: &str) -> ServerEvent {
     serde_json::from_str(line.trim()).expect("decode server event")
 }
 
-#[test]
-fn soft_interrupt_dispatch_starts_idle_session_and_queues_busy_session() {
-    assert!(should_start_idle_soft_interrupt(false, false, false));
-    assert!(!should_start_idle_soft_interrupt(true, false, false));
-    assert!(!should_start_idle_soft_interrupt(false, true, false));
-    assert!(!should_start_idle_soft_interrupt(false, false, true));
-}
+#[path = "client_lifecycle_tests/soft_interrupt_dispatch.rs"]
+mod soft_interrupt_dispatch;
 
 #[path = "client_lifecycle_socket_tests.rs"]
 mod socket_workflows;

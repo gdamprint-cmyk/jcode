@@ -1405,7 +1405,9 @@ fn a_locked_selfdev_binary_is_moved_aside_not_killed() {
     // A REAL running exe, never the real jcode binary: a copy of the system
     // shell holds its own image exactly like a running session holds jcode.exe.
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let shell = std::path::Path::new(&system_root).join("System32").join("cmd.exe");
+    let shell = std::path::Path::new(&system_root)
+        .join("System32")
+        .join("cmd.exe");
     std::fs::copy(&shell, &binary).expect("copy the shell as the fixture binary");
 
     let mut holder = std::process::Command::new(&binary)

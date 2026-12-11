@@ -435,6 +435,26 @@ impl Agent {
         }
     }
 
+    pub(super) fn ensure_creation_policy_provider(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.session.tool_allowlist.is_none()
+                || !(self.provider.owns_agent_loop() || self.provider.handles_tools_internally()),
+            "Restricted sessions require a provider that executes tools through Jcode"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn set_creation_tool_allowlist(&mut self, names: Vec<String>) -> Result<()> {
+        self.invalidate_sdk_tools();
+        self.session.tool_allowlist = Some(names);
+        crate::tool::install_creation_ceiling(
+            &self.session.id,
+            self.session.tool_allowlist.as_deref(),
+        );
+        self.session.save()?;
+        Ok(())
+    }
+
     /// Set a persisted custom system prompt override (also used by ambient mode).
     /// When set, this replaces the normal system prompt entirely.
     pub fn set_system_prompt(&mut self, prompt: &str) {
@@ -743,6 +763,7 @@ impl Agent {
             loader_allowed,
             |name| crate::tool::sdk::custom(&self.session.id, name),
         );
+        tools.retain(|def| crate::tool::creation_allows(&self.session.id, &def.name));
         tools
     }
 
@@ -835,36 +856,20 @@ impl Agent {
         if fresh.is_empty() {
             return;
         }
+        // Kept deliberately terse: names only. Descriptions and schemas are
+        // fetched on demand through `mcp action=search`.
         let mut text = String::from(
-            "<system-reminder>\nNew MCP tools are available. They are not in your tool list. \
-             Before first use, get a tool's input_schema with mcp action=search (query: tool name), \
-             then call it with mcp action=call (server, tool, arguments).\n",
+            "<system-reminder>\nNew MCP tools are available. Not in your tool list: \
+             mcp action=search (query: name) for the schema, then mcp action=call.\n",
         );
         for tool in fresh.iter().take(MAX_ANNOUNCED_MCP_TOOLS) {
-            let (server, raw) = self
-                .registry
-                .mcp_identity_for_alias(&tool.name)
-                .unwrap_or_else(|| {
-                    let (server, raw) = split_mcp_dispatch_name(&tool.name);
-                    (server.to_string(), raw.to_string())
-                });
-            // Names and short descriptions only: schemas stay out of the
-            // transcript and are fetched on demand through `mcp search`.
-            let description = tool.description.trim();
-            let description = description.lines().next().unwrap_or_default();
-            let description = if description.chars().count() > MAX_ANNOUNCED_DESCRIPTION_CHARS {
-                let cut: String = description
-                    .chars()
-                    .take(MAX_ANNOUNCED_DESCRIPTION_CHARS)
-                    .collect();
-                format!("{}...", cut.trim_end())
-            } else {
-                description.to_string()
-            };
-            text.push_str(&format!(
-                "- {}: server: {server}  tool: {raw}  ({description})\n",
-                tool.name,
-            ));
+            let (split_server, split_raw) = split_mcp_dispatch_name(&tool.name);
+            match self.registry.mcp_identity_for_alias(&tool.name) {
+                Some((server, raw)) if server != split_server || raw != split_raw => {
+                    text.push_str(&format!("- {}: server: {server}  tool: {raw}\n", tool.name));
+                }
+                _ => text.push_str(&format!("- {}\n", tool.name)),
+            }
         }
         if fresh.len() > MAX_ANNOUNCED_MCP_TOOLS {
             text.push_str(&format!(
@@ -990,6 +995,7 @@ impl Agent {
                                 .strip_prefix("- ")
                                 .and_then(|rest| rest.split(':').next())
                                 .filter(|name| name.starts_with("mcp__"))
+                                .filter(|name| crate::tool::creation_allows(&self.session.id, name))
                             {
                                 self.announced_mcp_tools.insert(name.to_string());
                             } else if line.starts_with("... and ") {
@@ -1091,6 +1097,7 @@ impl Agent {
             .await
             .into_iter()
             .filter(|name| name.starts_with("mcp__"))
+            .filter(|name| crate::tool::creation_allows(&self.session.id, name))
             .filter(|name| allowed.is_none_or(|set| self.registry.tool_is_allowed(set, name)))
             .filter(|name| {
                 enabled.is_some()
@@ -1193,6 +1200,11 @@ impl Agent {
         } else {
             Registry::resolve_tool_name(unqualified_name)
         };
+        anyhow::ensure!(
+            crate::tool::creation_allows(&self.session.id, name),
+            "Tool '{}' is not allowed by session creation policy",
+            name
+        );
         let mut sdk_enabled = false;
         if let Some(config) = crate::tool::sdk::config(&self.session.id) {
             let disabled = config.disabled.into_iter().collect();
@@ -1418,8 +1430,8 @@ use turn_usage::turn_token_usage_after;
 #[path = "late_tool_announcements.rs"]
 mod late_tool_announcements;
 use late_tool_announcements::{
-    LATE_MCP_ANNOUNCEMENT_MARKER, LATE_SKILL_ANNOUNCEMENT_MARKER, MAX_ANNOUNCED_DESCRIPTION_CHARS,
-    MAX_ANNOUNCED_MCP_TOOLS, split_mcp_dispatch_name,
+    LATE_MCP_ANNOUNCEMENT_MARKER, LATE_SKILL_ANNOUNCEMENT_MARKER, MAX_ANNOUNCED_MCP_TOOLS,
+    split_mcp_dispatch_name,
 };
 
 #[cfg(test)]

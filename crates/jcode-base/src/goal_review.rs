@@ -34,7 +34,7 @@ use chrono::{DateTime, Utc};
 use jcode_task_types::{Goal, GoalReviewCondition};
 
 use crate::memory_hindsight::{
-    assess_reopen, recent_memories, HindsightConfig, ReopenAssessment, ReopenDecision,
+    HindsightConfig, ReopenAssessment, ReopenDecision, assess_reopen, recent_memories,
 };
 
 /// A goal whose condition bears on a reported change.
@@ -107,7 +107,9 @@ pub fn match_score(condition: &GoalReviewCondition, change: &str) -> (f64, Vec<S
     let mut watch_hits = 0usize;
     for term in &watch_terms {
         let hit = change_tokens.contains(term)
-            || tokens(change).iter().any(|token| token.contains(term.as_str()));
+            || tokens(change)
+                .iter()
+                .any(|token| token.contains(term.as_str()));
         if hit {
             watch_hits += 1;
             matched.push(term.clone());
@@ -116,10 +118,9 @@ pub fn match_score(condition: &GoalReviewCondition, change: &str) -> (f64, Vec<S
 
     // The condition sentence contributes its own terms, so a goal that
     // describes the blocker in prose still matches.
-    let condition_tokens: std::collections::HashSet<String> = tokens(&condition.condition).into_iter().collect();
-    let shared_condition_terms = condition_tokens
-        .intersection(&change_tokens)
-        .count();
+    let condition_tokens: std::collections::HashSet<String> =
+        tokens(&condition.condition).into_iter().collect();
+    let shared_condition_terms = condition_tokens.intersection(&change_tokens).count();
 
     let watch_ratio = if watch_terms.is_empty() {
         0.0
@@ -211,10 +212,7 @@ pub fn build_assessment_query(candidate: &ReopenCandidate, change: &str) -> Stri
 }
 
 /// The goals a reported change bears on, best match first.
-pub fn candidates_for_change(
-    goals: &[Goal],
-    change: &str,
-) -> Vec<ReopenCandidate> {
+pub fn candidates_for_change(goals: &[Goal], change: &str) -> Vec<ReopenCandidate> {
     let mut candidates: Vec<ReopenCandidate> = goals_with_review_conditions(goals)
         .into_iter()
         .filter_map(|(goal, condition)| {
@@ -431,7 +429,8 @@ pub fn run_trigger(working_dir: Option<&std::path::Path>) -> Result<Option<Strin
             review_condition: Some(Some(condition)),
             ..Default::default()
         };
-        if let Err(error) = crate::goal::update_goal(&goal.id, Some(goal.scope), working_dir, update)
+        if let Err(error) =
+            crate::goal::update_goal(&goal.id, Some(goal.scope), working_dir, update)
         {
             crate::logging::warn(&format!(
                 "[goal_review] could not retain the assessment for {}: {error}",
@@ -488,7 +487,10 @@ pub fn review_state(goal: &Goal) -> ReviewState {
     if !condition.is_usable() {
         return ReviewState::Incomplete;
     }
-    match (condition.last_assessed_at, condition.last_decision.as_deref()) {
+    match (
+        condition.last_assessed_at,
+        condition.last_decision.as_deref(),
+    ) {
         (Some(at), Some(decision)) => ReviewState::Assessed {
             at,
             decision: Some(decision.to_string()),
@@ -666,7 +668,10 @@ mod tests {
     #[test]
     fn a_reported_free_tier_matches_the_deferred_goal() {
         let goal = goal_with(condition(&["free", "tier"], "a free tier becomes usable"));
-        let candidates = candidates_for_change(&[goal], "Provider now offers a free tier with a usable quota");
+        let candidates = candidates_for_change(
+            &[goal],
+            "Provider now offers a free tier with a usable quota",
+        );
         assert_eq!(candidates.len(), 1, "the change must reach the goal");
         let candidate = &candidates[0];
         assert_eq!(candidate.goal_id, "produce-the-deliverable");
@@ -682,7 +687,8 @@ mod tests {
     #[test]
     fn an_unrelated_change_reaches_no_goal() {
         let goal = goal_with(condition(&["free", "tier"], "a free tier becomes usable"));
-        let candidates = candidates_for_change(&[goal], "The office coffee machine was replaced on Tuesday");
+        let candidates =
+            candidates_for_change(&[goal], "The office coffee machine was replaced on Tuesday");
         assert!(
             candidates.is_empty(),
             "an unrelated change must not produce a candidate: {candidates:?}"
@@ -776,7 +782,10 @@ mod tests {
         assert!(query.contains("required payment"), "{query}");
         assert!(query.contains("Provider now offers a free tier"), "{query}");
         for decision in ["wait", "prepare", "act_within_authority", "ask_owner"] {
-            assert!(query.contains(decision), "the query must name {decision}: {query}");
+            assert!(
+                query.contains(decision),
+                "the query must name {decision}: {query}"
+            );
         }
     }
 
@@ -822,10 +831,7 @@ mod tests {
         assessed.last_assessed_at = Some(Utc::now());
         assessed.last_decision = Some("wait".to_string());
         goal.review_condition = Some(assessed);
-        assert!(matches!(
-            review_state(&goal),
-            ReviewState::Assessed { .. }
-        ));
+        assert!(matches!(review_state(&goal), ReviewState::Assessed { .. }));
     }
 
     /// Jcode's own conversation is not a change in the world.

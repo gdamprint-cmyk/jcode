@@ -12,7 +12,6 @@ fn strips_escape_and_bare_report_remnants() {
         ("[<65;50;24M", ""),
         ("hi[<65;50;24Mthere", "hithere"),
         ("[<65;50;24m", ""),
-
         // A torn SGR mouse report whose `[` was consumed by the previous read:
         // the mouse position arrives as bare text and must not reach the
         // composer.
@@ -267,7 +266,13 @@ fn multi_line_paste_payload_is_sanitized_wherever_it_is_substituted() {
 fn focus_report_shape_is_ordinary_text_and_must_survive() {
     // The negative control: these are all real text a user can type, and
     // they must reach the composer verbatim, character by character.
-    for text in ["[I]", "arr[I]", "x[O]", "[TODO]", "[I](https://example.com)"] {
+    for text in [
+        "[I]",
+        "arr[I]",
+        "x[O]",
+        "[TODO]",
+        "[I](https://example.com)",
+    ] {
         let mut app = create_test_app();
         for ch in text.chars() {
             super::handle_text_input(&mut app, &ch.to_string());

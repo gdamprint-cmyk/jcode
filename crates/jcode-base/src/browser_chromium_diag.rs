@@ -127,9 +127,8 @@ pub(super) fn inspect_user_data(
         // `/Users/u/Downloads/bridge`) that `Path::is_absolute` rejects. Those
         // records still mean "installed from another folder".
         let record_path = record["path"].as_str();
-        let cross_platform_absolute = record_path.is_some_and(|path| {
-            path.starts_with('/') || std::path::Path::new(path).is_absolute()
-        });
+        let cross_platform_absolute = record_path
+            .is_some_and(|path| path.starts_with('/') || std::path::Path::new(path).is_absolute());
         let state = if let Some(path) = record_path
             && cross_platform_absolute
             && Path::new(path) != expected

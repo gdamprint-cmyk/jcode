@@ -930,12 +930,8 @@ mod tests {
         // previous `.bak` when the primary already exists, so that path no
         // longer fails on the merged tree. The seed contract is checked
         // directly instead of through an artificial I/O error.
-        let phase2 = seed_spawn_lane(
-            "spawn-coordinator",
-            "blocked-worker",
-            "lane:2:parser",
-        )
-        .expect("phase-2 lane is unassigned and open");
+        let phase2 = seed_spawn_lane("spawn-coordinator", "blocked-worker", "lane:2:parser")
+            .expect("phase-2 lane is unassigned and open");
         assert!(phase2.contains("task later"));
         let coordinator_after = crate::todo::load_todos("spawn-coordinator").unwrap();
         assert_eq!(

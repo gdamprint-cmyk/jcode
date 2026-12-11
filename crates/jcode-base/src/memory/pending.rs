@@ -1272,7 +1272,9 @@ mod scoped_tests {
             assert_eq!(pending.count, 3, "the counts add up");
             assert!(
                 pending.memory_ids.contains(&"fact-1".to_string())
-                    && pending.memory_ids.contains(&"reopen:Goals worth reopening".to_string()),
+                    && pending
+                        .memory_ids
+                        .contains(&"reopen:Goals worth reopening".to_string()),
                 "both id sets are tracked: {:?}",
                 pending.memory_ids
             );

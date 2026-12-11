@@ -409,9 +409,11 @@ mod tests {
         let long = "🦀".repeat(MAX_MESSAGE_CHARS * 3 + 7);
         let parts = split_message(&long);
         assert!(parts.len() >= 3, "{} parts", parts.len());
-        assert!(parts
-            .iter()
-            .all(|part| part.chars().count() <= MAX_MESSAGE_CHARS));
+        assert!(
+            parts
+                .iter()
+                .all(|part| part.chars().count() <= MAX_MESSAGE_CHARS)
+        );
         assert_eq!(parts.concat(), long);
     }
 

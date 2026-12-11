@@ -413,20 +413,29 @@ impl MultiProvider {
         tools: &[ToolDefinition],
         mode: CompletionMode<'_>,
     ) -> Option<ProviderFailoverPrompt> {
-        if !crate::config::Config::load()
-            .provider
-            .auto_reset_only_when_no_routes
-        {
+        let config = crate::config::Config::load().provider;
+        if config.auto_reset_before_priority.is_none() && !config.auto_reset_only_when_no_routes {
             return None;
         }
         let (chars, tokens) = Self::estimate_request_input(messages, tools, mode);
-        self.cross_provider_pool_prompt(provider, provider, reason.to_owned(), chars, tokens)
+        self.pool_prompt_before_priority(
+            provider,
+            reason.to_owned(),
+            chars,
+            tokens,
+            config.auto_reset_before_priority,
+        )
     }
 
     /// Serialized size of the tool catalog as it travels on the wire: the per-tool
     /// payload plus the array's own brackets and commas.
     fn tool_catalog_chars(tools: &[ToolDefinition]) -> usize {
-        tools.iter().map(ToolDefinition::prompt_chars).sum::<usize>() + tools.len() + 1
+        tools
+            .iter()
+            .map(ToolDefinition::prompt_chars)
+            .sum::<usize>()
+            + tools.len()
+            + 1
     }
 
     /// Retry only before the stream is accepted, never replay partial output.
@@ -522,7 +531,8 @@ impl MultiProvider {
                 Self::tool_catalog_chars(tools),
             ),
         };
-        let body_clamped = image_clamp::clamp_outbound_request_body(messages, system_chars, tools_chars);
+        let body_clamped =
+            image_clamp::clamp_outbound_request_body(messages, system_chars, tools_chars);
         let messages: &[Message] = body_clamped.as_deref().unwrap_or(messages);
 
         // Deferred definitions are only meaningful to providers with native

@@ -97,7 +97,7 @@ pub(super) fn is_todo_confidence_summary_message(message: &str) -> bool {
 }
 
 fn is_incomplete_todo_poke(message: &str) -> bool {
-    let trimmed = message.trim();
+    let trimmed = crate::todo::unwrap_auto_poke_reminder(message);
     trimmed.starts_with("You have ")
         && trimmed
             .lines()
@@ -369,6 +369,7 @@ pub(super) fn create_transfer_session_from_parent(
     child.messages.clear();
     child.compaction = compaction.map(std::sync::Arc::new);
     child.system_prompt = parent.system_prompt.clone();
+    child.tool_allowlist = parent.tool_allowlist.clone();
     child.working_dir = parent.working_dir.clone();
     child.model = parent.model.clone();
     child.provider_key = parent.provider_key.clone();

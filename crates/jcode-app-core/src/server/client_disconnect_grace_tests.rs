@@ -332,7 +332,8 @@ async fn successor_claim_in_flight_blocks_destructive_cleanup() {
     let pause = crate::server::client_disconnect_grace_test_pause::Pause::new();
 
     let claim_gate = fixture.sessions.reserve(&fixture.id).await;
-    let cleanup = tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
+    let cleanup =
+        tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
 
     // Cleanup has answered its first ownership question (no successor) and is
     // about to take the claim gate. A live resume holds that gate from target
@@ -403,11 +404,19 @@ async fn successor_claim_in_window_survives_production_registry_shape() {
 
     // The disconnecting connection's record is gone before cleanup starts, as in
     // production.
-    assert!(fixture.connections.write().await.remove("original").is_some());
+    assert!(
+        fixture
+            .connections
+            .write()
+            .await
+            .remove("original")
+            .is_some()
+    );
 
     let pause = crate::server::client_disconnect_grace_test_pause::Pause::new();
     let claim_gate = fixture.sessions.reserve(&fixture.id).await;
-    let cleanup = tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
+    let cleanup =
+        tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
 
     pause.reached().await;
     fixture
@@ -454,7 +463,8 @@ async fn cleanup_removes_session_when_no_successor_claim_is_in_flight() {
     let _home = Home::new();
     let fixture = Fixture::new(true).await;
     let pause = crate::server::client_disconnect_grace_test_pause::Pause::new();
-    let cleanup = tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
+    let cleanup =
+        tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
 
     pause.reached().await;
     pause.release();
@@ -481,7 +491,8 @@ async fn parked_cleanup_removes_the_session_once_released_without_any_claim() {
     let _home = Home::new();
     let fixture = Fixture::new(true).await;
     let pause = crate::server::client_disconnect_grace_test_pause::Pause::new();
-    let cleanup = tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
+    let cleanup =
+        tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
 
     pause.reached().await;
     pause.release();
@@ -510,7 +521,8 @@ async fn parked_cleanup_finishes_once_the_claim_gate_is_released() {
     let pause = crate::server::client_disconnect_grace_test_pause::Pause::new();
 
     let claim_gate = fixture.sessions.reserve(&fixture.id).await;
-    let cleanup = tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
+    let cleanup =
+        tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
 
     pause.reached().await;
     // Cleanup has answered its first check and is waiting on the reservation.
@@ -541,13 +553,15 @@ async fn unrelated_session_claim_is_not_blocked_by_cleanup_teardown() {
         .register_new(other_id.clone(), Arc::clone(&other_agent))
         .await
         .expect("register unrelated session");
-    fixture.connections.write().await.insert(
-        "unrelated".into(),
-        connection("unrelated", &other_id),
-    );
+    fixture
+        .connections
+        .write()
+        .await
+        .insert("unrelated".into(), connection("unrelated", &other_id));
 
     let pause = crate::server::client_disconnect_grace_test_pause::Pause::new();
-    let cleanup = tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
+    let cleanup =
+        tokio::spawn(fixture.cleanup_future_with_race(true, Duration::ZERO, pause.clone()));
 
     // Cleanup is parked before it takes its own session's claim gate. An
     // unrelated session's claim must complete here, through the same

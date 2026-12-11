@@ -572,8 +572,7 @@ pub fn shared_server_update_candidate(is_selfdev_session: bool) -> Option<(PathB
             return Some(shared_server);
         }
     } else if let Some(shared_server) = shared_server
-        && (shared_server_channel_is_current_enough()
-            || shared_server_channel_newer_than_stable())
+        && (shared_server_channel_is_current_enough() || shared_server_channel_newer_than_stable())
     {
         return Some(shared_server);
     }

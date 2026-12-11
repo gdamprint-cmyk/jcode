@@ -431,8 +431,14 @@ mod tests {
             }
         });
         let out = dialect::apply(&schema, &registry::GEMINI);
-        assert_eq!(out["properties"]["lane_dependencies"]["type"], json!("array"));
-        assert_eq!(out["properties"]["lane_dependencies"]["nullable"], json!(true));
+        assert_eq!(
+            out["properties"]["lane_dependencies"]["type"],
+            json!("array")
+        );
+        assert_eq!(
+            out["properties"]["lane_dependencies"]["nullable"],
+            json!(true)
+        );
         // The rest of the constraint survives untouched.
         assert_eq!(out["properties"]["lane_dependencies"]["minItems"], json!(1));
         assert_eq!(

@@ -38,8 +38,8 @@
 
 use super::*;
 use crate::protocol::encode_event;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 

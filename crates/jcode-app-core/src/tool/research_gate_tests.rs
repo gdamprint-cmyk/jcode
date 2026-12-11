@@ -61,8 +61,14 @@ fn substantial_source_write_without_lookup_is_blocked() {
     let reason = research_gate::should_require_research("write", &payload, session)
         .expect("a substantial source write with no lookup must be blocked");
     assert!(reason.contains("RESEARCH-FIRST GATE"), "reason: {reason}");
-    assert!(reason.contains("websearch"), "reason must name the escape: {reason}");
-    assert!(reason.contains("webfetch"), "reason must name the escape: {reason}");
+    assert!(
+        reason.contains("websearch"),
+        "reason must name the escape: {reason}"
+    );
+    assert!(
+        reason.contains("webfetch"),
+        "reason must name the escape: {reason}"
+    );
     assert!(
         reason.len() < 1200,
         "reason is {} chars, over the ~1200 budget",
@@ -289,7 +295,9 @@ fn source_extension_coverage() {
             ".{ext} must be treated as source"
         );
     }
-    for ext in ["json", "toml", "yaml", "yml", "csv", "log", "txt", "ini", "xml"] {
+    for ext in [
+        "json", "toml", "yaml", "yml", "csv", "log", "txt", "ini", "xml",
+    ] {
         let payload = json!({
             "file_path": format!("C:\\repo\\data\\file.{ext}"),
             "content": substantial_content(),
@@ -430,7 +438,8 @@ fn trivial_writes_are_exempt_without_a_lookup() {
         });
         let blocked = research_gate::should_require_research("write", &payload, session).is_some();
         assert_eq!(
-            blocked, !is_test,
+            blocked,
+            !is_test,
             "{name}: expected {}",
             if is_test { "exempt" } else { "gated" }
         );
@@ -446,7 +455,9 @@ fn product_content() -> String {
     out.push_str("/// A typed public surface.\n");
     out.push_str("pub struct Config {\n    pub name: String,\n}\n\n");
     for i in 0..90 {
-        out.push_str(&format!("pub fn helper_{i}(value: u32) -> u32 {{ value + {i} }}\n"));
+        out.push_str(&format!(
+            "pub fn helper_{i}(value: u32) -> u32 {{ value + {i} }}\n"
+        ));
     }
     out
 }

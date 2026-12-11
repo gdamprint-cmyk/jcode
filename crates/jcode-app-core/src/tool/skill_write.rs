@@ -624,7 +624,8 @@ mod tests {
         let root = temp.path().join("skills");
 
         let mut create = req("ledger-demo");
-        create.content = Some("---\nname: ledger-demo\ndescription: A demo\n---\n\nBody\n".to_string());
+        create.content =
+            Some("---\nname: ledger-demo\ndescription: A demo\n---\n\nBody\n".to_string());
         create_skill(&root, &create, Some(&ledger)).expect("create");
 
         let mut patch = req("ledger-demo");
@@ -637,9 +638,8 @@ mod tests {
         let skill_md = root.join("ledger-demo").join("SKILL.md");
         let after_bytes = std::fs::read(&skill_md).unwrap();
         let expected_after = sha256_bytes(&after_bytes);
-        let expected_before = sha256_bytes(
-            b"---\nname: ledger-demo\ndescription: A demo\n---\n\nBody\n",
-        );
+        let expected_before =
+            sha256_bytes(b"---\nname: ledger-demo\ndescription: A demo\n---\n\nBody\n");
 
         let lines: Vec<serde_json::Value> = std::fs::read_to_string(&ledger)
             .expect("ledger written")
@@ -653,11 +653,15 @@ mod tests {
         assert_eq!(create_row["action"], "create");
         assert_eq!(create_row["skill"], "ledger-demo");
         assert_eq!(
-            create_row["before"][0]["sha256"], serde_json::Value::Null,
+            create_row["before"][0]["sha256"],
+            serde_json::Value::Null,
             "a created file had no before state"
         );
         assert_eq!(create_row["after"][0]["sha256"], expected_before);
-        assert_eq!(create_row["after"][0]["path"], skill_md.display().to_string());
+        assert_eq!(
+            create_row["after"][0]["path"],
+            skill_md.display().to_string()
+        );
 
         let patch_row = &lines[1];
         assert_eq!(patch_row["action"], "patch");

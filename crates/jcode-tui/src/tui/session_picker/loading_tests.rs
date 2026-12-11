@@ -24,7 +24,8 @@ fn load_session_summary_merges_debug_is_last_journal_entry_wins() {
     {
         let snapshot = temp.path().join("session_case1.json");
         let journal = temp.path().join("session_case1.journal.jsonl");
-        std::fs::write(&snapshot, snapshot_json("negctl_case1").as_bytes()).expect("write snapshot");
+        std::fs::write(&snapshot, snapshot_json("negctl_case1").as_bytes())
+            .expect("write snapshot");
         std::fs::write(
             &journal,
             concat!(
@@ -50,7 +51,8 @@ fn load_session_summary_merges_debug_is_last_journal_entry_wins() {
     {
         let snapshot = temp.path().join("session_case2.json");
         let journal = temp.path().join("session_case2.journal.jsonl");
-        std::fs::write(&snapshot, snapshot_json("negctl_case2").as_bytes()).expect("write snapshot");
+        std::fs::write(&snapshot, snapshot_json("negctl_case2").as_bytes())
+            .expect("write snapshot");
         std::fs::write(
             &journal,
             concat!(

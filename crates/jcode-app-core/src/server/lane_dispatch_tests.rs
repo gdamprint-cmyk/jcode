@@ -3,8 +3,8 @@ use crate::protocol::{ServerEvent, SwarmMemberRuntime};
 use crate::server::SwarmMember;
 use crate::todo::TodoItem;
 use std::collections::HashMap;
-use tokio::sync::mpsc;
 use std::time::Instant;
+use tokio::sync::mpsc;
 
 fn member(session_id: &str, swarm_id: &str, status: &str, owner: Option<&str>) -> SwarmMember {
     let (event_tx, _event_rx) = mpsc::unbounded_channel::<ServerEvent>();
@@ -149,8 +149,12 @@ fn cap_recovery_retires_idle_owned_slot_holders_only() {
         member("other-swarm", "swarm-2", "ready", Some("coord")),
     ]);
 
-    let candidates = capacity_recovery_candidates(&map, "coord", "swarm-1", &["excluded".to_string()]);
-    assert_eq!(candidates, vec!["idle-worker".to_string(), "legacy-idle".to_string()]);
+    let candidates =
+        capacity_recovery_candidates(&map, "coord", "swarm-1", &["excluded".to_string()]);
+    assert_eq!(
+        candidates,
+        vec!["idle-worker".to_string(), "legacy-idle".to_string()]
+    );
 
     // Negative control: the status filter is what carries the fix. Drop it and
     // the completed worker becomes a candidate, i.e. the rule would stop a

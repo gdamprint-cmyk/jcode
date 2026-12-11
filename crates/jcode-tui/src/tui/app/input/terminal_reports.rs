@@ -239,9 +239,10 @@ fn bare_terminal_report_length(bytes: &[u8]) -> Option<usize> {
     }
     // Mouse/paste/cursor/focus reports carry digits, `;`, `:`, and an optional
     // leading `<`. Reject anything with other parameter bytes.
-    if !params.iter().all(|byte| {
-        byte.is_ascii_digit() || *byte == b';' || *byte == b':' || *byte == b'<'
-    }) {
+    if !params
+        .iter()
+        .all(|byte| byte.is_ascii_digit() || *byte == b';' || *byte == b':' || *byte == b'<')
+    {
         return None;
     }
     // The finals terminals emit for the reporting modes jcode enables, plus

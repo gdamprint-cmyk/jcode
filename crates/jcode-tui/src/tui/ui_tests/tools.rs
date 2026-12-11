@@ -1475,8 +1475,7 @@ fn test_tool_summary_mcp_names_the_concrete_tool() {
     // The tool name always leads; the essence follows while the row has room.
     let wide = tools_ui::get_tool_summary_with_budget(&pair, 50, Some(80));
     assert_eq!(
-        wide,
-        "cgrep / cgrep_agent_locate · find the label",
+        wide, "cgrep / cgrep_agent_locate · find the label",
         "summary={wide:?}"
     );
     // Below the combined length the row degrades by truncation, and the name is
@@ -1504,8 +1503,7 @@ fn test_tool_summary_mcp_names_the_concrete_tool() {
     };
     let summary = tools_ui::get_tool_summary_with_budget(&dispatch, 50, Some(80));
     assert_eq!(
-        summary,
-        "cgrep / cgrep_agent_locate · find the label",
+        summary, "cgrep / cgrep_agent_locate · find the label",
         "summary={summary:?}"
     );
 
@@ -1571,7 +1569,10 @@ fn render_tool_message_mcp_row_keeps_the_tool_name_with_intent() {
     let lines = render_tool_message(&msg, 120, crate::config::DiffDisplayMode::Off);
     let rendered = extract_line_text(&lines[0]);
 
-    assert!(rendered.contains("cgrep_agent_locate"), "rendered={rendered}");
+    assert!(
+        rendered.contains("cgrep_agent_locate"),
+        "rendered={rendered}"
+    );
     assert!(!rendered.contains("call cgrep"), "rendered={rendered}");
 }
 
@@ -1604,7 +1605,10 @@ fn render_tool_message_mcp_row_keeps_the_tool_name_without_intent() {
     let lines = render_tool_message(&msg, 120, crate::config::DiffDisplayMode::Off);
     let rendered = extract_line_text(&lines[0]);
 
-    assert!(rendered.contains("mcp_call: cgrep / cgrep_agent_locate"), "rendered={rendered}");
+    assert!(
+        rendered.contains("mcp_call: cgrep / cgrep_agent_locate"),
+        "rendered={rendered}"
+    );
     assert!(!rendered.contains("call cgrep"), "rendered={rendered}");
 }
 

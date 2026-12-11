@@ -5,7 +5,11 @@ pub(super) fn repository() -> (tempfile::TempDir, tempfile::TempDir, RepoManifes
     let stage = tempfile::tempdir().unwrap();
     git(root.path(), &["init", "--quiet"]).unwrap();
     git(root.path(), &["config", "user.name", "Cloud Test"]).unwrap();
-    git(root.path(), &["config", "user.email", "cloud@example.invalid"]).unwrap();
+    git(
+        root.path(),
+        &["config", "user.email", "cloud@example.invalid"],
+    )
+    .unwrap();
     // Git on Windows may apply core.autocrlf to a fresh repository. Disable it
     // so test fixtures keep the exact bytes the assertions expect.
     git(root.path(), &["config", "core.autocrlf", "false"]).unwrap();

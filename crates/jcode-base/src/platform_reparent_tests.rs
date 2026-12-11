@@ -175,9 +175,7 @@ fn multiplexer_ancestor_is_a_console_parent() {
 
     // The live predicate, with the synthetic PID accepted through the same name
     // check the real one uses.
-    let is_console = |pid: u32| {
-        pid == MULTIPLEXER_PID && CONSOLE_PARENTS.contains(&"herdr")
-    };
+    let is_console = |pid: u32| pid == MULTIPLEXER_PID && CONSOLE_PARENTS.contains(&"herdr");
 
     let target = nearest_console_ancestor(&parents, SELF_PID, is_console)
         .expect("a multiplexer that owns the pane PTY must be a reparent target");
@@ -196,7 +194,8 @@ fn live_reparent_target_is_a_console_ancestor() {
         "the reparent target must be a console program (pid {target})"
     );
     assert_ne!(
-        target, std::process::id(),
+        target,
+        std::process::id(),
         "the reparent target must not be this process"
     );
 
@@ -252,7 +251,9 @@ fn reparented_child_gets_valid_standard_handles() {
                 continue;
             }
             let file_type = unsafe { GetFileType(handle) };
-            report.push_str(&format!("{name}: handle_is_null=false file_type={file_type}\n"));
+            report.push_str(&format!(
+                "{name}: handle_is_null=false file_type={file_type}\n"
+            ));
         }
         if let Ok(path) = std::env::var(REPORT_ENV) {
             let _ = std::fs::write(path, report);

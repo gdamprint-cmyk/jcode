@@ -47,10 +47,7 @@ fn mcp_tool_row_reaches_the_painted_screen_with_its_tool_name() {
     let _guard = rt.enter();
     let mut remote = crate::tui::backend::RemoteConnection::dummy();
 
-    app.handle_server_event(
-        mcp_tool_call_event("live_mcp", "mcp"),
-        &mut remote,
-    );
+    app.handle_server_event(mcp_tool_call_event("live_mcp", "mcp"), &mut remote);
     app.handle_server_event(
         crate::protocol::ServerEvent::ToolInput {
             id: Some("live_mcp".to_string()),
@@ -102,10 +99,7 @@ fn non_mcp_row_on_the_same_screen_keeps_its_own_name() {
     let _guard = rt.enter();
     let mut remote = crate::tui::backend::RemoteConnection::dummy();
 
-    app.handle_server_event(
-        mcp_tool_call_event("live_mcp2", "mcp"),
-        &mut remote,
-    );
+    app.handle_server_event(mcp_tool_call_event("live_mcp2", "mcp"), &mut remote);
     app.handle_server_event(
         crate::protocol::ServerEvent::ToolInput {
             id: Some("live_mcp2".to_string()),

@@ -1,4 +1,4 @@
-﻿// reference: https://socket.io/docs/v4/connection-state-recovery
+// reference: https://socket.io/docs/v4/connection-state-recovery
 //! The server's durable mapping from a client instance to its session.
 //!
 //! MEASURED 2026-11-17: a reconnecting client whose `SessionId` frame was
@@ -109,10 +109,7 @@ mod tests {
     #[tokio::test]
     async fn missing_instance_resolves_to_nothing() {
         let map = new_client_instance_sessions();
-        assert_eq!(
-            lookup_client_instance_session(&map, None).await,
-            None
-        );
+        assert_eq!(lookup_client_instance_session(&map, None).await, None);
         assert_eq!(
             lookup_client_instance_session(&map, Some("unknown")).await,
             None

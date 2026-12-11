@@ -328,7 +328,10 @@ pub fn would_downgrade(candidate: &str, live: &str) -> Result<bool> {
 /// by the other direction.
 pub fn guard_landing_target_is_not_a_downgrade(candidate: &str) -> Result<()> {
     let mut checked: Vec<String> = Vec::new();
-    for live in [crate::read_shared_server_version()?, crate::read_current_version()?] {
+    for live in [
+        crate::read_shared_server_version()?,
+        crate::read_current_version()?,
+    ] {
         let Some(live) = live else {
             continue;
         };
@@ -501,7 +504,11 @@ pub fn landing_command(target_version: &str) -> Result<std::process::Command> {
         anyhow::bail!("Version binary not found at {:?}", binary);
     }
     let mut command = std::process::Command::new(binary);
-    command.arg("server").arg("land").arg(target_version).arg("--json");
+    command
+        .arg("server")
+        .arg("land")
+        .arg(target_version)
+        .arg("--json");
     Ok(command)
 }
 
@@ -890,11 +897,8 @@ impl LandingSession {
     /// never the other way round.
     pub fn verify_and_activate(&mut self, timeout: std::time::Duration) -> Result<LandingOutcome> {
         let target = self.transaction.target_version.clone();
-        let identity = wait_for_daemon_identity(
-            &target,
-            self.transaction.handoff_requested_at,
-            timeout,
-        )?;
+        let identity =
+            wait_for_daemon_identity(&target, self.transaction.handoff_requested_at, timeout)?;
         log_landing_step(&format!(
             "daemon verified: pid={} version={} git_hash={}",
             identity.pid, identity.version, identity.git_hash

@@ -618,7 +618,10 @@ fn test_list_claude_code_sessions_uses_live_transcripts_when_index_is_stale() {
         .iter()
         .find(|session| session.session_id == "live-session-1")
         .expect("indexed live transcript should be discovered");
-    assert_eq!(Path::new(&indexed.full_path), indexed_session_path.as_path());
+    assert_eq!(
+        Path::new(&indexed.full_path),
+        indexed_session_path.as_path()
+    );
     assert_eq!(
         indexed.summary.as_deref(),
         Some("Investigate the login bug")

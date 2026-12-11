@@ -243,7 +243,8 @@ impl App {
             let normalized = effort.trim();
             if normalized.eq_ignore_ascii_case("swarm") {
                 ladder.push("swarm");
-            } else if let Some(static_effort) = jcode_provider_core::canonical_reasoning_effort(normalized)
+            } else if let Some(static_effort) =
+                jcode_provider_core::canonical_reasoning_effort(normalized)
             {
                 ladder.push(static_effort);
             }
@@ -675,6 +676,10 @@ impl crate::tui::TuiState for App {
 
     fn justrust_status(&self) -> Option<&crate::tui::justrust_status::StatusRow> {
         self.justrust_status.row()
+    }
+
+    fn plan_balance_row(&self) -> Option<&str> {
+        self.pinned_plan_balance_row.as_deref()
     }
 
     fn sync_wait_ratio_row(&self) -> Option<&crate::tui::sync_wait_ratio::SyncWaitRow> {

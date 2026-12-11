@@ -1,6 +1,8 @@
 // reference: no prior art on the web - merge reconciliation of fork 90c2e3d5a (client_writer_task.rs, read this session) with upstream history_paging extraction (read via git this session)
 use super::ClientConnectionInfo;
 use super::SessionAgents;
+use super::client_writer_task::ClientWriter;
+use super::provider_control::provider_effort_ladder;
 use super::server_has_newer_binary;
 use crate::agent::Agent;
 use crate::bus::Bus;
@@ -10,8 +12,6 @@ use crate::protocol::{
 };
 use crate::provider::Provider;
 use crate::session::{Session, SessionStatus};
-use super::client_writer_task::ClientWriter;
-use super::provider_control::provider_effort_ladder;
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
@@ -254,10 +254,7 @@ async fn build_model_catalog(
         available_reasoning_efforts,
     ) = {
         match live {
-            Some((
-                catalog,
-                (credential, tier, tiers, effort, email, account_label, efforts),
-            )) => {
+            Some((catalog, (credential, tier, tiers, effort, email, account_label, efforts))) => {
                 let catalog = catalog.snapshot();
                 (
                     catalog.provider_name,

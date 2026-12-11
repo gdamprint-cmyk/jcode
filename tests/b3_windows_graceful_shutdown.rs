@@ -145,8 +145,7 @@ fn windows_console_ctrl_event_restores_terminal_modes_before_exit() {
     );
 
     assert_eq!(
-        exit_code as u32,
-        EXPECTED_EXIT_CODE,
+        exit_code as u32, EXPECTED_EXIT_CODE,
         "unexpected child exit code: {exit_code:#x}"
     );
 }

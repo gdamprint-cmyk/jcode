@@ -17,11 +17,13 @@ const RELOAD_HANDOFF_EVENT_POLL_MS: i32 = 100;
 const RELOAD_MARKER_DEAD_PID_GRACE: Duration = Duration::from_secs(10);
 
 fn reload_marker_age(state: &ReloadState) -> Option<Duration> {
-    chrono::DateTime::parse_from_rfc3339(&state.timestamp).ok().and_then(|written| {
-        (chrono::Utc::now() - written.with_timezone(&chrono::Utc))
-            .to_std()
-            .ok()
-    })
+    chrono::DateTime::parse_from_rfc3339(&state.timestamp)
+        .ok()
+        .and_then(|written| {
+            (chrono::Utc::now() - written.with_timezone(&chrono::Utc))
+                .to_std()
+                .ok()
+        })
 }
 
 pub fn reload_marker_path() -> PathBuf {

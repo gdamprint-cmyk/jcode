@@ -93,7 +93,9 @@ fn a_successful_landing_moves_both_channel_families_to_the_target() {
             Some("bbb2222-dirty-3333")
         );
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("bbb2222-dirty-3333")
         );
         // The journal is cleared: the transaction committed.
@@ -138,7 +140,9 @@ fn a_failed_handoff_leaves_the_client_channels_on_the_old_version() {
         );
         // The daemon channel was restored too, so the two agree again.
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("aaa1111-dirty-2222"),
             "a rolled-back landing must restore the daemon channel"
         );
@@ -203,13 +207,17 @@ fn recovery_rolls_back_when_the_daemon_does_not_run_the_target() {
         // The daemon never came up: the identity is from a different build.
         publish_identity("ccc3333", Utc::now());
 
-        let recovery = recover_landing().expect("recover").expect("a recovery happened");
+        let recovery = recover_landing()
+            .expect("recover")
+            .expect("a recovery happened");
         assert!(
             matches!(recovery, LandingRecovery::RollBack { .. }),
             "expected a rollback, got {recovery:?}"
         );
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("aaa1111-dirty-2222"),
             "recovery must restore the daemon channel"
         );
@@ -235,12 +243,15 @@ fn recovery_completes_forward_when_the_daemon_already_runs_the_target() {
         let mut transaction = begin_landing("bbb2222-dirty-3333", None).expect("begin");
         prepare_shared_server(&mut transaction, "bbb2222-dirty-3333").expect("prepare");
         record_handoff_requested(&mut transaction).expect("handoff");
-        advance_landing(&mut transaction, LandingPhase::DaemonVerified, "verified").expect("advance");
+        advance_landing(&mut transaction, LandingPhase::DaemonVerified, "verified")
+            .expect("advance");
         activate_client_channels(&mut transaction, "bbb2222-dirty-3333").expect("activate");
         // The daemon really does run the target.
         publish_identity("bbb2222", Utc::now());
 
-        let recovery = recover_landing().expect("recover").expect("a recovery happened");
+        let recovery = recover_landing()
+            .expect("recover")
+            .expect("a recovery happened");
         assert!(
             matches!(recovery, LandingRecovery::CompleteForward { .. }),
             "expected a forward completion, got {recovery:?}"
@@ -250,7 +261,9 @@ fn recovery_completes_forward_when_the_daemon_already_runs_the_target() {
             Some("bbb2222-dirty-3333")
         );
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("bbb2222-dirty-3333")
         );
         assert!(load_landing_transaction().expect("load").is_none());
@@ -290,13 +303,17 @@ fn recovery_rolls_back_when_the_handoff_was_never_requested() {
         // accepted on its own. It is still not proof.
         publish_identity("bbb2222", Utc::now());
 
-        let recovery = recover_landing().expect("recover").expect("a recovery happened");
+        let recovery = recover_landing()
+            .expect("recover")
+            .expect("a recovery happened");
         assert!(
             matches!(recovery, LandingRecovery::RollBack { .. }),
             "an unproven daemon must never complete the landing forward, got {recovery:?}"
         );
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("aaa1111-dirty-2222"),
             "recovery must restore the daemon channel"
         );
@@ -333,7 +350,9 @@ fn the_selfdev_reload_journals_before_moving_the_daemon_channel() {
             "the journal must exist before any channel moves"
         );
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("aaa1111-dirty-2222"),
             "beginning the landing must not move the daemon channel"
         );
@@ -342,10 +361,14 @@ fn the_selfdev_reload_journals_before_moving_the_daemon_channel() {
         // journal naming the new phase, so recovery knows what to undo.
         prepare_shared_server(&mut transaction, "bbb2222-dirty-3333").expect("prepare");
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("bbb2222-dirty-3333")
         );
-        let journal = load_landing_transaction().expect("load").expect("journal survives prepare");
+        let journal = load_landing_transaction()
+            .expect("load")
+            .expect("journal survives prepare");
         assert!(journal.shared_server_moved());
         assert!(!journal.clients_moved());
 
@@ -355,7 +378,8 @@ fn the_selfdev_reload_journals_before_moving_the_daemon_channel() {
 
         // Success clears the journal AFTER the client channels moved.
         record_handoff_requested(&mut transaction).expect("handoff");
-        advance_landing(&mut transaction, LandingPhase::DaemonVerified, "verified").expect("advance");
+        advance_landing(&mut transaction, LandingPhase::DaemonVerified, "verified")
+            .expect("advance");
         activate_client_channels(&mut transaction, "bbb2222-dirty-3333").expect("activate");
         clear_landing_transaction().expect("clear");
         assert!(load_landing_transaction().expect("load").is_none());
@@ -406,7 +430,9 @@ fn the_client_channels_do_not_move_without_a_proven_daemon() {
             "a failed landing must leave the client on the old version"
         );
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("bbb2222-dirty-3333"),
             "the daemon channel stays moved until rollback runs"
         );
@@ -414,7 +440,9 @@ fn the_client_channels_do_not_move_without_a_proven_daemon() {
         // Rollback restores it, using the same journal the crash path reads.
         rollback_landing(&transaction).expect("rollback");
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("aaa1111-dirty-2222")
         );
         assert_eq!(
@@ -428,9 +456,13 @@ fn the_client_channels_do_not_move_without_a_proven_daemon() {
 #[test]
 fn a_second_landing_cannot_start_while_one_holds_the_lock() {
     with_temp_jcode_home(|| {
-        let lock = LandingLock::try_acquire().expect("acquire").expect("lock acquired");
+        let lock = LandingLock::try_acquire()
+            .expect("acquire")
+            .expect("lock acquired");
         assert!(
-            LandingLock::try_acquire().expect("second acquire").is_none(),
+            LandingLock::try_acquire()
+                .expect("second acquire")
+                .is_none(),
             "a second landing must not be able to take the lock"
         );
         drop(lock);
@@ -474,7 +506,9 @@ fn staging_a_build_moves_no_channel() {
             "staging must not move the client channel"
         );
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("aaa1111-dirty-2222"),
             "staging must not move the daemon channel"
         );
@@ -516,7 +550,9 @@ fn the_staged_build_is_the_landing_target_not_the_current_channel() {
             Some("bbb2222-dirty-3333")
         );
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("bbb2222-dirty-3333")
         );
     });
@@ -699,7 +735,9 @@ fn a_pinned_selfdev_daemon_refuses_the_release_landing_and_moves_nothing() {
         // NOTHING moved: the daemon channel, the client channel and the
         // stable channel all still name the pinned build.
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("aaa1111-dirty-2222"),
             "a refused landing must not move the daemon channel"
         );
@@ -750,7 +788,9 @@ fn an_unpinned_daemon_lands_the_release_and_moves_both_channel_families() {
 
         assert_eq!(landed.as_deref(), Some("1.2.3"));
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("1.2.3"),
             "the daemon channel must name the landed release"
         );
@@ -793,7 +833,9 @@ fn a_rolled_back_landing_leaves_every_channel_on_the_previous_version() {
             "unexpected error: {error}"
         );
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("1.1.0"),
             "a rolled-back landing must leave the daemon channel alone"
         );
@@ -837,7 +879,9 @@ fn the_pin_override_lets_the_main_channel_land_over_a_pinned_daemon() {
 
         assert!(landed, "the main channel must land over a pinned daemon");
         assert_eq!(
-            read_shared_server_version().expect("read shared").as_deref(),
+            read_shared_server_version()
+                .expect("read shared")
+                .as_deref(),
             Some("main-abc1234")
         );
         assert_eq!(

@@ -58,7 +58,8 @@ impl Pause {
 
     /// Cleanup side: report that teardown finished.
     pub(crate) fn mark_finished(&self) {
-        self.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.finished
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test side: did cleanup run its teardown?

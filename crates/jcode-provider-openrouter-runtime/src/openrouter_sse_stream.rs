@@ -73,7 +73,9 @@ impl RetryDelay {
     }
 
     fn take(self) -> Option<std::time::Duration> {
-        let remaining = self.deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
         (remaining > std::time::Duration::ZERO).then_some(remaining)
     }
 }
@@ -313,7 +315,8 @@ async fn stream_response(
         // untouched (`x-ratelimit-remaining-requests: 396/400`). The loop still
         // bounds the TOTAL wait: `RetryAfter::MAX_RETRY_HONORED` caps the hint,
         // and a long hint is spent once and never refreshed by the stale value.
-        let retry_after = jcode_provider_core::retry_after::retry_after_uncapped(response.headers());
+        let retry_after =
+            jcode_provider_core::retry_after::retry_after_uncapped(response.headers());
         let body = jcode_base::util::http_error_body(response, "HTTP error").await;
         let hint = if azure_responses {
             match status.as_u16() {

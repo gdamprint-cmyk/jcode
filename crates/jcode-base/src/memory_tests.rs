@@ -15,7 +15,9 @@ fn explicit_memory_attribution_requires_the_prompt_marker() {
     assert!(!has_explicit_memory_attribution(
         "I remember this from memory, but nothing was recalled."
     ));
-    assert!(!has_explicit_memory_attribution("🧠 From memory — no bold marker"));
+    assert!(!has_explicit_memory_attribution(
+        "🧠 From memory — no bold marker"
+    ));
 }
 use crate::message::{ContentBlock, Message, Role};
 use serde_json::json;

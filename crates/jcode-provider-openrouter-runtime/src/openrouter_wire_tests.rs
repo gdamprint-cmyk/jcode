@@ -299,7 +299,8 @@ fn nous_and_opencode_profiles_forward_the_selected_rung_end_to_end() {
             let body: serde_json::Value =
                 serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
             assert_eq!(
-                body.get("reasoning_effort").and_then(|value| value.as_str()),
+                body.get("reasoning_effort")
+                    .and_then(|value| value.as_str()),
                 Some(selected),
                 "profile={profile} selected={selected} reached the wire as {body}"
             );

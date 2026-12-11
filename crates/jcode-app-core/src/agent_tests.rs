@@ -1738,8 +1738,10 @@ async fn new_session_provider_key_uses_instance_profile_not_process_env_namespac
     crate::env::set_var("JCODE_RUNTIME_PROVIDER", "openai-compatible");
 
     // The runtime instance actually serves the minimax profile.
-    let provider: Arc<dyn Provider> =
-        Arc::new(InstanceProfileProvider::new("MiniMax-M3.1-Flash", Some("minimax")));
+    let provider: Arc<dyn Provider> = Arc::new(InstanceProfileProvider::new(
+        "MiniMax-M3.1-Flash",
+        Some("minimax"),
+    ));
     let registry = Registry::new(provider.clone()).await;
     let agent = Agent::new(provider, registry);
 
@@ -1758,8 +1760,10 @@ async fn new_session_provider_key_uses_instance_profile_not_process_env_namespac
     // path in isolation instead of re-observing the same dirty namespace.
     crate::env::remove_var("JCODE_OPENROUTER_CACHE_NAMESPACE");
     crate::env::remove_var("JCODE_RUNTIME_PROVIDER");
-    let plain: Arc<dyn Provider> =
-        Arc::new(InstanceProfileProvider::new("anthropic/claude-sonnet-4", None));
+    let plain: Arc<dyn Provider> = Arc::new(InstanceProfileProvider::new(
+        "anthropic/claude-sonnet-4",
+        None,
+    ));
     let plain_registry = Registry::new(plain.clone()).await;
     let plain_agent = Agent::new(plain, plain_registry);
     assert_eq!(
@@ -1909,7 +1913,8 @@ async fn build_memory_prompt_nonblocking_delivers_pending_memory_without_waiting
     assert!(crate::memory::is_memory_injected(&session_id, &entry.id));
     // A second iteration must not deliver it again.
     assert!(
-        agent.build_memory_prompt_nonblocking(&tool_loop_messages, None)
+        agent
+            .build_memory_prompt_nonblocking(&tool_loop_messages, None)
             .is_none(),
         "a consumed payload must not be delivered twice"
     );

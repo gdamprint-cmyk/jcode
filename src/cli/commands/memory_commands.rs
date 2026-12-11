@@ -184,10 +184,7 @@ pub(super) async fn run_memory_command_for_dir(
                 &memories,
             ) {
                 crate::tool::memory_write_gate::GateOutcome::Allowed => {}
-                crate::tool::memory_write_gate::GateOutcome::Pending {
-                    request_id,
-                    reason,
-                } => {
+                crate::tool::memory_write_gate::GateOutcome::Pending { request_id, reason } => {
                     println!("{reason}");
                     println!(
                         "Nothing was imported. Re-run the same command after approving \

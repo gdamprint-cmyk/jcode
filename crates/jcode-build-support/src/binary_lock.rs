@@ -11,8 +11,8 @@
 // The holder is NEVER killed - it is a real live session.
 use anyhow::Result;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 use std::sync::atomic::AtomicU32;
+use std::time::{Duration, SystemTime};
 
 /// A PROCESS-WIDE sequence number for the quarantine destination names.
 ///
@@ -393,9 +393,10 @@ mod tests {
 
         let temp = tempfile::tempdir().expect("tempdir");
         let binary = temp.path().join("jcode.exe");
-        let system_root =
-            std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        let shell = std::path::Path::new(&system_root).join("System32").join("cmd.exe");
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let shell = std::path::Path::new(&system_root)
+            .join("System32")
+            .join("cmd.exe");
         std::fs::copy(&shell, &binary).expect("copy the shell as the fixture binary");
 
         let mut holder = std::process::Command::new(&binary)
@@ -443,7 +444,10 @@ mod tests {
 
         std::fs::write(&binary, b"first").expect("write");
         let first = rename_binary_aside(&binary).expect("first quarantine");
-        assert!(first.exists(), "the first quarantine must leave the binary behind");
+        assert!(
+            first.exists(),
+            "the first quarantine must leave the binary behind"
+        );
 
         // A new build put a fresh binary at the original path.
         std::fs::write(&binary, b"second").expect("write");
@@ -452,7 +456,10 @@ mod tests {
             second != first,
             "the second quarantine must land on a DIFFERENT name, otherwise it collides"
         );
-        assert!(second.exists(), "the second quarantine must leave the binary behind");
+        assert!(
+            second.exists(),
+            "the second quarantine must leave the binary behind"
+        );
         assert_eq!(
             std::fs::read(&second).expect("read second"),
             b"second",
@@ -500,9 +507,10 @@ mod tests {
 
         let temp = tempfile::tempdir().expect("tempdir");
         let binary = temp.path().join("jcode.exe");
-        let system_root =
-            std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        let shell = std::path::Path::new(&system_root).join("System32").join("cmd.exe");
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let shell = std::path::Path::new(&system_root)
+            .join("System32")
+            .join("cmd.exe");
         std::fs::copy(&shell, &binary).expect("copy the shell as the fixture binary");
 
         let mut holder = std::process::Command::new(&binary)
@@ -516,7 +524,10 @@ mod tests {
         // file KEEPS the running image: the handle follows the file.
         let first = rename_binary_aside(&binary).expect("first quarantine");
         assert!(!binary.exists(), "the original path must be free for cargo");
-        assert!(first.exists(), "the first quarantine must leave the binary behind");
+        assert!(
+            first.exists(),
+            "the first quarantine must leave the binary behind"
+        );
         assert!(
             holder.try_wait().expect("holder status").is_none(),
             "the process holding the binary must still be running: renaming, never killing"
@@ -534,7 +545,10 @@ mod tests {
              with the running image the first quarantine left behind"
         );
         assert!(!binary.exists(), "the original path must be free for cargo");
-        assert!(second.exists(), "the second quarantine must leave the binary behind");
+        assert!(
+            second.exists(),
+            "the second quarantine must leave the binary behind"
+        );
         assert_eq!(
             std::fs::read(&second).expect("read second"),
             b"second build",
@@ -569,7 +583,10 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let binary = temp.path().join("jcode.exe");
         assert!(!is_locked(&binary));
-        assert_eq!(prepare_binary_for_overwrite(&binary).expect("prepare"), None);
+        assert_eq!(
+            prepare_binary_for_overwrite(&binary).expect("prepare"),
+            None
+        );
     }
 
     // ---- the quarantine reclamation -------------------------------------------------
@@ -594,7 +611,10 @@ mod tests {
     fn the_quarantine_pattern_matches_both_formats_and_nothing_else() {
         assert!(is_quarantine_name("jcode.exe", "jcode.exe.locked-42572"));
         assert!(is_quarantine_name("jcode.exe", "jcode.exe.locked-42572-0"));
-        assert!(is_quarantine_name("jcode.exe", "jcode.exe.locked-42572-123"));
+        assert!(is_quarantine_name(
+            "jcode.exe",
+            "jcode.exe.locked-42572-123"
+        ));
 
         // The NEGATIVE CONTROL: the artifacts that share the directory must
         // never match. MEASURED 2026-11-17 on this host.
@@ -667,7 +687,11 @@ mod tests {
         let dir = temp.path();
 
         let old = dir.join("jcode.exe.locked-42572-0");
-        write_with_mtime(&old, b"binary", QUARANTINE_MAX_AGE + Duration::from_secs(3600));
+        write_with_mtime(
+            &old,
+            b"binary",
+            QUARANTINE_MAX_AGE + Duration::from_secs(3600),
+        );
 
         let reclaimed = reclaim_quarantines_in(dir, "jcode.exe");
 
@@ -690,7 +714,11 @@ mod tests {
 
         let reclaimed = reclaim_quarantines_in(dir, "jcode.exe");
 
-        assert_eq!(reclaimed.len(), 1, "the pre-fix format must be reclaimed too");
+        assert_eq!(
+            reclaimed.len(),
+            1,
+            "the pre-fix format must be reclaimed too"
+        );
         assert!(!legacy.exists());
     }
 
@@ -720,9 +748,10 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let dir = temp.path();
         let binary = dir.join("jcode.exe");
-        let system_root =
-            std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        let shell = std::path::Path::new(&system_root).join("System32").join("cmd.exe");
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let shell = std::path::Path::new(&system_root)
+            .join("System32")
+            .join("cmd.exe");
         std::fs::copy(&shell, &binary).expect("copy the shell as the fixture binary");
 
         let mut holder = std::process::Command::new(&binary)

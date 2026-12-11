@@ -1416,7 +1416,9 @@ fn nous_and_opencode_profiles_expose_full_openai_effort_ladder() {
             .expect("model switch should succeed on a compat profile");
         assert_eq!(
             provider.available_efforts(),
-            vec!["none", "minimal", "low", "medium", "high", "xhigh", "max", "swarm"],
+            vec![
+                "none", "minimal", "low", "medium", "high", "xhigh", "max", "swarm"
+            ],
             "{profile} should expose the full OpenAI reasoning vocabulary"
         );
         provider

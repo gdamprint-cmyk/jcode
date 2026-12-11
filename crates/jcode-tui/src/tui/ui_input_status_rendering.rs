@@ -172,6 +172,8 @@ pub(in super::super) fn draw_status(
             }
             ProcessingStatus::Streaming => {
                 let mut snapshot = live_status_snapshot(app, elapsed);
+                // Serverless renders exactly like a local turn: same phase,
+                // same live token counters (polled from the gateway).
                 snapshot.phase = "streaming".into();
                 if app.stream_reveal_pending() {
                     snapshot.stream_message_ended = false;

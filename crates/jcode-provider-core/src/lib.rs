@@ -61,8 +61,8 @@ pub use models::{
 pub use reasoning::{
     ANTIGRAVITY_EFFORT_SUFFIXES, DEEPSEEK_SELECTABLE_EFFORTS, MINIMAX_SELECTABLE_EFFORTS,
     OPENAI_SELECTABLE_EFFORTS, OPENROUTER_SELECTABLE_EFFORTS, anthropic_selectable_efforts,
-    antigravity_efforts_from_catalog,
-    canonical_reasoning_effort, inferred_reasoning_efforts, split_antigravity_model_effort,
+    antigravity_efforts_from_catalog, canonical_reasoning_effort, inferred_reasoning_efforts,
+    split_antigravity_model_effort,
 };
 pub use selection::{
     ActiveProvider, ProviderAvailability, auto_default_provider, cli_provider_arg_for_session_key,
@@ -101,6 +101,13 @@ pub trait Provider: Send + Sync {
     /// Such backends receive user conversation input, not Jcode's inference
     /// prompt, tools, memory injections, or synthetic continuation requests.
     fn owns_agent_loop(&self) -> bool {
+        false
+    }
+
+    /// Whether streamed reasoning and tool events only mirror a remote agent
+    /// loop for display. The remote side keeps the authoritative transcript,
+    /// so Jcode must render them but persist only the final assistant text.
+    fn relays_remote_agent_activity(&self) -> bool {
         false
     }
 

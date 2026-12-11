@@ -475,7 +475,9 @@ fn compact_tool_input_for_display(name: &str, input: &serde_json::Value) -> serd
                 input
                     .get("intent")
                     .and_then(|v| v.as_str())
-                    .map(|s| serde_json::Value::String(crate::util::truncate_str(s, 200).to_string()))
+                    .map(|s| {
+                        serde_json::Value::String(crate::util::truncate_str(s, 200).to_string())
+                    })
                     .unwrap_or(serde_json::Value::Null),
             ),
             (
@@ -483,7 +485,9 @@ fn compact_tool_input_for_display(name: &str, input: &serde_json::Value) -> serd
                 input
                     .get("query")
                     .and_then(|v| v.as_str())
-                    .map(|s| serde_json::Value::String(crate::util::truncate_str(s, 200).to_string()))
+                    .map(|s| {
+                        serde_json::Value::String(crate::util::truncate_str(s, 200).to_string())
+                    })
                     .unwrap_or(serde_json::Value::Null),
             ),
             (
@@ -618,7 +622,10 @@ mod tests {
         );
         compact_display_message_tool_data(&mut message);
         let tool = message.tool_data.as_ref().expect("tool data");
-        assert_eq!(tool.input.get("server").and_then(|v| v.as_str()), Some("cgrep"));
+        assert_eq!(
+            tool.input.get("server").and_then(|v| v.as_str()),
+            Some("cgrep")
+        );
         assert_eq!(
             tool.input.get("tool").and_then(|v| v.as_str()),
             Some("cgrep_agent_locate")
@@ -634,19 +641,9 @@ mod tests {
         );
         // Compaction runs on every push AND on restore, so a second pass must
         // not add anything: otherwise a row would grow each reload.
-        let once = message
-            .tool_data
-            .as_ref()
-            .expect("tool data")
-            .input
-            .clone();
+        let once = message.tool_data.as_ref().expect("tool data").input.clone();
         compact_display_message_tool_data(&mut message);
-        let twice = message
-            .tool_data
-            .as_ref()
-            .expect("tool data")
-            .input
-            .clone();
+        let twice = message.tool_data.as_ref().expect("tool data").input.clone();
         assert_eq!(
             twice, once,
             "compaction must be idempotent: {once} vs {twice}"

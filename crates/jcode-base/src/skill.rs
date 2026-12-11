@@ -673,9 +673,11 @@ impl SkillRegistry {
         // reported-malformed fixture (`summary: Triggers: invalid yaml`, no
         // `description`) still fails here and is reported, never silently loaded.
         let has_colon_in_value = entries.iter().any(|(_, lines)| {
-            lines
-                .first()
-                .is_some_and(|line| line.trim().split_once(':').is_some_and(|(_, tail)| tail.contains(' ')))
+            lines.first().is_some_and(|line| {
+                line.trim()
+                    .split_once(':')
+                    .is_some_and(|(_, tail)| tail.contains(' '))
+            })
         });
         if !has_colon_in_value {
             return None;

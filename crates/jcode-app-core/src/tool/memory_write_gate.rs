@@ -286,10 +286,7 @@ fn ensure_request_queued(
 // reference: https://github.com/NousResearch/hermes-agent/blob/main/tools/write_approval.py
 //   (per-subsystem write_approval gate, allow/blocked/stage; this batch entry
 //   point applies the same contract to a multi-entry import)
-pub fn evaluate_memory_write_batch(
-    scope: &str,
-    entries: &[MemoryEntry],
-) -> GateOutcome {
+pub fn evaluate_memory_write_batch(scope: &str, entries: &[MemoryEntry]) -> GateOutcome {
     if !gate_enabled() {
         return GateOutcome::Allowed;
     }
@@ -357,13 +354,7 @@ pub fn memory_write_batch_id(scope: &str, entries: &[MemoryEntry]) -> String {
     // of the order the file happened to list them in.
     let mut fingerprint = entries
         .iter()
-        .map(|entry| {
-            format!(
-                "{}\u{0}{}\u{0}",
-                entry.category,
-                entry.content.trim()
-            )
-        })
+        .map(|entry| format!("{}\u{0}{}\u{0}", entry.category, entry.content.trim()))
         .collect::<Vec<_>>();
     fingerprint.sort();
     for part in fingerprint {
@@ -374,11 +365,7 @@ pub fn memory_write_batch_id(scope: &str, entries: &[MemoryEntry]) -> String {
 }
 
 /// Put the batch request into the permission queue if it is not there yet.
-fn ensure_batch_request_queued(
-    request_id: &str,
-    scope: &str,
-    entries: &[MemoryEntry],
-) {
+fn ensure_batch_request_queued(request_id: &str, scope: &str, entries: &[MemoryEntry]) {
     let system = crate::safety::SafetySystem::new();
     if system
         .pending_requests()
