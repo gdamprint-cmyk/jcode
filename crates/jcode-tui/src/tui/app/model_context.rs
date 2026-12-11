@@ -716,26 +716,22 @@ impl App {
 
     /// The pool identity is independent of model availability. A failed source
     /// may be cooling down, but its explicit membership still governs consent.
-    fn fallback_pool_identity(api_method: &str) -> Option<(String, bool)> {
-        if let Some((method, label)) = api_method.split_once('@') {
-            let provider = match method {
-                "claude-oauth" => "claude",
-                "openai-oauth" => "openai",
-                _ => return None,
-            };
-            return Some((
-                crate::auth::account_pool::account_key(provider, Some(label)),
-                false,
-            ));
-        }
-        match api_method {
-            "claude-oauth" | "openai-oauth" | "" => None,
-            "claude-api" | "anthropic-api" | "anthropic-api-key" => {
-                Some(("anthropic-api".into(), true))
-            }
-            "openai-api" | "openai-api-key" => Some(("openai-api".into(), true)),
-            other => Some((other.into(), true)),
-        }
+    fn fallback_pool_identity(api_method: &str, provider: &str) -> Option<(String, bool)> {
+        let key = jcode_provider_core::route_pool_key_for_provider(api_method, provider)?;
+        let api_key = if key.ends_with("-api") {
+            true
+        } else if key.contains(':') || key == crate::auth::account_pool::JCODE_SUBSCRIPTION_KEY {
+            false
+        } else {
+            crate::provider_catalog::login_providers()
+                .iter()
+                .find(|login| login.id == key)
+                .map(|login| {
+                    login.auth_kind == crate::provider_catalog::LoginProviderAuthKind::ApiKey
+                })
+                .unwrap_or(true)
+        };
+        Some((key, api_key))
     }
 
     pub(super) fn clear_pending_fallback_offer(&mut self) {

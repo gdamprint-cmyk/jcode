@@ -17,6 +17,46 @@ pub(super) fn account_age(now: u64, created: Option<u64>) -> String {
 
 /// Color for a tenant email/age label: red for brand-new accounts, warming
 /// through orange and yellow to green as the account matures.
+/// Newest flagship generation per big-three vendor as (prefix, major, minor).
+/// Bump these when a new generation ships.
+const LATEST_MODEL_VERSIONS: [(&str, u32, u32); 3] =
+    [("claude-", 5, 5), ("gpt-", 6, 1), ("gemini-", 4, 0)];
+
+/// Extracts the vendor prefix and (major, minor) version from a model id such
+/// as `claude-opus-5-5`, `gpt-6.1-sol`, or `gemini-4-neon-low`.
+fn model_version(model: &str) -> Option<(&'static str, u32, u32)> {
+    let lower = model.trim().to_ascii_lowercase();
+    let lower = lower.rsplit('/').next().unwrap_or(&lower);
+    let (prefix, rest) = LATEST_MODEL_VERSIONS
+        .iter()
+        .find_map(|(p, ..)| lower.strip_prefix(p).map(|r| (*p, r)))?;
+    let mut parts = rest.split(['-', '.']);
+    // Claude ids put the family first (`opus-5-5`); skip non-numeric words.
+    let major = parts.by_ref().find_map(|t| t.parse::<u32>().ok())?;
+    let minor = parts
+        .next()
+        .and_then(|t| t.parse::<u32>().ok().filter(|n| *n < 100))
+        .unwrap_or(0);
+    Some((prefix, major, minor))
+}
+
+/// Green for the newest generation from Anthropic, OpenAI, or Google, amber
+/// for an older generation from those vendors, plain ink otherwise.
+pub(super) fn model_color(model: &str) -> ratatui::style::Color {
+    let Some((prefix, major, minor)) = model_version(model) else {
+        return INK;
+    };
+    let latest = LATEST_MODEL_VERSIONS
+        .iter()
+        .find(|(p, ..)| *p == prefix)
+        .map(|(_, a, b)| (*a, *b));
+    if latest.is_some_and(|l| (major, minor) >= l) {
+        GOOD
+    } else {
+        WARN
+    }
+}
+
 pub(super) fn age_color(age: &str) -> ratatui::style::Color {
     use ratatui::style::Color;
     let days = match age.trim() {
@@ -68,11 +108,13 @@ const COST_COLOR: ratatui::style::Color = WARN;
 /// Separates model and provider inside the shared route cell.
 const ROUTE_SEP: char = '\u{1f}';
 
-struct Columns([usize; 17]);
+struct Columns([usize; 20]);
 
 /// Display order: the runtime kind sits right after session status and the
-/// client build provenance right after versions.
-const ORDER: [usize; 17] = [0, 15, 1, 2, 16, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+/// client build provenance, main-branch and auto-update flags right after versions.
+const ORDER: [usize; 20] = [
+    0, 15, 1, 2, 19, 16, 17, 18, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+];
 
 impl Columns {
     fn new(width: usize) -> Self {
@@ -90,6 +132,7 @@ impl Columns {
         let hardware = if width >= 210 { 13 } else { 0 };
         let tokens = if width >= 110 { 11 } else { 13 };
         let runtime = if width >= 200 { 10 } else { 0 };
+        let resources = if width >= 150 { 13 } else { 0 };
         let fixed = [
             status, email, versions, tokens, 9, plan, os, dir, hours, sub, exec, hardware, runtime,
         ];
@@ -109,8 +152,13 @@ impl Columns {
         let gaps = fixed.iter().filter(|&&w| w > 0).count() + 1;
         let free = width.saturating_sub(fixed.iter().sum::<usize>() + gaps);
         // Make room for an error preview without crowding out accounting on small terminals.
-        // Runtime and build columns borrow from the error preview, not the prompt.
-        let borrowed = runtime + usize::from(runtime > 0) + build + usize::from(build > 0);
+        // Main-branch and auto-update flags sit next to the client version.
+        let (main, auto) = if width >= 148 { (4, 4) } else { (0, 0) };
+        // Runtime, build, and flag columns borrow from the error preview, not the prompt.
+        let borrowed = [runtime, build, main, auto, resources]
+            .iter()
+            .map(|&w| w + usize::from(w > 0))
+            .sum::<usize>();
         let free = free + borrowed;
         let error = if width >= 110 {
             (free / 3).clamp(11, 46).saturating_sub(borrowed).max(11)
@@ -143,6 +191,9 @@ impl Columns {
             error,
             runtime,
             build,
+            main,
+            auto,
+            resources,
         ])
     }
 
@@ -157,7 +208,7 @@ impl Columns {
             .saturating_sub(os + status + quota + sub + hardware + gaps)
             .min(45);
         Self([
-            status, email, 0, 0, 0, 0, 0, 0, os, 0, quota, sub, 0, hardware, 0, 0, 0,
+            status, email, 0, 0, 0, 0, 0, 0, os, 0, quota, sub, 0, hardware, 0, 0, 0, 0, 0, 0,
         ])
     }
     fn environments(width: usize) -> Self {
@@ -191,12 +242,15 @@ impl Columns {
             0,
             runtime,
             0,
+            0,
+            0,
+            0,
         ])
     }
     fn row(
         &self,
         age: &str,
-        cells: [&str; 17],
+        cells: [&str; 20],
         width: usize,
         heading: bool,
         color: ratatui::style::Color,
@@ -264,7 +318,7 @@ impl Columns {
                     let fg = match (heading, j) {
                         (true, _) => HEADER,
                         _ if text == "-" => MUTED,
-                        (false, 0) => INK,
+                        (false, 0) => model_color(model),
                         _ => route_color,
                     };
                     spans.push(if heading { bold(text, fg) } else { s(text, fg) });
@@ -310,6 +364,7 @@ impl Columns {
                             4 => cost_volume_color(value),
                             13 => COST_COLOR,
                             16 => build_color(value),
+                            17 | 18 => flag_color(value),
                             5 => route_color,
                             7 | 12 => ACCENT,
                             8 => INPUT_COLOR,
@@ -323,6 +378,7 @@ impl Columns {
                             14 => BAD,
                             15 if value == "local" => GOOD,
                             15 => ACCENT,
+                            19 => resource_color(value),
                             _ => INK,
                         }
                     };
@@ -362,13 +418,56 @@ fn build_label(client_version: Option<&str>) -> String {
     let Some((_, meta)) = raw.split_once('+') else {
         return "?".into();
     };
-    let parts: Vec<&str> = meta.split('.').collect();
+    let parts: Vec<&str> = meta
+        .split('.')
+        .filter(|p| !FLAGS.iter().any(|(y, n)| p == y || p == n))
+        .collect();
     let short = |h: &str| h.chars().take(7).collect::<String>();
     match parts.as_slice() {
         ["release", hash] => format!("rel {}", short(hash)),
         [hash, "dirty"] => format!("mod {}", short(hash)),
         [hash] if !hash.is_empty() => format!("src {}", short(hash)),
         _ => "?".into(),
+    }
+}
+
+/// Client flags appended to provenance metadata (see `jcode_build_meta`).
+/// Each flag is always sent as a positive or negative marker.
+const FLAGS: [(&str, &str); 2] = [("main", "branch"), ("au", "noau")];
+
+/// `yes`/`no` for a client flag, `-` when unknown (no client version, or an
+/// older client that predates flag reporting).
+fn client_flag(client_version: Option<&str>, flag: &str) -> &'static str {
+    let Some((_, meta)) = client_version.and_then(|v| v.split_once('+')) else {
+        return "-";
+    };
+    let parts: Vec<&str> = meta.split('.').collect();
+    if flag == "main" && parts.contains(&"dirty") {
+        // Uncommitted changes: not an unmodified main build.
+        return "no";
+    }
+    let negative = FLAGS
+        .iter()
+        .find(|(y, _)| *y == flag)
+        .map_or("", |(_, n)| n);
+    if parts.contains(&flag) {
+        "yes"
+    } else if parts.contains(&negative) {
+        "no"
+    } else if flag == "main" && parts.first() == Some(&"release") {
+        // Release builds always come from main.
+        "yes"
+    } else {
+        // Older clients that predate flag reporting.
+        "?"
+    }
+}
+
+fn flag_color(value: &str) -> ratatui::style::Color {
+    match value {
+        "yes" => GOOD,
+        "no" => WARN,
+        _ => MUTED,
     }
 }
 
@@ -393,6 +492,17 @@ fn build_labels_classify_self_reported_provenance() {
     assert_eq!(build_label(Some("1.6.0+93e856519.dirty")), "mod 93e8565");
     assert_eq!(build_color("mod 93e8565"), WARN);
     assert_eq!(build_color("?"), MUTED);
+    assert_eq!(build_label(Some("1.6.0+93e856519.main.au")), "src 93e8565");
+    assert_eq!(client_flag(Some("1.6.0+93e856519.main.au"), "main"), "yes");
+    assert_eq!(client_flag(Some("1.6.0+93e856519.main.noau"), "au"), "no");
+    assert_eq!(client_flag(Some("1.6.0+93e856519.branch.au"), "main"), "no");
+    assert_eq!(
+        client_flag(Some("1.6.0+93e856519.dirty.main.au"), "main"),
+        "no"
+    );
+    assert_eq!(client_flag(Some("1.6.0+release.93e8565.au"), "main"), "yes");
+    assert_eq!(client_flag(Some("1.6.0+93e856519"), "au"), "?");
+    assert_eq!(client_flag(None, "au"), "-");
 }
 
 fn os_label(raw: &str) -> &str {
@@ -416,21 +526,41 @@ fn freshness(raw: Option<&str>, baseline: Option<&str>) -> ratatui::style::Color
     if !stable.pre.is_empty() {
         return MUTED;
     }
-    match version.cmp_precedence(&stable) {
-        std::cmp::Ordering::Equal => GOOD,
-        std::cmp::Ordering::Greater => ACCENT,
-        std::cmp::Ordering::Less if version.major < stable.major => BAD,
-        std::cmp::Ordering::Less => WARN,
+    // Green when at or ahead of the latest release at the time, then yellow,
+    // orange, red as the client falls further behind.
+    if version.cmp_precedence(&stable) != std::cmp::Ordering::Less {
+        return GOOD;
     }
+    let minors_behind = if version.major < stable.major {
+        u64::MAX
+    } else {
+        stable.minor.saturating_sub(version.minor)
+    };
+    match minors_behind {
+        0 => WARN,
+        1 => ratatui::style::Color::Rgb(255, 150, 90),
+        _ => BAD,
+    }
+}
+
+/// Newest stable release any session observed, used when a session's own
+/// baseline is unknown (gateway had no fresh release info at the time).
+fn newest_baseline(snap: &GatewayStatusSnapshot) -> Option<&str> {
+    snap.session_usage
+        .iter()
+        .filter_map(|u| u.stable_version_at_use.as_deref())
+        .max_by_key(|v| semver_label(v).and_then(|v| semver::Version::parse(v).ok()))
 }
 
 #[test]
 fn freshness_uses_release_at_acceptance_not_lexical_order_or_build_metadata() {
     for (version, color) in [
         ("1.10.0+build", GOOD),
-        ("1.9.3", WARN),
+        ("1.10.1", GOOD),
+        ("1.9.3", ratatui::style::Color::Rgb(255, 150, 90)),
+        ("1.8.0", BAD),
         ("0.99.0", BAD),
-        ("1.11.0-dev", ACCENT),
+        ("1.11.0-dev", GOOD),
         ("1.10.0-rc.1", WARN),
         ("012345abc", MUTED),
     ] {
@@ -472,7 +602,8 @@ fn accounting_values_use_distinct_colors_and_unknowns_stay_neutral() {
         Columns::new(120).row(
             "-",
             [
-                "ok", "", "", tokens, cost, "", "", "", "", "", "", "", "", "", "", "", "",
+                "ok", "", "", tokens, cost, "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+                "",
             ],
             120,
             false,
@@ -763,6 +894,9 @@ pub(super) fn render_session_rows(
             "LAST ERROR",
             "RUNTIME",
             "BUILD",
+            "MAIN",
+            "AUTO",
+            "CPU% DISK",
         ],
         width,
         true,
@@ -875,7 +1009,9 @@ pub(super) fn render_session_rows(
             .max_by_key(|w| w.connected_at_unix_s)
             .and_then(|w| w.workdir.as_deref())
             .unwrap_or("-");
-        let baseline = usage.and_then(|u| u.stable_version_at_use.as_deref());
+        let baseline = usage
+            .and_then(|u| u.stable_version_at_use.as_deref())
+            .or_else(|| newest_baseline(snap));
         let versions = version_pair(
             usage.and_then(|u| u.runtime_version.as_deref()),
             usage.and_then(|u| u.client_version.as_deref()),
@@ -899,6 +1035,7 @@ pub(super) fn render_session_rows(
         } else {
             String::new()
         };
+        let resources = session_resources(snap, tenant, session);
         let env_name = usage.and_then(|u| u.execution_env.as_deref());
         let env_label = match (env_name, usage.and_then(|u| u.execution_env_local)) {
             (Some(name), Some(local)) => {
@@ -947,6 +1084,9 @@ pub(super) fn render_session_rows(
                 error_cell.as_deref().unwrap_or("-"),
                 runtime_kind,
                 &build_label(usage.and_then(|u| u.client_version.as_deref())),
+                client_flag(usage.and_then(|u| u.client_version.as_deref()), "main"),
+                client_flag(usage.and_then(|u| u.client_version.as_deref()), "au"),
+                &resources,
             ],
             width,
             false,
@@ -990,6 +1130,55 @@ pub(super) fn render_session_rows(
     lines
 }
 
+/// Executor CPU share of the host over the last window plus the session file size.
+/// Partial attribution: shared RSS and I/O waits are not assignable to a session.
+fn session_resources(snap: &GatewayStatusSnapshot, tenant: &str, session: &str) -> String {
+    let Some(hw) = snap.tenant_hardware.as_ref() else {
+        return "-".into();
+    };
+    let cpu = hw.turn_cpu_window_secs.map(|_| {
+        hw.session_cpu_host_shares
+            .get(tenant)
+            .and_then(|m| m.get(session))
+            .copied()
+            .unwrap_or_default()
+    });
+    let disk = hw
+        .session_disk_bytes
+        .get(tenant)
+        .and_then(|m| m.get(session))
+        .copied();
+    if cpu.is_none() && disk.is_none() {
+        return "-".into();
+    }
+    format!(
+        "{} {}",
+        cpu.map_or("-".into(), |c| format!("{:.1}%", c * 100.0)),
+        disk.map_or("-".into(), short_bytes)
+    )
+}
+
+fn short_bytes(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n}B"),
+        1024..1_048_576 => format!("{}K", n / 1024),
+        1_048_576..1_073_741_824 => format!("{:.1}M", n as f64 / 1_048_576.0),
+        _ => format!("{:.1}G", n as f64 / 1_073_741_824.0),
+    }
+}
+
+fn resource_color(value: &str) -> ratatui::style::Color {
+    match value
+        .split_once('%')
+        .and_then(|(c, _)| c.parse::<f64>().ok())
+    {
+        Some(c) if c >= 25.0 => BAD,
+        Some(c) if c >= 5.0 => WARN,
+        Some(c) if c > 0.0 => GOOD,
+        _ => MUTED,
+    }
+}
+
 fn error_age(now: u64, at: u64) -> String {
     let seconds = now.saturating_sub(at);
     match seconds {
@@ -997,5 +1186,33 @@ fn error_age(now: u64, at: u64) -> String {
         60..3600 => format!("{}m", seconds / 60),
         3600..86400 => format!("{}h", seconds / 3600),
         _ => format!("{}d", seconds / 86400),
+    }
+}
+
+#[cfg(test)]
+mod model_color_tests {
+    use super::*;
+
+    #[test]
+    fn latest_big_three_models_are_green() {
+        for m in [
+            "claude-opus-5-5",
+            "gpt-6.1-sol",
+            "gemini-4-neon-low",
+            "openai/gpt-6.1-sol",
+        ] {
+            assert_eq!(model_color(m), GOOD, "{m}");
+        }
+        for m in [
+            "claude-opus-4-8",
+            "claude-sonnet-4-20250514",
+            "gpt-5.6-luna",
+            "gemini-3.1-pro",
+        ] {
+            assert_eq!(model_color(m), WARN, "{m}");
+        }
+        for m in ["llama3.2", "-", "sonnet"] {
+            assert_eq!(model_color(m), INK, "{m}");
+        }
     }
 }

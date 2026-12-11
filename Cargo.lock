@@ -3626,7 +3626,7 @@ checksum = "92ecc6618181def0457392ccd0ee51198e065e016d1d527a7ac1b6dc7c1f09d2"
 
 [[package]]
 name = "jcode"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4328,6 +4328,7 @@ dependencies = [
  "flate2",
  "futures",
  "httpdate",
+ "jcode-agent-runtime",
  "jcode-alloc-counter",
  "jcode-env",
  "jcode-logging",
@@ -4457,6 +4458,7 @@ dependencies = [
  "jcode-message-types",
  "jcode-provider-core",
  "jcode-provider-openrouter-runtime",
+ "serde_json",
  "tokio",
 ]
 

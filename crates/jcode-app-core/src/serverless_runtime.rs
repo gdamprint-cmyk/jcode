@@ -861,6 +861,21 @@ fn worker_marker(ctx: &jcode_serverless::TenantContext, session_id: &str) -> Opt
 
 /// Start a `ServerlessGateway` backed by the real `Agent` loop and
 /// reverse-connected `remote_exec` workers.
+static AGENT_GATEWAY_PROCESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record that this process hosts gateway agent loops. Such agents have no
+/// local jcode server, so daemon-backed tools must say so instead of telling
+/// the model to start a server it can never reach.
+pub fn mark_agent_gateway_process() {
+    AGENT_GATEWAY_PROCESS.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// True inside the serverless agent gateway process.
+pub fn is_agent_gateway_process() -> bool {
+    AGENT_GATEWAY_PROCESS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub async fn start_agent_gateway(
     bind_addr: SocketAddr,
     storage_root: PathBuf,
@@ -868,6 +883,7 @@ pub async fn start_agent_gateway(
     signer: TenantGrantSigner,
     provider_factory: ProviderFactory,
 ) -> Result<ServerlessGateway> {
+    mark_agent_gateway_process();
     let worker_attach: WorkerAttachHandler =
         Arc::new(|ctx, session_id, stream, workdir, env_name, client_env| {
             Box::pin(async move {
@@ -910,6 +926,10 @@ pub async fn start_agent_gateway(
                 .context
                 .as_ref()
                 .and_then(|context| context.route.as_ref())
+                // Older clients (<=1.5.0) could default to internal Codex
+                // catalog models such as `codex-auto-review`. Serve those
+                // turns with the account's normal default model instead.
+                .filter(|route| !is_internal_codex_model(&route.model))
             {
                 let selection = jcode_provider_core::RouteSelection::from_model_route(
                     &jcode_provider_core::ModelRoute {
@@ -974,6 +994,15 @@ pub async fn start_agent_gateway(
                     })
                 });
             let served = Arc::clone(&provider);
+            let submitting_env = req
+                .context
+                .as_ref()
+                .and_then(|c| c.submitting_client_env.clone());
+            // Snapshot the selected worker before the turn too: devices often
+            // detach (reload, sleep, network) before the turn finishes, which
+            // would otherwise drop the execution environment from telemetry.
+            let started_on =
+                remote_exec::selected_worker_usage(&scoped, submitting_env.as_deref()).await;
             let mut agent = Agent::new_with_session(provider, registry, session, None);
             let (result, mut usage) = turn_usage::capture(
                 &req.provider,
@@ -982,13 +1011,10 @@ pub async fn start_agent_gateway(
             )
             .await;
             let mut result: TurnResult = result?;
-            (usage.execution_env, usage.execution_env_local) = remote_exec::selected_worker_usage(
-                &scoped,
-                req.context
-                    .as_ref()
-                    .and_then(|c| c.submitting_client_env.as_deref()),
-            )
-            .await;
+            let finished_on =
+                remote_exec::selected_worker_usage(&scoped, submitting_env.as_deref()).await;
+            (usage.execution_env, usage.execution_env_local) =
+                remote_exec::merge_worker_usage(started_on, finished_on);
             result.usage = Some(usage);
             result.served_account = served.serving_account_key();
             Ok(result)
@@ -1040,3 +1066,15 @@ pub async fn start_agent_gateway(
 #[cfg(test)]
 #[path = "serverless_runtime_tests.rs"]
 mod tests;
+
+/// Internal Codex catalog entries that are not general agent models.
+fn is_internal_codex_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model.starts_with("codex-auto-review")
+}
+
+#[test]
+fn internal_codex_models_are_not_served_as_routes() {
+    assert!(is_internal_codex_model("codex-auto-review"));
+    assert!(!is_internal_codex_model("gpt-6.2-astra"));
+}
