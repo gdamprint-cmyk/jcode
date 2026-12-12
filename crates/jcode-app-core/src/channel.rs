@@ -2378,6 +2378,78 @@ mod tests {
         // health conversations would receive unrelated system notifications.
         assert!(reg.send_enabled().iter().all(|c| c.name() == "discord"));
         assert!(reg.find_by_name("discord_session:333").is_some());
+
+        // The notification tool's real fan-out path uses `send_enabled()`.
+        // It must never contain a session-bound channel: that is the channel
+        // a user's health conversation lives in.
+        let fan_out_channels = reg.send_enabled();
+        let fan_out: Vec<&str> = fan_out_channels
+            .iter()
+            .map(|c| c.name())
+            .collect();
+        assert!(!fan_out.iter().any(|n| n.starts_with("discord_session:")));
+        // Both channels are two-way: ambient replies via the runner, each
+        // session channel via its own stored session.
+        let reply_count = reg
+            .channels
+            .iter()
+            .filter(|c| c.is_reply_enabled())
+            .count();
+        assert_eq!(reply_count, 2); // telegram disabled; 2 session channels only
+    }
+
+    #[test]
+    fn test_real_user_config_isolates_ambient_from_health_session() {
+        let path = std::path::Path::new(&std::env::var("USERPROFILE").unwrap_or_default())
+            .join(".jcode/config.toml");
+        let text = std::fs::read_to_string(&path).expect("real user config readable");
+        let cfg: crate::config::Config = toml::from_str(&text).expect("real user config parses");
+        let reg = ChannelRegistry::from_config(&cfg.safety);
+        let names = reg.channel_names();
+        assert_eq!(names.iter().filter(|n| **n == "discord").count(), 1);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.as_str() == "discord_session:1483511824724000839")
+                .count(),
+            1
+        );
+        assert_eq!(
+            cfg.safety.discord_channel_id.as_deref(),
+            Some("1578000116277837896")
+        );
+        assert!(cfg
+            .safety
+            .discord_session_channels
+            .iter()
+            .any(|b| b.starts_with("1483511824724000839:")));
+        // Notification fan-out must not carry the health channel.
+        assert!(reg
+            .send_enabled()
+            .iter()
+            .all(|c| c.name() != "discord_session:1483511824724000839"));
+    }
+
+    #[test]
+    fn test_discord_channel_id_overlap_skips_duplicate_ambient_reply_loop() {
+        let cfg = SafetyConfig {
+            discord_enabled: true,
+            discord_bot_token: Some("bot-token".to_string()),
+            discord_channel_id: Some("111".to_string()),
+            discord_session_channels: vec!["111:/tmp/health".to_string()],
+            ..SafetyConfig::default()
+        };
+        let reg = ChannelRegistry::from_config(&cfg);
+        let names = reg.channel_names();
+        assert_eq!(names.iter().filter(|n| **n == "discord").count(), 0);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.starts_with("discord_session:"))
+                .count(),
+            1
+        );
+        assert!(names.contains(&"discord_session:111".to_string()));
     }
 
     #[test]
