@@ -2854,6 +2854,38 @@ mod tests {
         println!("live answer: {answer}");
     }
 
+    /// Live check of the session-bound Discord delivery path against the daemon
+    /// that is running right now: it proves the reply comes from a dedicated
+    /// session and that its id is stored for continuity. Ignored by default
+    /// because it needs a live server and spends one real model turn:
+    ///   cargo test -p jcode-app-core --lib -- --ignored --nocapture discord_session_delivery_live
+    #[tokio::test]
+    #[ignore = "requires a live jcode server"]
+    async fn test_discord_session_delivery_live() {
+        const CHANNEL_ID: &str = "1483511824724000839";
+        let channel = DiscordChannel::new(
+            String::new(),
+            CHANNEL_ID.to_string(),
+            true,
+            None,
+            Some(DiscordSessionConfig {
+                working_dir: Some(r"C:\Users\WorkShop1".to_string()),
+            }),
+        );
+        let answer = channel
+            .deliver_to_discord_session("Reply with the single word: pong")
+            .await
+            .expect("session delivery");
+        assert!(!answer.trim().is_empty(), "session answered nothing");
+        assert!(
+            tokio::fs::try_exists(&discord_session_path(CHANNEL_ID).expect("session path"))
+                .await
+                .unwrap_or(false),
+            "the discord session id must be stored for continuity"
+        );
+        println!("live answer: {answer}");
+    }
+
     /// Live end-to-end test against the real Jade relay. Ignored by default;
     /// run with the relay env vars set:
     ///   JADE_RELAY_API_BASE, JADE_RELAY_TOKEN, JADE_RELAY_TOKEN_ID,
