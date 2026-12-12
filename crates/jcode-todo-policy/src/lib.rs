@@ -653,7 +653,7 @@ pub fn build_gate_digest(
         message.push_str(&format!("\n- {}{}", detail, repeats));
     }
     message.push_str(
-        "\nAddress the points above, then update the todo tool with the assessments that reflect what you verified.",
+        "\nAddress the points above: do the missing work, then update the todo tool with the assessments that reflect what you verified.",
     );
     Some(message)
 }

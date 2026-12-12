@@ -145,6 +145,7 @@ fn digest_directs_weak_relevance_and_coverage_to_real_failure_surfaces() {
     }
     assert!(!digest.to_ascii_lowercase().contains("threshold"));
     assert!(!digest.contains("representative+main_paths"));
+    assert!(digest.contains("do the missing work, then update the todo tool"));
 }
 
 #[test]
