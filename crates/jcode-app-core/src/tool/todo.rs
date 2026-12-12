@@ -1437,7 +1437,7 @@ impl Tool for TodoTool {
                             "feedback_loop_relevance": {
                                 "type": "string",
                                 "enum": ["indirect", "synthetic", "representative", "acceptance_blocked", "acceptance_aligned"],
-                                "description": "indirect: inspection/proxy; synthetic: mocks/custom harness; representative: real interfaces, partial workflow; acceptance_blocked: real workflow attempted but externally blocked; acceptance_aligned: real build/test/user workflow passed, never substitutes only."
+                                "description": "indirect: inspection/proxy; synthetic: mocks/custom harness; representative: real interfaces, partial workflow; acceptance_blocked: real workflow attempted and an alternate path searched but externally blocked, never just an unavailable input; acceptance_aligned: real build/test/user workflow passed, never substitutes only."
                             },
                             "feedback_loop_coverage": {
                                 "type": "string",
@@ -1475,7 +1475,7 @@ impl Tool for TodoTool {
                             },
                             "cannot_complete": {
                                 "type": "string",
-                                "description": "Why this goal is genuinely impossible; stops work on its todos. Not for failures you can retry or work around. Empty string clears."
+                                "description": "Why this goal is genuinely impossible after real attempts and searched alternatives; stops work on its todos. Never for missing input/tool/binary/license or a failure you can work around. Empty string clears."
                             }
                         }
                     }

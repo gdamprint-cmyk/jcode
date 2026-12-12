@@ -17,6 +17,21 @@ fn test_default_system_prompt_no_claude_code_identity() {
 }
 
 #[test]
+fn default_system_prompt_forbids_premature_stop() {
+    assert!(DEFAULT_SYSTEM_PROMPT.contains(
+        "A missing input, tool, binary, license or environment is not a reason to stop"
+    ));
+    assert!(DEFAULT_SYSTEM_PROMPT.contains("Never say \"not done and will not do\""));
+}
+
+#[test]
+fn mission_continuation_forbids_premature_stop() {
+    assert!(MISSION_CONTINUATION_TEMPLATE.contains(
+        "Missing tool, binary, license, input or environment is a path to find, not a reason to stop"
+    ));
+}
+
+#[test]
 fn mermaid_prompt_module_follows_capability() {
     let (enabled, _) = build_system_prompt_split_with_capabilities(
         None,
