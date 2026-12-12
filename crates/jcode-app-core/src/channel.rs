@@ -1138,6 +1138,19 @@ fn discord_typing_url(channel_id: &str) -> String {
     format!("https://discord.com/api/v10/channels/{channel_id}/typing")
 }
 
+fn is_discord_retry_command(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    matches!(lower.as_str(), "retry" | "повтори" | "повторить")
+}
+
+fn discord_progress_checkpoint_text() -> &'static str {
+    "⏳ Ещё работаю над ответом... без деталей промежуточных шагов."
+}
+
+fn discord_retry_empty_text() -> &'static str {
+    "🔁 Нет предыдущего запроса в этом канале, чтобы повторить."
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct DiscordMessage {
     pub id: String,
@@ -1192,6 +1205,7 @@ impl MessageChannel for DiscordChannel {
 
     async fn reply_loop(&self, runner: AmbientRunnerHandle) {
         let mut last_seen_id: Option<String> = None;
+        let mut last_prompt: Option<String> = None;
 
         // Get the latest message ID on startup so we don't replay old messages
         match self.poll_messages(None).await {
@@ -1234,9 +1248,24 @@ impl MessageChannel for DiscordChannel {
                             continue;
                         }
 
-                        if let Some(req_id) = crate::notifications::extract_permission_id(trimmed) {
+                        last_prompt = Some(trimmed.to_string());
+                        let mut prompt = trimmed.to_string();
+                        if self.session.is_some() && is_discord_retry_command(trimmed) {
+                            match last_prompt.as_deref() {
+                                Some(previous) if previous != trimmed => {
+                                    prompt = previous.to_string();
+                                    logging::info("discord_session: retrying previous prompt");
+                                }
+                                _ => {
+                                    let _ = self.send(discord_retry_empty_text()).await;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        if let Some(req_id) = crate::notifications::extract_permission_id(&prompt) {
                             let (approved, message) =
-                                crate::notifications::parse_permission_reply(trimmed);
+                                crate::notifications::parse_permission_reply(&prompt);
                             if let Err(e) = crate::safety::record_permission_via_file(
                                 &req_id,
                                 approved,
@@ -1266,7 +1295,10 @@ impl MessageChannel for DiscordChannel {
                             // because the API expires it after 10s. No thinking
                             // dump: the final answer is the only new message.
                             let typing = self.clone_for_typing();
+                            let progress = self.clone_for_typing();
                             let typing_task = tokio::spawn(async move {
+                                let started = tokio::time::Instant::now();
+                                let mut checkpoint_sent = false;
                                 loop {
                                     if let Err(e) = typing.trigger_typing().await {
                                         logging::debug(&format!(
@@ -1274,10 +1306,16 @@ impl MessageChannel for DiscordChannel {
                                         ));
                                         break;
                                     }
+                                    if !checkpoint_sent
+                                        && started.elapsed() >= std::time::Duration::from_secs(60)
+                                    {
+                                        let _ = progress.send(discord_progress_checkpoint_text()).await;
+                                        checkpoint_sent = true;
+                                    }
                                     tokio::time::sleep(std::time::Duration::from_secs(8)).await;
                                 }
                             });
-                            match self.deliver_to_discord_session(trimmed).await {
+                            match self.deliver_to_discord_session(&prompt).await {
                                 Ok(answer) => {
                                     typing_task.abort();
                                     let _ = self.send(&answer).await;
@@ -1297,15 +1335,15 @@ impl MessageChannel for DiscordChannel {
                                 }
                             }
                         } else {
-                            let injected = runner.inject_message(trimmed, "discord").await;
+                            let injected = runner.inject_message(&prompt, "discord").await;
                             logging::info(&format!(
                                 "discord reply injected into session injected={}",
                                 injected
                             ));
                             let ack = if injected {
-                                format!("💬 Message sent to active session: *{}*", trimmed)
+                                format!("💬 Message sent to active session: *{}*", prompt)
                             } else {
-                                format!("📋 Message queued, waking agent: *{}*", trimmed)
+                                format!("📋 Message queued, waking agent: *{}*", prompt)
                             };
                             let _ = self.send(&ack).await;
                         }
@@ -2960,6 +2998,15 @@ mod tests {
             "the telegram session id must be stored for continuity"
         );
         println!("live answer: {answer}");
+    }
+
+    #[test]
+    fn test_discord_retry_command_and_progress_text() {
+        assert!(is_discord_retry_command("retry"));
+        assert!(is_discord_retry_command("Повтори"));
+        assert!(!is_discord_retry_command("retry please"));
+        assert!(discord_progress_checkpoint_text().contains('⏳'));
+        assert!(discord_retry_empty_text().contains('🔁'));
     }
 
     #[test]
