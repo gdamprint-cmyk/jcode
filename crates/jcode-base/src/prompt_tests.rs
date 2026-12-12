@@ -38,6 +38,11 @@ fn prompts_require_self_contained_final_summary() {
 }
 
 #[test]
+fn base_prompt_keeps_specialized_modes_project_scoped() {
+    assert!(DEFAULT_SYSTEM_PROMPT.contains("Project-scoped modes belong in that project's"));
+}
+
+#[test]
 fn mermaid_prompt_module_follows_capability() {
     let (enabled, _) = build_system_prompt_split_with_capabilities(
         None,
@@ -402,6 +407,30 @@ fn test_prompt_overlay_files_are_loaded_from_project_and_global_jcode_dirs() {
     } else {
         crate::env::remove_var("JCODE_HOME");
     }
+}
+
+#[test]
+fn sctt_scientific_overlay_is_loaded_from_project_dir() {
+    let Some(dir) = std::env::var_os("JCODE_SCTT_PROJECT_DIR") else {
+        return;
+    };
+    let project = std::path::Path::new(&dir);
+    if !project.join("AGENTS.md").exists() || !project.join(".jcode/prompt-overlay.md").exists() {
+        return;
+    }
+    let agents = load_agents_md_files_from_dir(Some(project));
+    let (prompt, _info) = build_system_prompt_split_with_agents_md(
+        None,
+        &[],
+        false,
+        None,
+        Some(project),
+        agents,
+    );
+    assert!(prompt.static_part.contains("SCTT research entry point"));
+    assert!(prompt.static_part.contains("Scientific Researcher V2"));
+    assert!(prompt.static_part.contains("Research cycle"));
+    assert!(prompt.static_part.contains("Quality gate before any master claim"));
 }
 
 #[test]
