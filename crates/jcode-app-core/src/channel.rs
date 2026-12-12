@@ -1007,9 +1007,67 @@ impl DiscordChannel {
                 &self.channel_id,
             )
             .await?;
-            return TelegramChannel::run_turn(&mut fresh, text, None, None).await;
+            return Self::run_discord_turn(&mut fresh, text).await;
         }
-        TelegramChannel::run_turn(&mut client, text, None, None).await
+        match Self::run_discord_turn(&mut client, text).await {
+            Ok(answer) => Ok(answer),
+            Err(e) if target.is_some() && session_busy_error(&e.to_string()) => {
+                // The stored health session may still be finishing the turn that
+                // a landing or the previous message started. Wait for it instead
+                // of creating a new session: continuity is the whole point of a
+                // channel-bound session. Matches the Telegram recovery path.
+                let mut attempt: u32 = 0;
+                while let Some(delay) = busy_retry_delay(attempt) {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    logging::info(&format!(
+                        "discord_session: stored session still busy, retry {attempt}"
+                    ));
+                    let mut retry_client = crate::server::Client::connect().await?;
+                    if Self::attach_discord(
+                        &mut retry_client,
+                        target.clone(),
+                        session.working_dir.as_deref(),
+                        &self.channel_id,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                    match Self::run_discord_turn(&mut retry_client, text).await {
+                        Ok(answer) => return Ok(answer),
+                        Err(retry_error)
+                            if session_busy_error(&retry_error.to_string()) =>
+                        {
+                            continue;
+                        }
+                        Err(retry_error) => return Err(retry_error),
+                    }
+                }
+                logging::warn(
+                    "discord_session: stored session stayed busy, retrying in a fresh session",
+                );
+                clear_discord_session(&self.channel_id);
+                let mut fresh = crate::server::Client::connect().await?;
+                Self::attach_discord(
+                    &mut fresh,
+                    None,
+                    session.working_dir.as_deref(),
+                    &self.channel_id,
+                )
+                .await?;
+                Self::run_discord_turn(&mut fresh, text).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn run_discord_turn(
+        client: &mut crate::server::Client,
+        text: &str,
+    ) -> anyhow::Result<String> {
+        TelegramChannel::run_turn(client, text, None, None).await
     }
 
     async fn attach_discord(
