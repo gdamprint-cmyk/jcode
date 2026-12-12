@@ -53,6 +53,7 @@ Blocked audit:
 - Never mark blocked merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification.
 
 Final response when stopping:
+- Make the last message self-contained: restate the full outcome, changes, verification, remaining gaps, and next action. An audit or a late micro-fix does not replace the full summary.
 - State whether the mission is complete, still active, blocked, paused, or needs a user decision.
 - Provide evidence: commands/tests/checks run and results.
 - List remaining gaps or untested surfaces honestly.

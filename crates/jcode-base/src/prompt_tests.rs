@@ -32,6 +32,12 @@ fn mission_continuation_forbids_premature_stop() {
 }
 
 #[test]
+fn prompts_require_self_contained_final_summary() {
+    assert!(DEFAULT_SYSTEM_PROMPT.contains("The final message must be self-contained"));
+    assert!(MISSION_CONTINUATION_TEMPLATE.contains("Make the last message self-contained"));
+}
+
+#[test]
 fn mermaid_prompt_module_follows_capability() {
     let (enabled, _) = build_system_prompt_split_with_capabilities(
         None,
