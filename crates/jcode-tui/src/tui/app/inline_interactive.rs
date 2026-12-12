@@ -1564,6 +1564,9 @@ impl App {
         let usage_store = load_model_picker_usage_store();
         let favorites_store = load_model_picker_favorites_store();
         let mut entries: Vec<PickerEntry> = Vec::new();
+        let oauth_efforts = (!crate::tui::is_ssh_remote())
+            .then(crate::provider::cached_openai_reasoning_efforts)
+            .flatten();
         for name in &model_order {
             let mut entry_routes = model_options.remove(name).unwrap_or_default();
             entry_routes.sort_by_key(route_sort_key);

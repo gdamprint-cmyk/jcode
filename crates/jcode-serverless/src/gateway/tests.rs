@@ -627,6 +627,20 @@ async fn jcode_account_exchange_imports_byok_credentials_into_auth_proxy_and_run
     assert_eq!(policy["routing"]["routes"][0]["auto_switch"], false);
     assert_eq!(policy["routing"]["failover_enabled"], false);
 
+    // Legacy clients defaulted to Anthropic even with only Gemini slots.
+    // Reject during bootstrap without replacing Alice's working vault.
+    let unsupported = http_call(
+        gw.addr(),
+        "POST",
+        "/v1/auth/exchange",
+        None,
+        r#"{"account_token":"jcode-acct-alice","provider":"anthropic","credentials":{"gemini":"secret-a","gemini#2":"secret-b"}}"#,
+    )
+    .await;
+    assert!(unsupported.contains("400 Bad Request"), "{unsupported}");
+    assert!(unsupported.contains("--no-serverless"));
+    assert!(!unsupported.contains("secret-"));
+
     // Alice immediately executes a turn using her imported BYOK credential!
     let turn = http_call(
         gw.addr(),
@@ -812,4 +826,28 @@ async fn admin_logs_require_token_and_return_recent_lines() {
         "{resp}"
     );
     assert!(!resp.contains("sk-secret"));
+}
+
+#[test]
+fn admin_transcript_view_falls_back_to_in_flight_checkpoint() {
+    let cp = br#"{"tenant_id":"t","session_id":"s","prompt":"hello","provider":"p","in_flight":true,"updated_at_unix_s":1}"#;
+    let body = super::admin_transcript_view(None, Some(cp.to_vec()), Some(Default::default()))
+        .expect("view");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["relay_history"][0]["content"][0]["text"], "hello");
+    assert!(v["live_progress"].is_object());
+    assert_eq!(v["turn_started_at"], 1);
+    let abandoned = super::admin_transcript_view(None, Some(cp.to_vec()), None).unwrap();
+    let abandoned: serde_json::Value = serde_json::from_slice(&abandoned).unwrap();
+    assert_eq!(
+        abandoned.get("live_progress"),
+        Some(&serde_json::Value::Null)
+    );
+    assert!(super::admin_transcript_view(None, None, None).is_none());
+    let saved = br#"{"turns":[]}"#.to_vec();
+    let done = br#"{"tenant_id":"t","session_id":"s","prompt":"x","provider":"p","in_flight":false,"updated_at_unix_s":1}"#;
+    assert_eq!(
+        super::admin_transcript_view(Some(saved.clone()), Some(done.to_vec()), None),
+        Some(saved)
+    );
 }

@@ -113,6 +113,7 @@ mod remote;
 mod remote_header_hint;
 mod remote_notifications;
 mod replay;
+mod timed_loop;
 pub use replay::ReplayFacts;
 mod replay_export;
 mod response_output;
@@ -1149,6 +1150,7 @@ pub struct App {
     /// every ~7s until manually interrupted).
     consecutive_guardrail_stops: u8,
     // When armed by /overnight, automatically continue guarded follow-up turns until wake/wrap.
+    timed_loop: Option<timed_loop::TimedLoop>,
     overnight_auto_poke: Option<OvernightAutoPokeState>,
     // Pending cross-provider resend after a failover warning/countdown.
     pending_provider_failover: Option<PendingProviderFailover>,

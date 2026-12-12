@@ -123,9 +123,6 @@ pub struct TodoSnapshot {
     /// Assigned worker sessions confirmed to have a live turn, never the root itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub running_workers: Vec<String>,
-    /// Recent sync-wait sample measured by the runtime, when available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sync_wait: Option<crate::sync_wait::SyncWaitSample>,
 }
 
 /// A dependency blocks a todo only while the referenced task is running.
@@ -429,11 +426,7 @@ impl FollowUpPolicy {
         if !actionable.is_empty() {
             // Balance is judged on the whole plan, not just the actionable subset.
             let balance = crate::throughput::imbalance_nudge(&snapshot.todos);
-            let sync = snapshot
-                .sync_wait
-                .as_ref()
-                .and_then(|sample| crate::sync_wait::sync_wait_nudge(sample, balance.is_some()));
-            let notes: Vec<String> = balance.into_iter().chain(sync).collect();
+            let notes: Vec<String> = balance.into_iter().collect();
             return self.poke_incomplete(&actionable, &notes);
         }
 

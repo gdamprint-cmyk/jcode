@@ -198,6 +198,7 @@ async fn live_turn_with(
             executor,
             false,
             stream_events,
+            Default::default(),
             task_metrics,
         )
         .await
@@ -207,6 +208,35 @@ async fn live_turn_with(
     client.read_to_string(&mut response).await.unwrap();
     task.await.unwrap();
     (response, metrics)
+}
+
+#[tokio::test]
+async fn cross_generation_owner_blocks_replay_until_release() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = context(root.path());
+    let owner = handoff::Lease::acquire(&ctx, "session").unwrap().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let executor = successful_executor(calls.clone());
+    let (response, _) = live_turn_with(ctx.clone(), Some(executor.clone()), true).await;
+    assert!(response.starts_with("HTTP/1.1 409"));
+    assert!(response.ends_with("session already has an active turn"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(owner);
+    let (response, _) = live_turn(ctx, Some(executor)).await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn broken_lease_storage_is_not_a_busy_session() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = context(root.path());
+    ctx.store
+        .write_scoped("handoffs", b"invalid directory")
+        .unwrap();
+    let (response, _) = live_turn(ctx, None).await;
+    assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+    assert!(response.ends_with("session lease unavailable"));
 }
 
 #[tokio::test]

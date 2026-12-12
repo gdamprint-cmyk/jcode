@@ -20,6 +20,7 @@ use tokio::net::{TcpListener, TcpStream};
 mod cancellation;
 mod client_identity;
 mod disk;
+pub mod handoff;
 mod hardware;
 pub use hardware::TenantHardwareSnapshot;
 mod idle;
@@ -30,7 +31,9 @@ pub mod oplog;
 pub use onboarding::{OnboardingEvent, TenantOnboardingSnapshot};
 pub mod session_index;
 mod session_usage;
+mod turn_log;
 pub use session_usage::{SessionErrorSnapshot, SessionUsageSnapshot, TurnUsage};
+pub use turn_log::TurnLogEntry;
 mod turn_stream;
 mod turns;
 mod usage;
@@ -46,6 +49,7 @@ pub use metrics::{
 };
 use metrics::{GatewayMetrics, now_unix_s};
 use turns::handle_live_turn;
+pub use usage::meter as meter_worker;
 pub use usage::{TenantEntitlementSnapshot, set_verified_account, set_verified_allowance};
 
 pub const WORKER_UPGRADE_PROTOCOL: &str = "jcode-exec-worker";
@@ -81,6 +85,62 @@ fn admin_session_path(storage_root: &std::path::Path, rest: &str) -> Option<std:
     })
 }
 
+/// Saved transcripts are only written when a turn completes. Merge the turn
+/// checkpoint so sessions whose first (or latest) turn is still running, or
+/// died mid-turn, still show their conversation including the pending prompt.
+fn admin_transcript_view(
+    transcript: Option<Vec<u8>>,
+    checkpoint: Option<Vec<u8>>,
+    progress: Option<LiveTurnProgress>,
+) -> Option<Vec<u8>> {
+    let checkpoint: Option<serde_json::Value> =
+        checkpoint.and_then(|b| serde_json::from_slice(&b).ok());
+    let pending = checkpoint
+        .as_ref()
+        .filter(|c| c["in_flight"].as_bool().unwrap_or(false) || transcript.is_none());
+    let Some(cp) = pending else {
+        return transcript;
+    };
+    let mut saved: serde_json::Value = match &transcript {
+        Some(bytes) => serde_json::from_slice(bytes).ok()?,
+        None => serde_json::json!({ "turns": [] }),
+    };
+    let prompt = cp["prompt"].as_str().unwrap_or_default();
+    let mut history = cp["context"]["history"]
+        .as_array()
+        .cloned()
+        .or_else(|| {
+            saved["context"]["history"]
+                .as_array()
+                .filter(|h| !h.is_empty())
+                .cloned()
+        })
+        .or_else(|| saved["relay_history"].as_array().cloned())
+        .unwrap_or_default();
+    match &cp["context"]["current_message"] {
+        serde_json::Value::Null if !prompt.is_empty() => history.push(serde_json::json!({
+            "role": "user",
+            "content": [{"type": "text", "text": prompt}],
+        })),
+        serde_json::Value::Null => {}
+        message => history.push(message.clone()),
+    }
+    if history.is_empty() {
+        return transcript;
+    }
+    // The viewer prefers `context.history`; drop the stale one so the merged
+    // relay history (which includes the pending turn) is shown.
+    if let Some(obj) = saved.as_object_mut() {
+        obj.remove("context");
+        obj.insert("relay_history".into(), serde_json::Value::Array(history));
+        obj.insert("in_flight".into(), cp["in_flight"].clone());
+        // An abandoned checkpoint still has a prompt, but no running agent.
+        obj.insert("live_progress".into(), serde_json::json!(progress));
+        obj.insert("turn_started_at".into(), cp["updated_at_unix_s"].clone());
+    }
+    serde_json::to_vec(&saved).ok()
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -96,53 +156,7 @@ pub const CAPABILITIES_HEADER: &str = "x-jcode-capabilities";
 pub const CLIENT_VERSION_HEADER: &str = "x-jcode-client-version";
 /// Optional worker handshake identity for locality telemetry, not authentication.
 pub const CLIENT_ENV_HEADER: &str = "x-jcode-client-env";
-fn client_env(value: &str) -> Option<String> {
-    (value.len() == 36
-        && value.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        }))
-    .then(|| value.to_ascii_lowercase())
-}
-const CLIENT_OS_HEADER: &str = "x-jcode-client-os";
-fn client_os(value: &str) -> Option<&'static str> {
-    const SYSTEMS: &[&str] = &[
-        "linux",
-        "macos",
-        "windows",
-        "android",
-        "ios",
-        "freebsd",
-        "openbsd",
-        "netbsd",
-        "dragonfly",
-        "illumos",
-        "solaris",
-        "aix",
-        "haiku",
-        "hurd",
-        "redox",
-        "fuchsia",
-        "visionos",
-        "tvos",
-        "watchos",
-    ];
-    if value.len() > 16 {
-        return None;
-    }
-    SYSTEMS
-        .iter()
-        .copied()
-        .find(|os| value.eq_ignore_ascii_case(os))
-}
-fn client_version(value: &str) -> Option<&str> {
-    (!value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')))
-    .then_some(value)
-}
+use client_identity::{CLIENT_OS_HEADER, client_env, client_os, client_version};
 pub const TURN_ID_HEADER: &str = "x-jcode-turn-id";
 /// Set by a client that has no turn of its own in flight for the session, so
 /// any turn the gateway still runs for it is orphaned (e.g. the client's local
@@ -154,6 +168,7 @@ pub const SUPERSEDE_STALE_TURN_HEADER: &str = "x-jcode-supersede-stale-turn";
 pub const STREAM_TURN_HEADER: &str = "x-jcode-stream-turn";
 
 pub const CAP_TURNS_V1: &str = "turns.v1";
+pub const CAP_WORKER_INFERENCE_V1: &str = "worker_inference.v1";
 pub const CAP_ACCOUNT_ROUTING_V1: &str = "account_routing.v1";
 /// Exact model and saved-account pins are honored rather than silently dropped.
 pub const CAP_EXACT_ROUTE_V1: &str = "exact_route.v1";
@@ -170,9 +185,11 @@ pub const CAP_TURN_STREAM_V1: &str = "turns.stream.v1";
 
 pub const SERVER_SUPPORTED_CAPABILITIES: &[&str] = &[
     CAP_TURNS_V1,
+    "handoff.v1",
     CAP_TURN_CONTEXT_V1,
     CAP_TURN_CONTROLS_V1,
     CAP_ACCOUNT_ROUTING_V1,
+    CAP_WORKER_INFERENCE_V1,
     CAP_EXACT_ROUTE_V1,
     CAP_TURN_CANCEL_V1,
     CAP_EXEC_WORKER_V1,
@@ -210,64 +227,8 @@ pub fn check_capabilities(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct TurnRoute {
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_method: Option<String>,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct TurnContext {
-    /// Self-reported client environment identity, for locality telemetry only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub submitting_client_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route: Option<TurnRoute>,
-    /// A default source account may use its existing consented same-provider
-    /// pool. Explicit/manual routes and old clients remain exact by default.
-    #[serde(default)]
-    pub allow_account_failover: bool,
-    /// Per-session requested effort, applied by the native tenant provider.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
-    /// Native application Message values. An explicit empty list starts fresh.
-    #[serde(default)]
-    pub history: Vec<serde_json::Value>,
-    /// A per-conversation override, never a process-global environment change.
-    #[serde(default)]
-    pub system: Option<String>,
-    /// Native current Message, including images and provider/tool content.
-    /// Kept separate from history so the current turn is appended exactly once.
-    #[serde(default)]
-    pub current_message: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct TurnRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_title: Option<String>,
-    pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<TurnContext>,
-    #[serde(default = "default_provider")]
-    pub provider: String,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct TurnResult {
-    /// Provider measurements supplied by the trusted turn executor only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<TurnUsage>,
-    pub response: String,
-    /// Complete post-turn native history, committed with the transcript.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<TurnContext>,
-    /// Stable vault account key (e.g. `claude:work`, `anthropic-api`) that
-    /// actually served this turn after any automatic failover. Display only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub served_account: Option<String>,
-}
+mod turn_types;
+pub use turn_types::{TurnContext, TurnRequest, TurnResult, TurnRoute};
 
 pub type TurnExecutor = Arc<
     dyn Fn(
@@ -314,6 +275,22 @@ pub struct AuthExchangeRequest {
     /// Never used for auth; purely cosmetic metadata stored in account.json.
     #[serde(default)]
     pub account_email: Option<String>,
+}
+
+/// Empty exchanges can reuse a stored vault or bootstrap sign-in. A nonempty
+/// snapshot replaces the vault, so it must contain a runnable primary slot.
+/// Reject before issuing a grant so interactive clients can boot locally.
+pub fn validate_byok_snapshot(credentials: &HashMap<String, String>) -> Result<()> {
+    anyhow::ensure!(
+        credentials.is_empty()
+            || ["anthropic", "openai"].iter().any(|slot| {
+                credentials
+                    .get(*slot)
+                    .is_some_and(|key| !key.trim().is_empty())
+            }),
+        "This vault has no Claude or OpenAI account. Update Jcode for worker-backed inference or run `jcode --no-serverless`."
+    );
+    Ok(())
 }
 
 impl AuthExchangeRequest {
@@ -574,7 +551,8 @@ async fn respond(
     Ok(())
 }
 
-fn valid_session_id(id: &str) -> bool {
+/// Session identifiers accepted by the gateway and safe as local store keys.
+pub fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -619,6 +597,7 @@ async fn handle_request(
     let mut turn_id_header: Option<String> = None;
     let mut supersede_stale_turn = false;
     let mut stream_turn = false;
+    let mut migration = handoff::Headers::default();
     let mut content_length: usize = 0;
     let mut header_count: usize = 0;
     loop {
@@ -695,6 +674,10 @@ async fn handle_request(
                     };
                     saw_client_version = true;
                 }
+            } else if key == "x-jcode-handoff" {
+                migration.enabled = val == "v1";
+            } else if key == "x-jcode-resume" {
+                migration.resume = Some(val.to_owned());
             } else if key == TURN_ID_HEADER {
                 turn_id_header = Some(val.to_string());
             } else if key == SUPERSEDE_STALE_TURN_HEADER {
@@ -795,9 +778,24 @@ async fn handle_request(
             )
             .await;
         };
-        return match tokio::fs::read(&file).await {
-            Ok(body) => respond(&mut stream, "200 OK", "application/json", &body).await,
-            Err(_) => {
+        // Sample activity before disk. If the turn finishes during these reads,
+        // either the cleared checkpoint wins or the viewer will poll again.
+        let registry = Arc::clone(
+            &metrics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancellations,
+        );
+        let progress = rest
+            .split_once('/')
+            .and_then(|(tenant, session)| registry.admin_progress(tenant, session));
+        let checkpoint = tokio::fs::read(file.with_extension("checkpoint.json"))
+            .await
+            .ok();
+        let transcript = tokio::fs::read(&file).await.ok();
+        return match admin_transcript_view(transcript, checkpoint, progress) {
+            Some(body) => respond(&mut stream, "200 OK", "application/json", &body).await,
+            None => {
                 respond(
                     &mut stream,
                     "404 Not Found",
@@ -807,6 +805,45 @@ async fn handle_request(
                 .await
             }
         };
+    }
+
+    // Per-session turn ledger: requested vs served model, account, outcome.
+    if method == "GET"
+        && let Some(rest) = path.strip_prefix("/v1/admin/turns/")
+    {
+        let authorized = handlers.admin_token.as_ref().is_some_and(|expected| {
+            !expected.expose().is_empty()
+                && admin_token_hdr
+                    .as_ref()
+                    .is_some_and(|p| ct_eq(p.as_bytes(), expected.expose().as_bytes()))
+        });
+        if !authorized {
+            return respond(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                b"admin token required",
+            )
+            .await;
+        }
+        let Some((tenant, session)) = rest
+            .split_once('/')
+            .filter(|(t, s)| valid_session_id(t) && valid_session_id(s))
+        else {
+            return respond(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                b"bad session path",
+            )
+            .await;
+        };
+        let (root, tenant, session) = (storage_root.clone(), tenant.to_owned(), session.to_owned());
+        let entries = tokio::task::spawn_blocking(move || turn_log::read(&root, &tenant, &session))
+            .await
+            .unwrap_or_default();
+        let json = serde_json::to_vec(&entries)?;
+        return respond(&mut stream, "200 OK", "application/json", &json).await;
     }
 
     // Operator log tail, so production can be diagnosed without host access.
@@ -909,6 +946,30 @@ async fn handle_request(
         return respond(&mut stream, "200 OK", "application/json", &json).await;
     }
 
+    if method == "POST" && matches!(path, "/v1/admin/drain" | "/v1/admin/undrain") {
+        if !handlers.admin_token.as_ref().is_some_and(|expected| {
+            !expected.expose().is_empty()
+                && admin_token_hdr
+                    .as_ref()
+                    .is_some_and(|p| ct_eq(p.as_bytes(), expected.expose().as_bytes()))
+        }) {
+            return respond(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                b"admin token required",
+            )
+            .await;
+        }
+        let draining = path == "/v1/admin/drain";
+        metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .draining
+            .store(draining, std::sync::atomic::Ordering::Release);
+        let body = serde_json::json!({"draining":draining}).to_string();
+        return respond(&mut stream, "200 OK", "application/json", body.as_bytes()).await;
+    }
     if method == "POST" && path == "/v1/admin/reload" {
         if let Some(expected) = &handlers.admin_token {
             match admin_token_hdr {
@@ -1015,6 +1076,15 @@ async fn handle_request(
             )
             .await;
         };
+        if let Err(error) = validate_byok_snapshot(&req.credentials) {
+            return respond(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                error.to_string().as_bytes(),
+            )
+            .await;
+        }
         const GRANT_TTL_SECS: u64 = 3600;
         let grant = signer.issue(&tenant_id, &req.provider, GRANT_TTL_SECS);
         let mut imported_providers = 0usize;
@@ -1360,7 +1430,22 @@ async fn handle_request(
                 .worker_closed(connection);
             return Ok(());
         }
-        if let Some(session_id) = rest.strip_suffix("/turn") {
+        if let Some(session_id) = rest
+            .strip_suffix("/turn")
+            .or_else(|| rest.strip_suffix("/resume"))
+        {
+            if rest.ends_with("/resume") != migration.resume.is_some()
+                || (migration.resume.is_some()
+                    && (!migration.enabled || turn_id_header.is_none() || supersede_stale_turn))
+            {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"invalid handoff headers",
+                )
+                .await;
+            }
             if method != "POST" {
                 return respond(
                     &mut stream,
@@ -1430,6 +1515,7 @@ async fn handle_request(
                 handlers.turn_executor,
                 supersede_stale_turn,
                 stream_turn,
+                migration,
                 metrics,
             )
             .await;

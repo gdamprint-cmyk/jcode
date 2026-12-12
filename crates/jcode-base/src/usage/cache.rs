@@ -751,6 +751,7 @@ pub(super) fn provider_report_from_usage_data(
         openai_reset_credits: None,
         anthropic_limit_reset: None,
         error: None,
+        oauth_source_key: None,
         last_used_unix_secs: None,
     }
 }
@@ -876,6 +877,7 @@ pub(super) fn provider_report_from_openai_usage_data(
         openai_reset_credits: data.openai_reset_credits.clone(),
         anthropic_limit_reset: None,
         error: None,
+        oauth_source_key: None,
         last_used_unix_secs: None,
     }
 }
