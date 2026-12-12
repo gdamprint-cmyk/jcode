@@ -967,6 +967,35 @@ impl DiscordChannel {
         ));
         Ok(messages)
     }
+    /// Official endpoint: POST /channels/{channel.id}/typing, 204 on success.
+    /// reference: Discord Channels Resource, Trigger Typing Indicator
+    /// (https://discord.com/developers/docs/resources/channel#trigger-typing-indicator,
+    /// fetched 2026-12-12): expires after 10s.
+    fn clone_for_typing(&self) -> Self {
+        Self {
+            token: self.token.clone(),
+            channel_id: self.channel_id.clone(),
+            reply_enabled: false,
+            bot_user_id: None,
+            client: self.client.clone(),
+            name: format!("discord_typing:{}", self.channel_id),
+            session: None,
+        }
+    }
+
+    async fn trigger_typing(&self) -> anyhow::Result<()> {
+        let resp = self
+            .client
+            .post(discord_typing_url(&self.channel_id))
+            .header("Authorization", format!("Bot {}", self.token))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Discord typing indicator returned {}", resp.status());
+        }
+        Ok(())
+    }
+
     /// Deliver a message to the session bound to this Discord channel.
     ///
     /// This path deliberately does NOT use `AmbientRunnerHandle::inject_message`:
@@ -1105,6 +1134,10 @@ impl DiscordChannel {
     }
 }
 
+fn discord_typing_url(channel_id: &str) -> String {
+    format!("https://discord.com/api/v10/channels/{channel_id}/typing")
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct DiscordMessage {
     pub id: String,
@@ -1229,11 +1262,28 @@ impl MessageChannel for DiscordChannel {
                                     .await;
                             }
                         } else if self.session.is_some() {
+                            // Native Discord typing indicator: refreshes every 8s
+                            // because the API expires it after 10s. No thinking
+                            // dump: the final answer is the only new message.
+                            let typing = self.clone_for_typing();
+                            let typing_task = tokio::spawn(async move {
+                                loop {
+                                    if let Err(e) = typing.trigger_typing().await {
+                                        logging::debug(&format!(
+                                            "Discord typing indicator skipped: {e}"
+                                        ));
+                                        break;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                                }
+                            });
                             match self.deliver_to_discord_session(trimmed).await {
                                 Ok(answer) => {
+                                    typing_task.abort();
                                     let _ = self.send(&answer).await;
                                 }
                                 Err(e) => {
+                                    typing_task.abort();
                                     logging::error(&format!(
                                         "discord_session delivery failed: {}",
                                         e
@@ -2910,6 +2960,14 @@ mod tests {
             "the telegram session id must be stored for continuity"
         );
         println!("live answer: {answer}");
+    }
+
+    #[test]
+    fn test_discord_typing_url_uses_official_endpoint() {
+        assert_eq!(
+            discord_typing_url("1483511824724000839"),
+            "https://discord.com/api/v10/channels/1483511824724000839/typing"
+        );
     }
 
     /// Live check of the session-bound Discord delivery path against the daemon
