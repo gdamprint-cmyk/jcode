@@ -131,6 +131,7 @@ impl Config {
 - Telegram replies: {}
 - Discord: {}
 - Discord replies: {}
+- Discord session channels: {}
 
 *Edit the config file or set environment variables to customize.*
 *Environment variables (e.g., `JCODE_SCROLL_UP_KEY`, `JCODE_GATEWAY_ENABLED`) override file settings.*"#,
@@ -370,6 +371,11 @@ impl Config {
                 "enabled"
             } else {
                 "disabled"
+            },
+            if self.safety.discord_session_channels.is_empty() {
+                "(none)".to_string()
+            } else {
+                self.safety.discord_session_channels.join(", ")
             },
         )
     }

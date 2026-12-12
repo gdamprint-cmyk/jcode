@@ -820,6 +820,14 @@ impl Config {
         if let Ok(v) = jcode_env::var("JCODE_DISCORD_CHANNEL_ID") {
             self.safety.discord_channel_id = Some(v);
         }
+        if let Ok(v) = jcode_env::var("JCODE_DISCORD_SESSION_CHANNELS") {
+            self.safety.discord_session_channels = v
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
         if let Ok(v) = jcode_env::var("JCODE_DISCORD_BOT_USER_ID") {
             self.safety.discord_bot_user_id = Some(v);
         }

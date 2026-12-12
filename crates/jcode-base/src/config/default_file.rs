@@ -962,6 +962,9 @@ desktop_notifications = true
 # discord_channel_id = ""    # Channel ID to post in
 # discord_bot_user_id = ""   # Bot's user ID (for filtering own messages)
 # discord_reply_enabled = false  # Messages in channel become agent directives
+# Additional Discord channels with a dedicated persistent session each.
+# Never inject into ambient. Format: channel_id or channel_id:/abs/working_dir
+# discord_session_channels = []
 
 # Jade cloud relay (outbound-only long polling, disabled by default).
 # Prefer environment variables for secrets:

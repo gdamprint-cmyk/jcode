@@ -1567,6 +1567,12 @@ pub struct SafetyConfig {
     pub discord_bot_user_id: Option<String>,
     /// Enable Discord reply → agent directive feature (default: false)
     pub discord_reply_enabled: bool,
+    /// Additional Discord channels, each bound to its own persistent session.
+    /// Unlike the legacy `discord_channel_id` (ambient notification/reply surface),
+    /// these channels deliver replies to a real session through the server protocol
+    /// and never inject into the ambient runner. Format: channel_id or
+    /// `channel_id:working_dir`.
+    pub discord_session_channels: Vec<String>,
     /// Enable the Jade cloud relay channel (remote control via cloud mailbox, default: false)
     pub jade_relay_enabled: bool,
     /// Jade relay API base URL (e.g. https://...lambda-url.us-east-1.on.aws/)
@@ -1611,6 +1617,7 @@ impl Default for SafetyConfig {
             discord_channel_id: None,
             discord_bot_user_id: None,
             discord_reply_enabled: false,
+            discord_session_channels: Vec::new(),
             jade_relay_enabled: false,
             jade_relay_api_base: None,
             jade_relay_token: None,

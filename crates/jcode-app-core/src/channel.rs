@@ -50,15 +50,55 @@ impl ChannelRegistry {
                 config.discord_channel_id.clone(),
             )
         {
+            let ambient_channel_id = channel_id.clone();
+            // A session channel can also be the legacy ambient channel id. It must
+            // not get two reply loops polling the same Discord channel.
+            if config
+                .discord_session_channels
+                .iter()
+                .any(|b| binding_channel_id(b).as_deref() == Some(ambient_channel_id.as_str()))
+            {
+                logging::warn(&format!(
+                    "discord channel {} is both ambient and session-bound; ambient reply is disabled",
+                    channel_id
+                ));
+            } else {
+                logging::info(&format!(
+                    "registering discord notification channel reply_enabled={}",
+                    config.discord_reply_enabled
+                ));
+                channels.push(Arc::new(DiscordChannel::new(
+                    token.clone(),
+                    channel_id,
+                    config.discord_reply_enabled,
+                    config.discord_bot_user_id.clone(),
+                    None,
+                )));
+            }
+        }
+
+        for binding in &config.discord_session_channels {
+            let Some(channel_id) = binding_channel_id(binding) else {
+                continue;
+            };
+            let working_dir = binding_working_dir(binding);
             logging::info(&format!(
-                "registering discord notification channel reply_enabled={}",
-                config.discord_reply_enabled
-            ));
-            channels.push(Arc::new(DiscordChannel::new(
-                token,
+                "registering discord session channel channel_id={} working_dir={}",
                 channel_id,
-                config.discord_reply_enabled,
+                working_dir.as_deref().unwrap_or("server-default")
+            ));
+            let Some(session_token) = config.discord_bot_token.clone() else {
+                logging::warn(
+                    "discord_session_channels configured without a bot token; skipping"
+                );
+                break;
+            };
+            channels.push(Arc::new(DiscordChannel::new(
+                session_token,
+                channel_id,
+                true,
                 config.discord_bot_user_id.clone(),
+                Some(DiscordSessionConfig { working_dir }),
             )));
         }
 
@@ -852,12 +892,21 @@ impl MessageChannel for TelegramChannel {
 // Discord channel
 // ---------------------------------------------------------------------------
 
+pub struct DiscordSessionConfig {
+    working_dir: Option<String>,
+}
+
 pub struct DiscordChannel {
     token: String,
     channel_id: String,
     reply_enabled: bool,
     bot_user_id: Option<String>,
     client: reqwest::Client,
+    /// Stable registry name. Session channels are named with their channel id so
+    /// an explicit send can target one of several without ambiguity.
+    name: String,
+    /// When set, messages go to a dedicated session instead of ambient.
+    session: Option<DiscordSessionConfig>,
 }
 
 impl DiscordChannel {
@@ -866,13 +915,21 @@ impl DiscordChannel {
         channel_id: String,
         reply_enabled: bool,
         bot_user_id: Option<String>,
+        session: Option<DiscordSessionConfig>,
     ) -> Self {
+        let name = if session.is_some() {
+            format!("discord_session:{}", channel_id)
+        } else {
+            "discord".to_string()
+        };
         Self {
             token,
             channel_id,
             reply_enabled,
             bot_user_id,
             client: crate::provider::shared_http_client(),
+            name,
+            session,
         }
     }
 
@@ -910,6 +967,84 @@ impl DiscordChannel {
         ));
         Ok(messages)
     }
+    /// Deliver a message to the session bound to this Discord channel.
+    ///
+    /// This path deliberately does NOT use `AmbientRunnerHandle::inject_message`:
+    /// the owner requires ambient notifications and chat sessions to stay
+    /// independent. It reuses the Telegram session delivery pattern (subscribe,
+    /// send, collect answer) with one stored session per channel id.
+    ///
+    /// reference: tokio::time::timeout docs
+    /// (https://docs.rs/tokio/latest/tokio/time/fn.timeout.html, fetched
+    /// 2026-12-12): bounded attach cannot hang the reply loop.
+    async fn deliver_to_discord_session(&self, text: &str) -> anyhow::Result<String> {
+        let Some(session) = &self.session else {
+            anyhow::bail!("channel is not bound to a session");
+        };
+        let target = load_discord_session(&self.channel_id);
+        let mut client = crate::server::Client::connect().await?;
+        if let Err(first) = Self::attach_discord(
+            &mut client,
+            target.clone(),
+            session.working_dir.as_deref(),
+            &self.channel_id,
+        )
+        .await
+        {
+            if target.is_none() {
+                return Err(first);
+            }
+            logging::warn(&format!(
+                "discord_session: stored session unusable ({}), retrying fresh",
+                first
+            ));
+            clear_discord_session(&self.channel_id);
+            let mut fresh = crate::server::Client::connect().await?;
+            Self::attach_discord(
+                &mut fresh,
+                None,
+                session.working_dir.as_deref(),
+                &self.channel_id,
+            )
+            .await?;
+            return TelegramChannel::run_turn(&mut fresh, text, None, None).await;
+        }
+        TelegramChannel::run_turn(&mut client, text, None, None).await
+    }
+
+    async fn attach_discord(
+        client: &mut crate::server::Client,
+        target: Option<String>,
+        working_dir: Option<&str>,
+        channel_id: &str,
+    ) -> anyhow::Result<()> {
+        use crate::protocol::ServerEvent;
+        client
+            .subscribe_with_info(working_dir.map(str::to_string), None, target, false, false)
+            .await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("server did not assign a session within 30s");
+            }
+            match tokio::time::timeout(remaining, client.read_event()).await {
+                Ok(Ok(ServerEvent::SessionId { session_id })) => {
+                    store_discord_session(channel_id, &session_id);
+                    logging::info(&format!(
+                        "discord_session: attached to session {} working_dir={}",
+                        session_id,
+                        working_dir.unwrap_or("server-default")
+                    ));
+                    return Ok(());
+                }
+                Ok(Ok(ServerEvent::Error { message, .. })) => anyhow::bail!(message),
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => anyhow::bail!(e),
+                Err(_) => anyhow::bail!("server did not assign a session within 30s"),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -928,11 +1063,13 @@ pub struct DiscordAuthor {
 #[async_trait]
 impl MessageChannel for DiscordChannel {
     fn name(&self) -> &str {
-        "discord"
+        &self.name
     }
 
     fn is_send_enabled(&self) -> bool {
-        true
+        // A session-bound channel is a two-way chat, not an ambient notification
+        // sink. It may still send its own replies through `send()` directly.
+        self.session.is_none()
     }
 
     fn is_reply_enabled(&self) -> bool {
@@ -1032,6 +1169,24 @@ impl MessageChannel for DiscordChannel {
                                         req_id
                                     ))
                                     .await;
+                            }
+                        } else if self.session.is_some() {
+                            match self.deliver_to_discord_session(trimmed).await {
+                                Ok(answer) => {
+                                    let _ = self.send(&answer).await;
+                                }
+                                Err(e) => {
+                                    logging::error(&format!(
+                                        "discord_session delivery failed: {}",
+                                        e
+                                    ));
+                                    let _ = self
+                                        .send(&format!(
+                                            "⚠️ Could not reach the bound session: {}",
+                                            e
+                                        ))
+                                        .await;
+                                }
                             }
                         } else {
                             let injected = runner.inject_message(trimmed, "discord").await;
@@ -1555,6 +1710,71 @@ fn telegram_status_text(
     // question a phone user cannot answer any other way.
     text.push_str(&format!("\nbuild: {}", jcode_build_meta::version()));
     text
+}
+
+fn binding_channel_id(binding: &str) -> Option<String> {
+    let id = binding
+        .split_once(':')
+        .map(|(id, _)| id)
+        .unwrap_or(binding)
+        .trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+fn binding_working_dir(binding: &str) -> Option<String> {
+    binding
+        .split_once(':')
+        .map(|(_, dir)| dir.trim())
+        .filter(|dir| !dir.is_empty())
+        .map(str::to_string)
+}
+
+fn discord_session_path(channel_id: &str) -> Option<std::path::PathBuf> {
+    crate::storage::jcode_dir()
+        .ok()
+        .map(|dir| dir.join("discord").join(format!("session-{}", channel_id)))
+}
+
+fn load_discord_session(channel_id: &str) -> Option<String> {
+    let path = discord_session_path(channel_id)?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+fn store_discord_session(channel_id: &str, session_id: &str) {
+    let Some(path) = discord_session_path(channel_id) else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        logging::warn(&format!(
+            "discord_session: cannot create {}: {}",
+            parent.display(),
+            e
+        ));
+        return;
+    }
+    if let Err(e) = std::fs::write(&path, session_id) {
+        logging::warn(&format!("discord_session: cannot store session id: {}", e));
+    }
+}
+
+fn clear_discord_session(channel_id: &str) {
+    let Some(path) = discord_session_path(channel_id) else {
+        return;
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => logging::info("discord_session: cleared stored session id"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => logging::warn(&format!(
+            "discord_session: cannot clear {}: {}",
+            path.display(),
+            e
+        )),
+    }
 }
 
 /// Where the telegram surface remembers which session the chat continues.
@@ -2127,6 +2347,37 @@ mod tests {
         );
         assert!(resolve_session_arg("9", &rows).is_none());
         assert!(format_session_list(&[], None).contains("No sessions"));
+    }
+
+    #[test]
+    fn test_discord_multi_channel_registry_wiring() {
+        let mut cfg = SafetyConfig {
+            discord_enabled: true,
+            discord_bot_token: Some("bot-token".to_string()),
+            discord_channel_id: Some("111".to_string()),
+            ..SafetyConfig::default()
+        };
+        let reg = ChannelRegistry::from_config(&cfg);
+        let names = reg.channel_names();
+        assert_eq!(names.iter().filter(|n| **n == "discord").count(), 1);
+        assert_eq!(names.iter().filter(|n| n.starts_with("discord_session:")).count(), 0);
+        assert!(reg.send_enabled().iter().any(|c| c.name() == "discord"));
+        assert!(reg.channel_names().contains(&"discord".to_string()));
+
+        cfg.discord_session_channels = vec![
+            "222".to_string(),
+            "333:/tmp/health".to_string(),
+        ];
+        let reg = ChannelRegistry::from_config(&cfg);
+        let names = reg.channel_names();
+        assert_eq!(names.iter().filter(|n| **n == "discord").count(), 1);
+        assert_eq!(names.iter().filter(|n| n.starts_with("discord_session:")).count(), 2);
+        assert!(names.contains(&"discord_session:222".to_string()));
+        assert!(names.contains(&"discord_session:333".to_string()));
+        // Ambient fan-out must never reach a session-bound channel, otherwise
+        // health conversations would receive unrelated system notifications.
+        assert!(reg.send_enabled().iter().all(|c| c.name() == "discord"));
+        assert!(reg.find_by_name("discord_session:333").is_some());
     }
 
     #[test]
