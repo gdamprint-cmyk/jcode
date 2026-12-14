@@ -9,11 +9,14 @@ use super::*;
 #[path = "server_events_event_dispatch.rs"]
 mod event_dispatch;
 pub(in crate::tui::app) use event_dispatch::handle_server_event;
+#[cfg(test)]
 use event_dispatch::should_defer_history_for_runtime_identity_with_allow;
 
 #[cfg(test)]
 #[path = "turn_identity_tests.rs"]
 mod turn_identity_tests;
+
+use event_dispatch::{hosted_route_rejection, should_defer_history_for_runtime_identity};
 
 use crate::tool::selfdev::ReloadContext;
 use crate::tui::TuiState;
@@ -23,28 +26,11 @@ use crate::tui::app::remote::swarm_plan_core::RemoteSwarmPlanSnapshot;
 use crate::tui::app::remote::swarm_status_core::swarm_status_transition_notice;
 use crate::tui::app::{KvCacheMissReason, KvCacheMissSample};
 
-fn allow_runtime_identity_mismatch() -> bool {
-    jcode_env::var_os("JCODE_ALLOW_SERVER_VERSION_MISMATCH").is_some()
-}
-
 #[path = "release_comparison.rs"]
 mod release_comparison;
 #[cfg(test)]
 use release_comparison::parse_release_semver;
 use release_comparison::{client_release_version, server_release_is_older_than_client};
-
-fn should_defer_history_for_runtime_identity(
-    server_has_update: Option<bool>,
-    server_version: Option<&str>,
-) -> bool {
-    let client_detected_stale =
-        server_release_is_older_than_client(server_version, &client_release_version());
-    should_defer_history_for_runtime_identity_with_allow(
-        server_has_update,
-        client_detected_stale,
-        allow_runtime_identity_mismatch(),
-    )
-}
 
 #[cfg(test)]
 #[path = "kv_cache_miss_tests.rs"]
@@ -1127,6 +1113,9 @@ fn handle_server_event_inner(
             let missing_login = message
                 .contains("selected account is missing from the cloud vault")
                 || message.contains("No AI provider account is signed in on this machine");
+            let rejected = (!is_failover_prompt && !uncertain)
+                .then(|| hosted_route_rejection(&message))
+                .flatten();
             let reset_duration = if uncertain
                 || cancelled
                 || missing_login
@@ -1193,7 +1182,11 @@ fn handle_server_event_inner(
             });
             if !is_failover_prompt {
                 app.push_turn_notice(
-                    DisplayMessage::error(App::compact_provider_failure(&message)),
+                    DisplayMessage::error(
+                        rejected
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| App::compact_provider_failure(&message)),
+                    ),
                     &message,
                 );
             }
@@ -1247,6 +1240,16 @@ fn handle_server_event_inner(
                 {
                     app.restore_failed_input_to_box();
                 }
+                return false;
+            }
+            if rejected.is_some() {
+                app.restore_terminal_remote_retry_input();
+                app.clear_pending_remote_retry();
+                crate::tui::app::commands::disable_auto_poke(app);
+                app.overnight_auto_poke = None;
+                app.set_status_notice(
+                    "Not retrying. Send again after resolving the account or model issue.",
+                );
                 return false;
             }
             if crate::provider::parse_failover_prompt_message(&message).is_some() {
@@ -2965,6 +2968,12 @@ fn handle_server_event_inner(
             {
                 // Receipt and model delivery are distinct events.
                 app.push_display_message(swarm);
+            } else if matches!(role.as_str(), "system" | "user")
+                && let Some(summary) = crate::todo::auto_poke_display_summary(&content)
+            {
+                // Older servers can omit the role. Recognize tagged reminders
+                // before the generic context renderer exposes their instructions.
+                app.push_display_message(DisplayMessage::system(summary.to_owned()));
             } else if let Some(reminder) =
                 super::super::turn::system_reminder::system_reminder_body(&content)
             {
@@ -2996,16 +3005,9 @@ fn handle_server_event_inner(
                 // its own event in the conversation timeline.
                 let is_user = role == "user";
                 let title = (role == "system").then(|| "Context notification".to_string());
-                let shown = if role == "system" {
-                    crate::todo::auto_poke_display_summary(&content)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| content.clone())
-                } else {
-                    content.clone()
-                };
                 app.push_display_message(DisplayMessage {
                     role,
-                    content: shown,
+                    content,
                     tool_calls: vec![],
                     duration_secs: None,
                     title,

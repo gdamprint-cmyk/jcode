@@ -370,6 +370,7 @@ async fn gateway_enforces_admin_token_body_limit_and_rate_limit() {
         "http://127.0.0.1:8787".to_string(),
         signer.clone(),
         GatewayHandlers {
+            turn_admission: None,
             turn_executor: Some(exec),
             worker_attach: None,
             account_verifier: None,
@@ -550,6 +551,8 @@ async fn jcode_account_exchange_imports_byok_credentials_into_auth_proxy_and_run
         Box::pin(async move {
             if tok == "jcode-acct-alice" {
                 TenantId::remote("user-alice")
+            } else if tok == "local-fixture" {
+                Ok(TenantId::Local)
             } else {
                 anyhow::bail!("unknown account token")
             }
@@ -580,6 +583,12 @@ async fn jcode_account_exchange_imports_byok_credentials_into_auth_proxy_and_run
     )
     .await;
     assert!(bad.contains("401 Unauthorized"), "{bad}");
+
+    let local = http_call(gw.addr(), "POST", "/v1/auth/exchange", None,
+        r#"{"account_token":"local-fixture","provider":"anthropic","account_email":"test@example.org"}"#).await;
+    assert!(local.starts_with("HTTP/1.1 401"));
+    assert!(!dir.path().join("account.json").exists());
+    assert!(!dir.path().join("tenants/local").exists());
 
     // Valid Jcode account token exchanges for a grant AND imports Alice's BYOK key into AuthProxy.
     let exch = http_call(
@@ -680,7 +689,7 @@ async fn gateway_recovers_inflight_checkpoints_on_boot_and_handles_event_driven_
         in_flight: true,
         updated_at_unix_s: now_unix_s(),
     };
-    ctx.store
+    ctx.store()
         .write_scoped(
             "sessions/s-interrupted.checkpoint.json",
             &serde_json::to_vec(&cp).unwrap(),
@@ -723,7 +732,7 @@ async fn gateway_recovers_inflight_checkpoints_on_boot_and_handles_event_driven_
 
     // Wait briefly for the background boot-resume task to finish.
     for _ in 0..40 {
-        if let Ok(raw) = ctx.store.read_scoped("sessions/s-interrupted.json")
+        if let Ok(raw) = ctx.store().read_scoped("sessions/s-interrupted.json")
             && String::from_utf8_lossy(&raw).contains("resumed:s-interrupted:finish refactor")
         {
             break;
@@ -731,7 +740,7 @@ async fn gateway_recovers_inflight_checkpoints_on_boot_and_handles_event_driven_
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     let saved = String::from_utf8(
-        ctx.store
+        ctx.store()
             .read_scoped("sessions/s-interrupted.json")
             .unwrap(),
     )
@@ -743,7 +752,7 @@ async fn gateway_recovers_inflight_checkpoints_on_boot_and_handles_event_driven_
 
     // Checkpoint should now be cleared (in_flight == false).
     let cleared: TurnCheckpoint = serde_json::from_slice(
-        &ctx.store
+        &ctx.store()
             .read_scoped("sessions/s-interrupted.checkpoint.json")
             .unwrap(),
     )

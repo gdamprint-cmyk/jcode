@@ -2844,7 +2844,6 @@ async fn run_single_message_command_plain_with_auto_poke(
     let mut confidence_spike_challenged = false;
     let mut gate_digest_delivered = false;
     let mut delivery_budget = todo_followup::RunDeliveryBudget::default();
-    let mut incomplete_budget = crate::todo::IncompleteTodoBudget::default();
     loop {
         agent.run_once(&next_message).await?;
         turns_completed += 1;
@@ -2863,7 +2862,6 @@ async fn run_single_message_command_plain_with_auto_poke(
         )
         .await;
         if let Some(message) = dependency_resume {
-            incomplete_budget = crate::todo::IncompleteTodoBudget::default();
             gate_digest_delivered = false;
             next_message = message;
             continue;
@@ -2874,13 +2872,6 @@ async fn run_single_message_command_plain_with_auto_poke(
             eprintln!("{}", run_blocked_notice(&todos, &run_goals(agent.session_id())).unwrap_or_else(||
                 "Stopped at the turn limit with unfinished todos waiting on background dependencies.".into()
             ));
-            break;
-        }
-        if !incomplete_budget.allow_follow_up(&actionable_todos) {
-            eprintln!(
-                "We stopped poking after {} attempts without todo progress; unfinished todos remain.",
-                crate::todo::INCOMPLETE_TODO_MAX_ATTEMPTS
-            );
             break;
         }
         if let Some(delivery) = delivery_budget.follow_up(
@@ -2961,10 +2952,7 @@ async fn run_single_message_command_plain_with_auto_poke(
                     break;
                 }
                 next_message = message;
-                eprintln!(
-                    "{count} incomplete todo(s). {}",
-                    incomplete_budget.countdown()
-                );
+                eprintln!("{count} incomplete todo(s). Auto-poke continuing.");
             }
             None => break,
         }
@@ -2983,7 +2971,6 @@ async fn run_single_message_command_capture_with_auto_poke(
     let mut confidence_spike_challenged = false;
     let mut gate_digest_delivered = false;
     let mut delivery_budget = todo_followup::RunDeliveryBudget::default();
-    let mut incomplete_budget = crate::todo::IncompleteTodoBudget::default();
     loop {
         outputs.push(agent.run_once_capture(&next_message).await?);
         turns_completed += 1;
@@ -3002,7 +2989,6 @@ async fn run_single_message_command_capture_with_auto_poke(
         )
         .await;
         if let Some(message) = dependency_resume {
-            incomplete_budget = crate::todo::IncompleteTodoBudget::default();
             gate_digest_delivered = false;
             next_message = message;
             continue;
@@ -3013,13 +2999,6 @@ async fn run_single_message_command_capture_with_auto_poke(
             eprintln!("{}", run_blocked_notice(&todos, &run_goals(agent.session_id())).unwrap_or_else(||
                 "Stopped at the turn limit with unfinished todos waiting on background dependencies.".into()
             ));
-            break;
-        }
-        if !incomplete_budget.allow_follow_up(&actionable_todos) {
-            eprintln!(
-                "We stopped poking after {} attempts without todo progress; unfinished todos remain.",
-                crate::todo::INCOMPLETE_TODO_MAX_ATTEMPTS
-            );
             break;
         }
         if let Some(delivery) = delivery_budget.follow_up(
@@ -3097,10 +3076,7 @@ async fn run_single_message_command_capture_with_auto_poke(
                     break;
                 }
                 next_message = message;
-                eprintln!(
-                    "{count} incomplete todo(s). {}",
-                    incomplete_budget.countdown()
-                );
+                eprintln!("{count} incomplete todo(s). Auto-poke continuing.");
             }
             None => break,
         }
@@ -3146,10 +3122,10 @@ async fn run_single_message_command_ndjson(
     let mut next_message = message.to_string();
     let mut result: Result<()> = Ok(());
     let mut turns_completed = 0usize;
+    let mut pokes_sent = 0usize;
     let mut confidence_spike_challenged = false;
     let mut gate_digest_delivered = false;
     let mut delivery_budget = todo_followup::RunDeliveryBudget::default();
-    let mut incomplete_budget = crate::todo::IncompleteTodoBudget::default();
     loop {
         let turn_result = {
             let mut run_future = std::pin::pin!(agent.run_once_streaming_mpsc(
@@ -3204,7 +3180,6 @@ async fn run_single_message_command_ndjson(
         )
         .await;
         if let Some(message) = dependency_resume {
-            incomplete_budget = crate::todo::IncompleteTodoBudget::default();
             gate_digest_delivered = false;
             next_message = message;
             write_json_line(
@@ -3231,19 +3206,6 @@ async fn run_single_message_command_ndjson(
                     "waiting_on_background": todos.iter().any(|todo| !todo.waiting_on.is_empty()),
                     "max_turns": max_turns,
                 }),
-            )?;
-            break;
-        }
-        if !incomplete_budget.allow_follow_up(&actionable_todos) {
-            writeln!(
-                stdout,
-                "{}",
-                serde_json::json!({
-                    "type": "auto_poke_stopped",
-                    "reason": "unchanged_todos",
-                    "max_attempts": crate::todo::INCOMPLETE_TODO_MAX_ATTEMPTS,
-                    "incomplete_todos": todos.iter().filter(|todo| crate::todo::is_incomplete_todo(todo)).count(),
-                })
             )?;
             break;
         }
@@ -3353,12 +3315,12 @@ async fn run_single_message_command_ndjson(
                     break;
                 }
                 next_message = message;
+                pokes_sent += 1;
                 write_json_line(
                     &mut stdout,
                     &serde_json::json!({
                         "type": "auto_poke",
-                        "attempt": incomplete_budget.attempts_used(),
-                        "attempts_remaining": crate::todo::INCOMPLETE_TODO_MAX_ATTEMPTS.saturating_sub(incomplete_budget.attempts_used()),
+                        "attempt": pokes_sent,
                         "session_id": session_id,
                         "incomplete_todos": count,
                         "message": next_message,
