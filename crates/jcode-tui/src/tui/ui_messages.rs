@@ -1,3 +1,4 @@
+use crate::tui::reload_notice::reload_build_transition;
 #[path = "ui_messages_overnight_progress.rs"]
 mod overnight_progress;
 use overnight_progress::{
@@ -1271,7 +1272,8 @@ fn render_todos_message_with_cap(
     let Ok(payload) = serde_json::from_str::<TodoCardPayload>(&msg.content) else {
         return render_system_message(msg, width, diff_mode);
     };
-    let (todos, plan, goals, agents, background_tasks) = payload.into_parts();
+    let (todos, plan, goals, mut agents, background_tasks) = payload.into_parts();
+    todo_stages::assign_gateway_icons(&todos, &mut agents);
 
     // Pinned todos are viewport chrome, not a centered transcript card. Using
     // the code-block preference here makes short plans float in the middle of
@@ -4440,20 +4442,3 @@ mod tests;
 #[cfg(test)]
 #[path = "ui_messages/kv_cache_footer_tests.rs"]
 mod kv_cache_footer_tests;
-
-/// Extract the `Build: before → after` transition from a reload continuation
-/// directive so the collapsed notice can still show the version change.
-fn reload_build_transition(content: &str) -> Option<(&str, &str)> {
-    let line = content
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Build: "))?;
-    let (before, after) = line.split_once(" → ")?;
-    let after = after
-        .split(". ")
-        .next()
-        .unwrap_or(after)
-        .trim()
-        .trim_end_matches('.');
-    let before = before.trim();
-    (!before.is_empty() && !after.is_empty()).then_some((before, after))
-}

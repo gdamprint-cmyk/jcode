@@ -15,10 +15,10 @@ pub mod followup;
 pub mod store;
 
 pub use followup::{
-    ConfidenceSummary, Decision, FollowUp, FollowUpKind, FollowUpPolicy,
-    INCOMPLETE_TODO_MAX_ATTEMPTS, IncompleteTodoBudget, MAX_GATE_ATTEMPTS, TodoEffects,
-    TodoSnapshot, goal_cannot_complete, is_incomplete_todo, todo_cannot_complete_reason,
-    todo_goal_cannot_complete, todo_requires_user_auth, todo_waits_on_running_task,
+    ConfidenceSummary, Decision, FollowUp, FollowUpKind, FollowUpPolicy, MAX_GATE_ATTEMPTS,
+    TodoEffects, TodoSnapshot, goal_cannot_complete, is_incomplete_todo,
+    todo_cannot_complete_reason, todo_goal_cannot_complete, todo_requires_user_auth,
+    todo_waits_on_running_task,
 };
 
 /// Generic mid-task reassessment prompt. The elapsed-time policy that triggers
@@ -1089,7 +1089,7 @@ pub fn auto_poke_display_summary(message: &str) -> Option<&'static str> {
         return Some("🔍 Rechecking the plan and assessments after extended work...");
     }
     if trimmed.starts_with(TODO_ADOPTION_NUDGE_MESSAGE) {
-        return Some("📝 Nudging the model to start a todo plan...");
+        return Some("📝 Todo reminder: asked the agent to start a plan");
     }
     if trimmed.starts_with(TODO_OWNERSHIP_CONTINUATION_MESSAGE)
         || trimmed.starts_with(PRE_COMPACT_TODO_OWNERSHIP_CONTINUATION_MESSAGE)

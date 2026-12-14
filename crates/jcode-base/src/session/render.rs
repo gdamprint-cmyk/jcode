@@ -85,6 +85,7 @@ fn is_internal_system_reminder(msg: &super::StoredMessage) -> bool {
 /// relaxation a tagged entry rendered as the raw gate instruction text instead.
 fn is_auto_poke_user_message(msg: &super::StoredMessage) -> bool {
     matches!(msg.role, Role::User)
+        && matches!(msg.display_role, Some(StoredDisplayRole::System) | None)
         && msg
             .content
             .iter()

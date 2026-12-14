@@ -58,6 +58,7 @@ struct State {
 }
 struct Room {
     root: String,
+    store: jcode_serverless::TenantStore,
     path: PathBuf,
     _lease: std::fs::File,
     state: Mutex<State>,
@@ -77,14 +78,13 @@ impl Hub {
 
     fn room(&self, ctx: &TenantContext, session: &str) -> Result<Arc<Room>> {
         ensure!(
-            ctx.store.tenant_id() == &ctx.tenant_id
-                && !session.is_empty()
+            !session.is_empty()
                 && session
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
             "invalid swarm scope"
         );
-        let root = scoped_session_id(&ctx.tenant_id, session);
+        let root = scoped_session_id(ctx.tenant_id(), session);
         ensure!(
             !root.starts_with("gateway-swarm:::"),
             "reserved swarm namespace"
@@ -97,23 +97,16 @@ impl Hub {
             return Ok(room);
         }
         rooms.retain(|_, v| v.strong_count() > 0);
-        let path = ctx.store.resolve(format!("swarms/{session}.json"))?;
+        let path = PathBuf::from(format!("swarms/{session}.json"));
         // During rolling deployments an old generation may still own workers.
         // Never mark them interrupted or overwrite their journal while it is live.
-        std::fs::create_dir_all(path.parent().context("swarm path has no parent")?)?;
-        let lease = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path.with_extension("lock"))?;
+        let lease = ctx.store().scoped_lock_file(path.with_extension("lock"))?;
         lease
             .try_lock()
             .context("swarm still running on another gateway generation")?;
-        let mut saved: Snapshot = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Snapshot::default(),
-            Err(e) => return Err(e.into()),
+        let mut saved: Snapshot = match ctx.store().read_optional(&path)? {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => Snapshot::default(),
         };
         // Never replay a side-effecting turn on restart.
         for member in saved.members.values_mut() {
@@ -139,12 +132,13 @@ impl Hub {
             .map_err(|_| anyhow::anyhow!("swarm lock poisoned"))?;
         limits.retain(|_, v| v.strong_count() > 0);
         let limit = limits
-            .get(&ctx.tenant_id)
+            .get(ctx.tenant_id())
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| Arc::new(Semaphore::new(8)));
-        limits.insert(ctx.tenant_id.clone(), Arc::downgrade(&limit));
+        limits.insert(ctx.tenant_id().clone(), Arc::downgrade(&limit));
         let room = Arc::new(Room {
             root: root.clone(),
+            store: ctx.store().clone(),
             path,
             _lease: lease,
             state: Mutex::new(State {
@@ -157,6 +151,37 @@ impl Hub {
         rooms.insert(root, Arc::downgrade(&room));
         Ok(room)
     }
+    pub(super) fn admission(self: &Arc<Self>) -> jcode_serverless::gateway::TurnAdmission {
+        let hub = self.clone();
+        Arc::new(move |ctx, session| {
+            let hub = hub.clone();
+            Box::pin(
+                async move { Ok(hub.acquire_room(&ctx, &session).await? as Arc<dyn Send + Sync>) },
+            )
+        })
+    }
+
+    // Keep the admitted turn (and its cancellation signal) alive while workers
+    // on the previous gateway finish. Never sleep holding the hub mutex, and
+    // never leave a blocking lock acquisition behind on cancellation.
+    async fn acquire_room(&self, ctx: &TenantContext, session: &str) -> Result<Arc<Room>> {
+        let mut delay = Duration::from_millis(50);
+        loop {
+            match self.room(ctx, session) {
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<std::fs::TryLockError>(),
+                        Some(std::fs::TryLockError::WouldBlock)
+                    ) =>
+                {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub(super) async fn attach(
         &self,
         ctx: &TenantContext,
@@ -164,17 +189,18 @@ impl Hub {
         registry: &Registry,
         provider: &Arc<dyn Provider>,
         queue: SoftInterruptQueue,
-    ) -> Result<()> {
+    ) -> Result<Arc<Endpoint>> {
+        // Live turns already hold this room via admission. Recovery and tests
+        // without an admission guard must still respect the journal lock.
         let room = self.room(ctx, session)?;
         room.attach(&room.root, queue)?;
-        Endpoint {
+        Ok(Endpoint {
             caller: room.root.clone(),
             room,
             launch: Some((ctx.clone(), provider.clone())),
         }
         .install(registry)
-        .await;
-        Ok(())
+        .await)
     }
 }
 
@@ -212,11 +238,8 @@ fn deliver(queue: &SoftInterruptQueue, content: String) {
 }
 impl Room {
     fn save(&self, state: &State) -> Result<()> {
-        std::fs::create_dir_all(self.path.parent().context("swarm path has no parent")?)?;
-        let tmp = self.path.with_extension("new");
-        std::fs::write(&tmp, serde_json::to_vec(&state.saved)?)?;
-        std::fs::rename(tmp, &self.path)?;
-        Ok(())
+        self.store
+            .replace_scoped(&self.path, &serde_json::to_vec(&state.saved)?)
     }
     fn attach(&self, id: &str, queue: SoftInterruptQueue) -> Result<()> {
         let mut state = self
@@ -303,7 +326,9 @@ pub(crate) struct Endpoint {
     // Child endpoints do not possess a launch capability.
     launch: Option<(TenantContext, Arc<dyn Provider>)>,
 }
-struct HostedTool(Arc<Endpoint>, CommunicateTool);
+// Registry clones may outlive an agent. Only live turns and workers should
+// pin the journal lease across a gateway upgrade.
+struct HostedTool(Weak<Endpoint>, CommunicateTool, &'static [&'static str]);
 #[async_trait::async_trait]
 impl Tool for HostedTool {
     fn name(&self) -> &str {
@@ -314,23 +339,21 @@ impl Tool for HostedTool {
     }
     fn parameters_schema(&self) -> Value {
         let mut schema = self.1.parameters_schema();
-        schema["properties"]["action"]["enum"] = serde_json::json!(self.0.actions());
+        schema["properties"]["action"]["enum"] = serde_json::json!(self.2);
         schema
     }
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
-        ensure!(ctx.session_id == self.0.caller, "swarm session mismatch");
+        let endpoint = self.0.upgrade().context("swarm turn ended")?;
+        ensure!(ctx.session_id == endpoint.caller, "swarm session mismatch");
         let action = input["action"].as_str().context("swarm action required")?;
-        ensure!(
-            self.0.actions().contains(&action),
-            "unsupported hosted swarm action"
-        );
+        ensure!(self.2.contains(&action), "unsupported hosted swarm action");
         let _guard = if action == "spawn" {
-            Some(self.0.room.spawn_lock.lock().await)
+            Some(endpoint.room.spawn_lock.lock().await)
         } else {
             None
         };
         HOSTED
-            .scope(self.0.clone(), self.1.execute(input, ctx))
+            .scope(endpoint.clone(), self.1.execute(input, ctx))
             .await
     }
 }
@@ -349,13 +372,19 @@ impl Endpoint {
             &["list", "message", "status"]
         }
     }
-    async fn install(self, registry: &Registry) {
+    async fn install(self, registry: &Registry) -> Arc<Self> {
+        let endpoint = Arc::new(self);
         registry
             .register(
                 "swarm".into(),
-                Arc::new(HostedTool(Arc::new(self), CommunicateTool::new())),
+                Arc::new(HostedTool(
+                    Arc::downgrade(&endpoint),
+                    CommunicateTool::new(),
+                    endpoint.actions(),
+                )),
             )
             .await;
+        endpoint
     }
     fn check(&self, caller: &str, root: bool) -> Result<()> {
         ensure!(
@@ -654,15 +683,15 @@ impl Endpoint {
             let (_binding, _permit) = (binding, permit);
             let work = async {
                 let registry = serverless_registry(provider.clone()).await;
-                Endpoint {
+                let _endpoint = Endpoint {
                     room: room.clone(),
                     caller: id.clone(),
                     launch: None,
                 }
                 .install(&registry)
                 .await;
-                let mut session = Session::create(None, None);
-                session.id = id.clone();
+                let mut session = Session::create_with_id(id.clone(), None, None);
+                session.use_external_store();
                 session.model = Some(provider.model());
                 session.reasoning_effort = provider.reasoning_effort();
                 // Do not grant ambient gateway tools or access to host history.
@@ -741,11 +770,15 @@ mod tests {
         }
     }
     fn tenant(dir: &std::path::Path, id: &str) -> TenantContext {
-        TenantContext::remote(
+        TenantContext::hosted(
             TenantId::remote(id).unwrap(),
             dir,
             "unused",
-            jcode_serverless::SecretString::new("test"),
+            &jcode_serverless::auth_proxy::TenantGrantSigner::new(
+                jcode_serverless::SecretString::new("test"),
+            ),
+            "test",
+            60,
         )
         .unwrap()
     }
@@ -849,6 +882,48 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn swarm_upgrade_waits_for_final_report_without_replaying_worker() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = tenant(dir.path(), "alpha");
+        let old = Hub::default().room(&ctx, "upgrade")?;
+        let worker = "gateway-swarm:::draining";
+        {
+            let mut state = old.state.lock().unwrap();
+            state.active.insert(worker.into(), CancellationToken::new());
+            state.saved.members.insert(
+                worker.into(),
+                AgentInfo {
+                    session_id: worker.into(),
+                    status: Some("running".into()),
+                    ..Default::default()
+                },
+            );
+            old.save(&state)?;
+        }
+        let next = Hub::default();
+        let mut pending = Box::pin(next.acquire_room(&ctx, "upgrade"));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert!(next.acquire_room(&ctx, "../invalid").await.is_err());
+        let _other = next.acquire_room(&ctx, "unrelated").await?;
+        old.finish(worker, "completed", "final report".into())?;
+        drop(old);
+        let resumed = tokio::time::timeout(Duration::from_secs(2), pending).await??;
+        let queue = SoftInterruptQueue::default();
+        resumed.attach(&resumed.root, queue.clone())?;
+        resumed.attach(&resumed.root, queue.clone())?;
+        assert_eq!(
+            resumed.state.lock().unwrap().saved.members[worker]
+                .status
+                .as_deref(),
+            Some("completed")
+        );
+        let notices = queue.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].content.contains("final report"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn swarm_real_registry_runs_and_stops_child() -> Result<()> {
         let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new()?;
         let dir = tempfile::tempdir()?;
@@ -858,7 +933,8 @@ mod tests {
         let provider: Arc<dyn Provider> = Arc::new(Mock);
         let registry = serverless_registry(provider.clone()).await;
         let queue = SoftInterruptQueue::default();
-        hub.attach(&ctx, "real", &registry, &provider, queue.clone())
+        let _endpoint = hub
+            .attach(&ctx, "real", &registry, &provider, queue.clone())
             .await?;
         let (client, _peer) = tokio::io::duplex(8192);
         let (reader, writer) = tokio::io::split(client);
@@ -932,6 +1008,13 @@ mod tests {
             m.content == "Agent block-worker stopped.\n\nFinal response:\nNo report captured."
         }));
         remote_exec::unregister_session_worker(root).await;
+        drop(_endpoint);
+        drop(room);
+        // Keeping the old registry must not pin an idle room.
+        let next = Hub::default();
+        let _resumed =
+            tokio::time::timeout(Duration::from_secs(2), next.acquire_room(&ctx, "real")).await??;
+        drop(registry);
         Ok(())
     }
 }
