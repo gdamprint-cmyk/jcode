@@ -29,6 +29,7 @@ impl App {
         app.queued_messages.clear();
         app.queued_images.clear();
         app.queued_commands.clear();
+        app.queued_command_attachments.clear();
         app.hidden_queued_system_messages.clear();
         app.status_notice = None;
         // Historical replay must never show today's on-disk todo state.
@@ -402,6 +403,7 @@ impl App {
                     &model,
                     self.session.provider_key.as_deref(),
                     self.session.route_api_method.as_deref(),
+                    self.session.allow_account_failover,
                 ) {
                     Err(e) => {
                         self.push_display_message(DisplayMessage {
@@ -414,6 +416,8 @@ impl App {
                         });
                     }
                     Ok(restore) => {
+                        self.session.allow_account_failover =
+                            self.provider.automatic_account_failover();
                         if let Some(healed) = restore.healed_route {
                             self.session.provider_key = healed.provider_key;
                             self.session.route_api_method = healed.route_api_method;

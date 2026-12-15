@@ -16,12 +16,17 @@ pub(crate) async fn stream_response(
         initial_status_detail,
         tx,
         None,
+        None,
     )
     .await
 }
 
 /// The tenant variant shares the complete native HTTP parser but does not read
 /// saved credentials, account quota state, or persist model/usage caches.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit tenant and turn-local media binding"
+)]
 pub(crate) async fn stream_response_explicit(
     client: Client,
     credentials: Arc<RwLock<CodexCredentials>>,
@@ -30,7 +35,76 @@ pub(crate) async fn stream_response_explicit(
     initial_status_detail: String,
     tx: mpsc::Sender<Result<StreamEvent>>,
     tenant_endpoint: Option<&str>,
+    video: Option<&video::Turn>,
 ) -> Result<(), OpenAIStreamFailure> {
+    let mut current = std::borrow::Cow::Borrowed(request);
+    let mut detail = initial_status_detail;
+    let mut exchange = video
+        .filter(|v| !v.preview)
+        .map(|_| video::Exchange::default());
+    if let Some(turn) = video.filter(|v| v.preview) {
+        emit_status_detail(&tx, video::PREVIEW).await;
+        let Some(rendered) = while_consumer_open(&tx, turn.render_preview(current.to_mut())).await
+        else {
+            return Ok(());
+        };
+        rendered?;
+        detail = video::PREVIEW.to_owned();
+    }
+    loop {
+        let mut round = Round {
+            tenant_endpoint,
+            video: exchange.as_mut(),
+            rejected_clock: false,
+        };
+        stream_one(
+            client.clone(),
+            Arc::clone(&credentials),
+            account_label.clone(),
+            &current,
+            detail,
+            tx.clone(),
+            &mut round,
+        )
+        .await?;
+        if round.rejected_clock {
+            current = std::borrow::Cow::Owned(persistent_reasoning::without_clock(&current));
+            detail = "Persistent unavailable: OpenAI rejected clock. Retrying at Max.".into();
+            continue;
+        }
+        let (Some(turn), Some(state)) = (video, exchange.as_mut()) else {
+            break;
+        };
+        if state.pending.is_none() || tx.is_closed() {
+            break;
+        }
+        emit_status_detail(&tx, "Reading video on the submitting client").await;
+        let Some(result) = while_consumer_open(&tx, state.append(turn, current.to_mut())).await
+        else {
+            break;
+        };
+        result?;
+        detail = "Continuing OpenAI video analysis".into();
+    }
+    Ok(())
+}
+
+struct Round<'a> {
+    tenant_endpoint: Option<&'a str>,
+    video: Option<&'a mut video::Exchange>,
+    rejected_clock: bool,
+}
+
+async fn stream_one(
+    client: Client,
+    credentials: Arc<RwLock<CodexCredentials>>,
+    account_label: Option<String>,
+    request: &Value,
+    initial_status_detail: String,
+    tx: mpsc::Sender<Result<StreamEvent>>,
+    round: &mut Round<'_>,
+) -> Result<(), OpenAIStreamFailure> {
+    let tenant_endpoint = round.tenant_endpoint;
     let tenant = tenant_endpoint.is_some();
     use jcode_message_types::ConnectionPhase;
     let requested_tier = request
@@ -78,6 +152,11 @@ pub(crate) async fn stream_response_explicit(
     }
     let mut usage_recorder = (!tenant).then(|| OAuthUsageRecorder::capture(&creds, request));
     let is_chatgpt_mode = !creds.refresh_token.is_empty() || creds.id_token.is_some();
+    if is_chatgpt_mode && round.video.is_some() {
+        return Err(OpenAIStreamFailure::Other(anyhow::anyhow!(
+            "OpenAI account mode changed during a video read. Retry the request."
+        )));
+    }
     let catalog_scope = if tenant {
         String::new()
     } else {
@@ -170,6 +249,14 @@ pub(crate) async fn stream_response_explicit(
         else {
             return Ok(());
         };
+        // A stop can be in a sibling detail field that quota formatting or
+        // request-shape recovery would discard. Never turn it into a retry.
+        if let Some(stop) = jcode_provider_core::recovery::turn_stop(&body) {
+            return Err(OpenAIStreamFailure::Other(anyhow::anyhow!(
+                "{} OpenAI API error {status}: {body}",
+                stop.marker()
+            )));
+        }
         let retry_after =
             retry_after.or_else(|| jcode_provider_core::retry_after::retry_after_body(&body));
         log_openai_stream_lifecycle(
@@ -202,32 +289,15 @@ pub(crate) async fn stream_response_explicit(
         // Some gateways reject the clock that the model requires for persistent
         // reasoning. Only retry a pre-stream validation failure, never a live turn.
         if status == StatusCode::BAD_REQUEST
-            && request
-                .pointer("/reasoning/experimental/persistent")
-                .is_some()
+            && persistent_reasoning::enabled(request)
             && serde_json::from_str::<Value>(&body).is_ok_and(|error| {
                 error["detail"] == "Unsupported tool type: clock"
                     || error["error"]["message"] == "Unsupported tool type: clock"
             })
         {
-            let mut fallback = request.clone();
-            if let Some(tools) = fallback["tools"].as_array_mut() {
-                tools.retain(|tool| tool["type"] != "clock");
-            }
-            // Replacing reasoning also makes this retry strictly one-shot.
-            fallback["reasoning"] = reasoning_payload("max");
-            let notice = "Persistent unavailable: OpenAI rejected clock. Retrying at Max.";
-            jcode_base::logging::warn(notice);
-            return Box::pin(stream_response_explicit(
-                client,
-                credentials,
-                account_label,
-                &fallback,
-                notice.into(),
-                tx,
-                tenant_endpoint,
-            ))
-            .await;
+            // Removing both forms of Persistent makes this strictly one-shot.
+            round.rejected_clock = true;
+            return Ok(());
         }
 
         if !tenant
@@ -289,13 +359,28 @@ pub(crate) async fn stream_response_explicit(
 
         // For rate limits, format structured payloads into a readable message.
         let msg = if status == StatusCode::TOO_MANY_REQUESTS {
-            format_rate_limit_error(&body, retry_after.map(|hint| hint.remaining()))
+            let detail = format_rate_limit_error(&body, retry_after.map(|hint| hint.remaining()));
+            // Formatting a structured response can discard the only evidence
+            // of plan exhaustion (the error code, not the human message).
+            if jcode_provider_core::is_definitive_usage_exhaustion(&body)
+                && !jcode_provider_core::is_definitive_usage_exhaustion(&detail)
+            {
+                format!("Usage exhausted: {detail}")
+            } else {
+                detail
+            }
         } else {
             format!("OpenAI API error {}: {}", status, body)
         };
-        return Err(OpenAIStreamFailure::Other(
-            jcode_provider_core::retry_after::error_with_retry_after(msg, retry_after),
-        ));
+        let error = jcode_provider_core::retry_after::error_with_retry_after(msg, retry_after);
+        if tenant
+            && is_chatgpt_mode
+            && matches!(status.as_u16(), 400 | 404 | 422)
+            && crate::tenant::is_chatgpt_plan_model_rejection(&body)
+        {
+            return Err(OpenAIStreamFailure::TenantPlanRejected(error));
+        }
+        return Err(OpenAIStreamFailure::Other(error));
     }
 
     emit_connection_phase(&tx, ConnectionPhase::WaitingForResponse).await;
@@ -311,7 +396,11 @@ pub(crate) async fn stream_response_explicit(
     }
 
     // Stream the response
-    let mut stream = OpenAIResponsesStream::new(response.bytes_stream());
+    let mut stream = OpenAIResponsesStream::new(response.bytes_stream())
+        .with_persistent_reasoning(persistent_reasoning::enabled(request));
+    if round.video.is_some() {
+        stream.capture_output();
+    }
     let mut saw_message_end = false;
     let mut progress = StreamProgress::new();
 
@@ -374,6 +463,13 @@ pub(crate) async fn stream_response_explicit(
                     saw_message_end = true;
                 }
                 if let StreamEvent::Error { message, .. } = &event {
+                    // An error frame ends the response. Do not wait for EOF
+                    // or turn a terminal failure into a second timeout error.
+                    if jcode_provider_core::recovery::turn_stop(message).is_some() {
+                        return Err(OpenAIStreamFailure::Other(anyhow::Error::msg(
+                            message.clone(),
+                        )));
+                    }
                     if !tenant
                         && let Some(model_name) = request.get("model").and_then(|m| m.as_str())
                     {
@@ -408,9 +504,18 @@ pub(crate) async fn stream_response_explicit(
                             message
                         )));
                     }
+                    drop(tx.send(Ok(event)).await);
+                    return Ok(());
                 }
                 if let Some(recorder) = &mut usage_recorder {
                     recorder.observe(&event).await;
+                }
+                if let Some(exchange) = round.video.as_deref_mut() {
+                    exchange.observe(&mut event);
+                    if saw_message_end && exchange.needs_read(stream.take_completed_output()) {
+                        // Internal continuation, not the end of the agent's turn.
+                        break;
+                    }
                 }
                 if tx.send(Ok(event)).await.is_err() {
                     // Receiver dropped, stop streaming
@@ -442,7 +547,7 @@ pub(crate) async fn stream_response_explicit(
                         if tenant {
                             "<tenant upstream error omitted>".to_owned()
                         } else {
-                            e.to_string()
+                            format!("{e:#}")
                         },
                     ),
                     (
@@ -457,10 +562,9 @@ pub(crate) async fn stream_response_explicit(
                     "https_stream_error",
                     fields,
                 );
-                return Err(OpenAIStreamFailure::Other(anyhow::anyhow!(
-                    "Stream error: {}",
-                    e
-                )));
+                // The SSE parser already attaches "Stream error". Keep its typed
+                // cause for transport classification, retries and tenant redaction.
+                return Err(OpenAIStreamFailure::Other(e));
             }
         }
     }

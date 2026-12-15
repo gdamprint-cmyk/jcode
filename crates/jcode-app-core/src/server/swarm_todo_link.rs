@@ -91,7 +91,18 @@ fn is_lane_task(task_id: &str) -> bool {
 /// Completed and cancelled todos are skipped; a lane with nothing open is
 /// skipped and never blocks.
 pub(crate) fn plan_items_from_todos(todos: &[TodoItem]) -> Vec<PlanItem> {
-    let open: Vec<&TodoItem> = todos.iter().filter(|todo| is_open(todo)).collect();
+    // Index the full plan once. Even when the first member completed, it
+    // still supplies its lane's prerequisites. Keep first-match semantics.
+    let mut first_in_lane = std::collections::HashMap::new();
+    let mut by_id = std::collections::HashMap::new();
+    let mut open = Vec::new();
+    for todo in todos {
+        first_in_lane.entry(lane_id(todo)).or_insert(todo);
+        by_id.entry(todo.id.as_str()).or_insert(todo);
+        if is_open(todo) {
+            open.push(todo);
+        }
+    }
     let mut items = Vec::new();
     let mut previous_stage: Vec<String> = Vec::new();
     for stage in crate::todo::stages::stage_layout(&open) {
@@ -100,18 +111,13 @@ pub(crate) fn plan_items_from_todos(todos: &[TodoItem]) -> Vec<PlanItem> {
             let lane_todos: Vec<&TodoItem> = lane.items.iter().map(|&i| open[i]).collect();
             let first = lane_todos[0];
             let id = lane_id(first);
-            // Use all members, including completed ones: completing the first
-            // item must not lose the lane's prerequisite configuration.
-            let prerequisites = todos
-                .iter()
-                .find(|todo| lane_id(todo) == id)
-                .and_then(|todo| todo.lane_after.as_ref());
+            let prerequisites = first_in_lane[&id].lane_after.as_ref();
             let blocked_by = match prerequisites {
                 None => previous_stage.clone(),
                 Some(dependencies) => {
                     let mut blockers = Vec::new();
                     for dependency in dependencies {
-                        let source = todos.iter().find(|todo| &todo.id == dependency);
+                        let source = by_id.get(dependency.as_str()).copied();
                         if source.is_some_and(|todo| todo.status == "completed") {
                             continue;
                         }
@@ -285,7 +291,7 @@ pub(crate) fn assignment_brief(
         return details_for(&mut todos, task_id, content);
     }
     let lane = crate::todo::stages::lane_todos_for_worker(&todos, task_id);
-    if lane.is_empty() {
+    if !lane.iter().any(is_open) {
         return None;
     }
     Some(lane_brief(&lane))
@@ -321,13 +327,18 @@ pub(crate) fn seed_spawn_lane(
     task_id: &str,
 ) -> anyhow::Result<String> {
     anyhow::ensure!(is_lane_task(task_id), "Invalid todo lane id: {task_id}");
-    let mut todos = crate::todo::load_todos(coordinator_session)?;
-    let lane = crate::todo::stages::lane_todos_for_worker(&todos, task_id);
-    anyhow::ensure!(!lane.is_empty(), "Todo lane {task_id} has no open tasks");
-    apply_assignment(&mut todos, task_id, "", worker_session);
-    crate::todo::save_todos(coordinator_session, &todos)?;
-    let seeded = crate::todo::link_worker_lane(coordinator_session, worker_session, task_id)?;
+    let write = crate::todo::TodoWrite::lock(coordinator_session)?;
+    let mut todos = write.load()?;
+    anyhow::ensure!(
+        todos.iter().any(|t| is_open(t) && lane_id(t) == task_id),
+        "Todo lane {task_id} has no open tasks"
+    );
+    // Publish the assignment only after the worker has a usable plan. On
+    // failure the original worker (if any) must remain the lane's owner.
+    let seeded = write.link_worker(worker_session, task_id)?;
     anyhow::ensure!(!seeded.is_empty(), "Todo lane {task_id} has no open tasks");
+    apply_assignment(&mut todos, task_id, "", worker_session);
+    write.save_lane(&todos, task_id)?;
     Ok(lane_brief(&seeded))
 }
 
@@ -347,16 +358,25 @@ fn details_for(todos: &mut [TodoItem], task_id: &str, content: &str) -> Option<S
         .map(str::to_string)
 }
 
-fn update_todos(session_id: &str, update: impl FnOnce(&mut Vec<TodoItem>) -> bool) {
-    let Ok(mut todos) = crate::todo::load_todos(session_id) else {
-        return;
-    };
-    if todos.is_empty() || !update(&mut todos) {
-        return;
-    }
-    if let Err(error) = crate::todo::save_todos(session_id, &todos) {
+fn update_todos(
+    session_id: &str,
+    link: Option<(&str, &str)>,
+    update: impl FnOnce(&mut Vec<TodoItem>) -> bool,
+) {
+    let result = (|| -> anyhow::Result<()> {
+        let write = crate::todo::TodoWrite::lock(session_id)?;
+        let mut todos = write.load()?;
+        if let Some((worker, lane)) = link {
+            write.link_worker(worker, lane)?;
+        }
+        if !todos.is_empty() && update(&mut todos) {
+            write.save(&todos)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
         crate::logging::warn(&format!(
-            "swarm todo link: failed to save todos for {session_id}: {error}"
+            "swarm todo link: failed to update todos for {session_id}: {error}"
         ));
     }
 }
@@ -369,17 +389,10 @@ pub(crate) fn link_assignment(
     content: &str,
     worker_session: &str,
 ) {
-    update_todos(coordinator_session, |todos| {
+    let link = is_lane_task(task_id).then_some((worker_session, task_id));
+    update_todos(coordinator_session, link, |todos| {
         apply_assignment(todos, task_id, content, worker_session)
     });
-    if is_lane_task(task_id)
-        && let Err(error) =
-            crate::todo::link_worker_lane(coordinator_session, worker_session, task_id)
-    {
-        crate::logging::warn(&format!(
-            "swarm todo link: failed to seed {worker_session} with {task_id}: {error}"
-        ));
-    }
 }
 
 /// Pure whole-plan reconcile: complete todos whose plan item is done and
@@ -412,7 +425,7 @@ pub(crate) fn sync_plan(coordinator_session: &str, items: &[PlanItem]) {
     if items.is_empty() {
         return;
     }
-    update_todos(coordinator_session, |todos| apply_plan(todos, items));
+    update_todos(coordinator_session, None, |todos| apply_plan(todos, items));
 }
 
 /// Re-derive a lane plan from the coordinator's todos, keeping the status and

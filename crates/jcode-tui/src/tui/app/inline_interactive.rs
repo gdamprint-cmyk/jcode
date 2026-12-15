@@ -485,18 +485,6 @@ fn model_picker_provider_hint_from_model_spec(model_spec: &str) -> Option<(&str,
     }
 }
 
-fn model_picker_route_provider_matches_key(
-    route_provider_key: Option<&str>,
-    route_provider_label: &str,
-    desired_provider: &str,
-) -> bool {
-    jcode_provider_core::model_route_provider_matches_key(
-        route_provider_key,
-        route_provider_label,
-        desired_provider,
-    )
-}
-
 /// Whether an effort-qualified picker entry matches the persisted reasoning
 /// effort for its route's provider family. Entries without an effort always
 /// match. When no effort is persisted for the family, every variant matches
@@ -547,7 +535,7 @@ fn model_picker_route_is_default(
         return default_model == selection.model_spec;
     }
     let provider_matches = |provider: &str| {
-        model_picker_route_provider_matches_key(
+        jcode_provider_core::model_route_provider_matches_key(
             selection.provider_key.as_deref(),
             &route.provider,
             provider,
@@ -1439,7 +1427,11 @@ impl App {
                 selection.provider_key.as_deref(),
                 effort,
                 config_anthropic_effort.as_deref(),
-                config_openai_effort.as_deref(),
+                config_openai_effort.as_deref().or_else(|| {
+                    jcode_provider_core::reasoning::preferred_openai_effort(
+                        &jcode_provider_core::reasoning::openai_model_efforts(name, None),
+                    )
+                }),
             )
         };
 
@@ -3832,8 +3824,7 @@ impl App {
                             // fallback picks know which credential path the
                             // active route uses (remote sessions have no other
                             // route bookkeeping).
-                            self.session.route_api_method =
-                                Some(route_selection.api_method.clone());
+                            self.session.pin_route(route_selection.api_method.clone());
                             self.pending_route_selection = Some(route_selection);
                             self.pending_model_switch = Some(spec);
                             // In remote mode `self.provider` is a local
@@ -3861,8 +3852,7 @@ impl App {
                                         self.session.provider_key.as_deref(),
                                     );
                                     self.session.model = Some(active_model.clone());
-                                    self.session.route_api_method =
-                                        Some(route_selection.api_method.clone());
+                                    self.session.pin_route(route_selection.api_method.clone());
                                     let _ = self.session.save();
                                     crate::logging::event_info(
                                         "model_picker_select_applied",

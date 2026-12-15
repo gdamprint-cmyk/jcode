@@ -6,6 +6,9 @@ use jcode_serverless::gateway::{
 use jcode_serverless::{SecretString, TenantId};
 use std::sync::Arc;
 
+#[path = "serverless_client/worker_live_tests.rs"]
+mod worker_live_tests;
+
 #[test]
 fn claude_bootstrap_refresh_selects_expired_and_near_expiry_accounts() {
     let now = 1_000_000;
@@ -79,6 +82,41 @@ fn reexec_runtime_mode_is_explicit_even_when_local() {
     }
     for runtime in [Some("serverless"), Some("runtime.jcode.sh")] {
         assert_eq!(runtime_arg_for(runtime), "--serverless");
+    }
+}
+
+#[test]
+fn terminal_receipt_outranks_legacy_quota_and_credential_rewrites() {
+    use jcode_provider_core::recovery::{TurnStop, turn_stop};
+    for stop in [
+        TurnStop::Unknown,
+        TurnStop::CommittedWork,
+        TurnStop::RetryBudget,
+        TurnStop::Cancelled,
+    ] {
+        for body in [
+            format!(
+                "turn execution or persistence failed: Anthropic BYOK error (429 Too Many Requests): {}",
+                stop.marker()
+            ),
+            serde_json::json!({"code":"serverless_hours_exhausted", "reason":stop.marker()})
+                .to_string(),
+        ] {
+            let error = turn_outcome(reqwest::StatusCode::BAD_GATEWAY, body)
+                .err()
+                .unwrap();
+            let message = error.to_string();
+            assert_eq!(turn_stop(&message), Some(stop));
+            assert!(
+                message.starts_with("turn failed (502 Bad Gateway)"),
+                "{message}"
+            );
+            assert!(!is_missing_vault_account(&error));
+            assert!(
+                !jcode_provider_core::classify_failover_error_message(&message).should_failover()
+            );
+            assert!(crate::network_retry::classify_network_interruption(error.as_ref()).is_none());
+        }
     }
 }
 
@@ -355,7 +393,9 @@ fn live_relay_mirrors_gateway_card_only_to_bound_session() {
     };
     todo::save_goals(remote, std::slice::from_ref(&goal)).unwrap();
     let event = serverless_todos::snapshot(remote, &mut last).unwrap();
-    assert!(serverless_todos::apply("../bad", last.as_deref().unwrap()).is_err());
+    assert!(
+        serverless_todos::apply("../bad", last.as_deref().unwrap(), &Default::default()).is_err()
+    );
     assert!(serverless_todos::snapshot(remote, &mut last).is_none());
     let mut p = LiveTurnProgress::default();
     p.events
@@ -371,6 +411,23 @@ fn live_relay_mirrors_gateway_card_only_to_bound_session() {
         .push(serverless_todos::snapshot(remote, &mut last).unwrap());
     assert!(relay.advance(&p, "session-a").is_empty());
     assert!(todo::load_todos("session-a").unwrap().is_empty());
+}
+
+#[test]
+fn silent_video_preview_is_shown_once_without_changing_the_answer() {
+    let mut relay = LiveRelay::default();
+    let mut p = jcode_serverless::gateway::LiveTurnProgress {
+        silent_video_preview: true,
+        ..Default::default()
+    };
+    assert!(matches!(&relay.advance(&p, "test")[..],
+        [crate::message::StreamEvent::StatusDetail { detail }] if detail.contains("without audio")));
+    p.seq += 1;
+    assert!(relay.advance(&p, "test").is_empty());
+    assert!(relay.progress(Progress::Handoff, "test").is_empty());
+    assert!(relay.advance(&p, "test").is_empty());
+    assert!(!relay.shown_any);
+    assert_eq!(relay.final_rest("answer".into()), "answer");
 }
 
 #[test]

@@ -997,6 +997,7 @@ fn handle_server_event_inner(
                 if !auto_poked {
                     app.clear_visible_turn_started();
                     if app.queued_messages.is_empty() {
+                        app.maybe_offer_experience_feedback();
                         app.maybe_notify_turn_complete(turn_duration_secs);
                     }
                 }
@@ -1030,21 +1031,26 @@ fn handle_server_event_inner(
                 app.set_status_notice("Agent model update failed");
                 return false;
             }
+            let hosted_stop = crate::network_retry::hosted_turn_stop(&message);
             // Exhaustion can be reported again while the route switch is staged
             // or awaiting acknowledgement. It belongs to the failed route, not
             // a new turn: do not print it again or replace the held payload.
-            if (app.pending_provider_failover.is_some()
-                || app.automatic_failover_stopped
-                || app.pending_automatic_failover_route.is_some()
-                || app.pending_automatic_failover_request_id.is_some()
-                || (app.pending_route_selection.is_some() && app.pending_fallback_resend.is_some()))
+            if hosted_stop.is_none()
+                && (app.pending_provider_failover.is_some()
+                    || app.automatic_failover_stopped
+                    || app.pending_automatic_failover_route.is_some()
+                    || app.pending_automatic_failover_request_id.is_some()
+                    || (app.pending_route_selection.is_some()
+                        && app.pending_fallback_resend.is_some()))
                 && (crate::provider::parse_failover_prompt_message(&message).is_some()
                     || jcode_provider_core::classify_failover_error_message(&message)
                         .should_failover())
             {
                 return false;
             }
-            app.refresh_openai_usage_after_quota_error(&message);
+            if hosted_stop.is_none() {
+                app.refresh_openai_usage_after_quota_error(&message);
+            }
             // The server rejects a Message request with this error while its
             // previous turn is still running. This typically happens when a
             // reload/reconnect raced the turn-end dispatch: the history
@@ -1098,26 +1104,14 @@ fn handle_server_event_inner(
                 crate::auth::refresh_state::error_is_permanent_rejection(&message);
             let is_definitive_exhaustion =
                 jcode_provider_core::is_definitive_usage_exhaustion(&message);
-            // Ownership is session-scoped, not provider-scoped. A reload can
-            // reconnect to a new generation while the old one still owns it.
-            let uncertain = message.contains("hosted turn outcome unknown:")
-                || [
-                    "session already has an active turn",
-                    "session already owned or unavailable",
-                    "invalid or unavailable handoff",
-                ]
-                .iter()
-                .any(|reason| message.contains(&format!("turn failed (409 Conflict): {reason}")));
-            let cancelled = message.contains("turn failed (409 Conflict): turn execution or persistence failed: turn explicitly cancelled");
             // The serverless client already attempted a vault refresh once.
             let missing_login = message
                 .contains("selected account is missing from the cloud vault")
                 || message.contains("No AI provider account is signed in on this machine");
-            let rejected = (!is_failover_prompt && !uncertain)
+            let rejected = (!is_failover_prompt && hosted_stop.is_none())
                 .then(|| hosted_route_rejection(&message))
                 .flatten();
-            let reset_duration = if uncertain
-                || cancelled
+            let reset_duration = if hosted_stop.is_some()
                 || missing_login
                 || is_failover_prompt
                 || is_permanent_refresh_rejection
@@ -1165,6 +1159,14 @@ fn handle_server_event_inner(
                 remote.reset_call_output_tokens_seen();
                 return false;
             }
+            // A retry keeps its payload, not ownership of this finished request.
+            // Otherwise a server wake (id 0) can start but its terminal event
+            // gets rejected as unrelated, leaving the last tool running forever.
+            app.current_message_id = None;
+            app.processing_started = None;
+            app.remote_resume_activity = None;
+            app.batch_progress = None;
+            app.streaming_tool_calls.clear();
             // Snapshot the failed turn's payload before the cleanup below (and
             // the retry-budget bookkeeping) clears it, so a fallback offer
             // armed at a terminal no-retry point can resend it after the user
@@ -1206,16 +1208,8 @@ fn handle_server_event_inner(
             }
             remote.clear_pending();
             remote.reset_call_output_tokens_seen();
-            if uncertain || cancelled || missing_login {
-                app.restore_terminal_remote_retry_input();
-                app.clear_pending_remote_retry();
-                crate::tui::app::commands::disable_auto_poke(app);
-                app.overnight_auto_poke = None;
-                if uncertain {
-                    app.push_display_message(DisplayMessage::system(
-                        "The hosted turn may still be running. Check the session before resending. Nothing was retried automatically.".to_string(),
-                    ));
-                }
+            if hosted_stop.is_some() || missing_login {
+                app.stop_hosted_resend(hosted_stop, &message);
                 return false;
             }
             // Account quota exhaustion (e.g. OpenAI `usage_limit_reached`):
@@ -1818,6 +1812,7 @@ fn handle_server_event_inner(
                     app.queued_messages.clear();
                     app.queued_images.clear();
                     app.queued_commands.clear();
+                    app.queued_command_attachments.clear();
                     app.interleave_message = None;
                     app.interleave_images.clear();
                     app.clear_pending_soft_interrupt_tracking();
@@ -2700,6 +2695,9 @@ fn handle_server_event_inner(
         ServerEvent::AccountUsage {
             anthropic, openai, ..
         } => {
+            if app.is_remote && !app.is_replay {
+                crate::tui::ui::header::startup_limits::remember(&anthropic, &openai);
+            }
             crate::usage::set_remote_account_usage(anthropic, openai);
             crate::tui::ui::prepare::invalidate_header_prep_cache();
             true

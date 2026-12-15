@@ -1079,6 +1079,14 @@ impl OpenRouterProvider {
         self.model_reasoning_config().and_then(|config| config.0)
     }
 
+    fn configured_compat_effort() -> &'static str {
+        jcode_base::config::config()
+            .provider
+            .openai_reasoning_effort
+            .as_deref()
+            .unwrap_or("low")
+    }
+
     fn configured_effort_for_model(&self) -> Option<String> {
         self.model_reasoning_config()
             .and_then(|config| config.1.clone())
@@ -1086,10 +1094,7 @@ impl OpenRouterProvider {
                 if self.builtin_azure {
                     jcode_base::auth::azure::load_reasoning_effort()
                 } else {
-                    jcode_base::config::config()
-                        .provider
-                        .openai_reasoning_effort
-                        .clone()
+                    Some(Self::configured_compat_effort().into())
                 }
             })
             .and_then(|effort| self.normalize_reasoning_effort_for_self(&effort))

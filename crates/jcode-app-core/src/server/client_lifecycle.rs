@@ -92,6 +92,7 @@ mod transport_events;
 use transport_events::event_for_transport;
 
 struct ProcessingMessage {
+    inline_html: bool,
     jarvis_voice: bool,
     id: u64,
     content: String,
@@ -101,15 +102,6 @@ struct ProcessingMessage {
     /// Retry on the next pool account after a usage limit (API clients).
     server_failover: bool,
 }
-
-// A client request ID is not a turn identity: clients can reuse it after cancel.
-type ProcessingCompletion = (
-    u64,
-    Result<()>,
-    Option<String>,
-    tokio::task::Id,
-    Option<crate::agent::TurnPublicationPin>,
-);
 
 struct ProcessingState<'a> {
     client_is_processing: &'a mut bool,
@@ -1154,6 +1146,7 @@ pub(super) async fn handle_client(
                 );
                 start_processing_message(
                     ProcessingMessage {
+                        inline_html: crate::tool::inline_html::advertised(connection_client_name.as_deref()),
                         jarvis_voice,
                         id,
                         content,
@@ -1278,6 +1271,7 @@ pub(super) async fn handle_client(
                     let accepted_content = content.clone();
                     start_processing_message(
                         ProcessingMessage {
+                            inline_html: crate::tool::inline_html::advertised(connection_client_name.as_deref()),
                             jarvis_voice,
                             id,
                             content,
@@ -2632,6 +2626,7 @@ pub(super) async fn handle_client(
                             }
                             start_processing_message(
                                 ProcessingMessage {
+                                    inline_html: crate::tool::inline_html::advertised(connection_client_name.as_deref()),
                                     jarvis_voice: false,
                                     id, content, images: Vec::new(), system_reminder: None,
                                     active_skill: None, server_failover: true,
@@ -3740,10 +3735,10 @@ mod model_catalog_retry_tests {
 #[path = "client_processing.rs"]
 mod client_processing;
 use client_processing::{
-    append_context_message, cancel_processing_message, cancel_soft_interrupts_by_id,
-    clear_soft_interrupts, move_tool_to_background, queue_soft_interrupt,
-    reconcile_processing_completions, record_processing_completion, start_processing_message,
-    try_available_models_snapshot,
+    ProcessingCompletion, append_context_message, cancel_processing_message,
+    cancel_soft_interrupts_by_id, clear_soft_interrupts, move_tool_to_background,
+    queue_soft_interrupt, reconcile_processing_completions, record_processing_completion,
+    start_processing_message, try_available_models_snapshot,
 };
 
 /// Process a message and stream events (mpsc channel - per-client)

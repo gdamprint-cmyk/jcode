@@ -1,5 +1,6 @@
 use super::*;
 use futures::Stream;
+use jcode_provider_core::attempt_tracker::while_consumer_open;
 use jcode_provider_openrouter::stream::OpenRouterStream;
 use std::pin::Pin;
 
@@ -105,6 +106,9 @@ pub(super) async fn run_stream_with_retries(
         std::time::Duration::from_secs(config.provider.retry_backoff_cap_secs.max(1));
 
     for attempt in 0..max_retries {
+        if tx.is_closed() {
+            return;
+        }
         if attempt > 0 {
             // A server hint is authoritative and already bounded by
             // MAX_RETRY_HONORED; only the fallback backoff is capped. The
@@ -174,7 +178,12 @@ pub(super) async fn run_stream_with_retries(
                 return;
             }
             Err(e) => {
-                let saw_output = attempt_guard.finish().await;
+                let Some(saw_output) = attempt_guard
+                    .finish_checked(&tx, Some(&format!("{e:#}")))
+                    .await
+                else {
+                    return;
+                };
                 // Full anyhow chain ({:#}) so a `.context(...)`-wrapped transport
                 // cause (e.g. TLS BadRecordMac) is visible to the classifier.
                 if retryable_stream_failure(&e) && attempt + 1 < max_retries {
@@ -278,12 +287,16 @@ async fn stream_response(
     req = apply_opencode_session_header(req, &api_base, conversation_id);
     req = apply_grok_cli_turn_headers(req, &auth, &model, conversation_id);
 
-    let response = jcode_provider_core::transport::send_with_initial_response_timeout(
+    let send = jcode_provider_core::transport::send_with_initial_response_timeout(
         req.json(request),
         stream_idle_timeout,
-    )
-    .await
-    .with_context(|| {
+    );
+    // Auth above can persist rotated credentials. Cancel the network wait,
+    // not the credential commit, if the request owner goes away.
+    let Some(response) = while_consumer_open(&tx, send).await else {
+        return Ok(());
+    };
+    let response = response.with_context(|| {
         let hint = if azure_responses {
             "Hint: check the Azure deployment and that the endpoint supports /openai/v1/responses."
         } else {
@@ -376,10 +389,18 @@ async fn stream_response(
 
     let mut saw_message_end = false;
     loop {
-        let event = match tokio::time::timeout(stream_idle_timeout, stream.next()).await {
+        let Some(next) = while_consumer_open(
+            &tx,
+            tokio::time::timeout(stream_idle_timeout, stream.next()),
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        let event = match next {
             Ok(Some(Ok(event))) => event,
             Ok(Some(Err(e))) => anyhow::bail!(
-                "OpenAI-compatible stream error\n  endpoint: {}\n  model: {}\n  auth: {}\n  error: {}",
+                "OpenAI-compatible stream error\n  endpoint: {}\n  model: {}\n  auth: {}\n  error: {:#}",
                 url,
                 model,
                 auth.label(),
@@ -413,7 +434,8 @@ async fn stream_response(
                 saw_message_end = true;
             }
         }
-        if tx.send(Ok(event)).await.is_err() {
+        let failed = matches!(event, StreamEvent::Error { .. });
+        if tx.send(Ok(event)).await.is_err() || failed {
             return Ok(());
         }
         if saw_message_end {
@@ -455,12 +477,16 @@ impl std::error::Error for AzureResponseFailure {
 }
 
 fn retryable_stream_failure(error: &anyhow::Error) -> bool {
+    let lower = format!("{error:#}").to_ascii_lowercase();
+    if jcode_provider_core::recovery::turn_stop_lowercase(&lower).is_some() {
+        return false;
+    }
     if let Some(failure) = error.downcast_ref::<AzureResponseFailure>() {
         return failure.retryable;
     }
     // Preserve the existing classifier and full transport context for every
     // non-Azure failure, including HTTP errors and reqwest body errors.
-    is_retryable_error(&format!("{error:#}").to_lowercase())
+    is_retryable_error(&lower)
 }
 
 fn azure_response_failure(message: &str, retry_after_secs: Option<u64>) -> anyhow::Error {

@@ -13,6 +13,7 @@ pub mod models;
 pub mod openai_schema;
 pub mod pricing;
 pub mod reasoning;
+pub mod recovery;
 pub mod request_compression;
 pub mod retry_after;
 pub mod selection;
@@ -22,7 +23,7 @@ pub mod ws_deflate;
 
 pub use account_routing::{
     VAULT_ROUTING_MANIFEST_VERSION, VaultAccountRoute, VaultRoutingManifest, account_routing_rank,
-    order_account_candidates, rotate_account_candidates,
+    oauth_account_label, order_account_candidates, rotate_account_candidates,
 };
 
 pub use jcode_usage_types::{ModelUsage, compare_model_usage};
@@ -268,6 +269,11 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Whether this specific model and transport understand native video input.
+    fn supports_video_input(&self) -> bool {
+        false
+    }
+
     /// Whether this provider path natively supports deferred tool definitions
     /// (`ToolDefinition::defer_loading`) loaded by `ContentBlock::ToolReference`
     /// without invalidating the prompt cache. Providers that return false must
@@ -292,8 +298,17 @@ pub trait Provider: Send + Sync {
         self.set_model(&selection.routed_model_spec())
     }
 
-    /// Allow consented account rotation for an automatically selected source route.
+    /// Tenant policies are independent. Retrying on the same account is not consent to rotate.
     fn set_automatic_account_failover(&self, _enabled: bool) {}
+    /// Selection intent, independent of the account's current availability.
+    fn automatic_account_failover(&self) -> bool {
+        false
+    }
+    /// Change relay policy only if this model and credential are still active.
+    fn set_account_failover_for(&self, _model: &str, _method: &str, _enabled: bool) -> bool {
+        false
+    }
+    fn set_retry_recoverable_rate_limits(&self, _enabled: bool) {}
 
     /// List available models for this provider.
     fn available_models(&self) -> Vec<&'static str> {
@@ -1163,19 +1178,6 @@ pub enum ModelRouteApiMethod {
     Other(String),
 }
 
-/// Account-qualified OAuth method, preserving the case-sensitive saved label.
-pub fn oauth_account_label(method: &str) -> Option<&str> {
-    let (base, label) = method.trim().split_once('@')?;
-    if !matches!(base, "claude-oauth" | "openai-oauth")
-        || label.is_empty()
-        || label.contains([':', '@'])
-        || label.chars().any(char::is_control)
-    {
-        return None;
-    }
-    Some(label)
-}
-
 impl ModelRouteApiMethod {
     /// The route-vocabulary api_method for a canonical dual-auth route.
     pub fn from_auth_route(route: crate::auth_mode::AuthRoute) -> Self {
@@ -1514,14 +1516,12 @@ impl ResolvedCredential {
     }
 }
 
-#[path = "route_pricing.rs"]
 mod route_pricing;
 pub use route_pricing::{
     RouteBillingKind, RouteCheapnessEstimate, RouteCostConfidence, RouteCostSource,
 };
 
 #[cfg(test)]
-#[path = "saved_account_route_tests.rs"]
 mod saved_account_route_tests;
 
 #[cfg(test)]

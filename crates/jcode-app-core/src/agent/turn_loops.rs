@@ -10,8 +10,19 @@ mod provider_prewarm;
 mod turn_loop_policy;
 
 impl Agent {
-    /// Run turns until no more tool calls.
+    #[cfg(test)]
     pub(super) async fn run_turn(&mut self, print_output: bool) -> Result<String> {
+        self.run_turn_observed(&self.claim_server_turn()?, print_output, None)
+            .await
+    }
+
+    /// Run turns until no more tool calls, with an optional live capture sink.
+    pub(super) async fn run_turn_observed(
+        &mut self,
+        lease: &TurnLease,
+        print_output: bool,
+        status: Option<&crate::server::CaptureStatus>,
+    ) -> Result<String> {
         // A new turn starts with no research lookup observed, so the
         // research-first gate is rearmed for this turn. A lookup in turn N does
         // not carry into turn N+1.
@@ -32,6 +43,9 @@ impl Agent {
             self.graceful_shutdown.clone(),
         );
         let mut final_text = String::new();
+        let mut receipts = super::streaming::ToolReceipts::default();
+        let mut executed_native_tool = false;
+        let mut preview_shown = false;
         let trace = trace_enabled();
         let mut context_limit_retries = 0u32;
         let mut incomplete_continuations = 0u32;
@@ -113,6 +127,8 @@ impl Agent {
             if self.provider.owns_agent_loop() && messages.is_empty() {
                 break;
             }
+            let messages =
+                crate::message::video::request_snapshot(messages, self.provider.as_ref())?;
             let messages: std::sync::Arc<[Message]> = messages.into();
             // Non-blocking memory: uses pending result from last turn, spawns check for next turn
             let memory_pending = if self.provider.owns_agent_loop() {
@@ -183,6 +199,9 @@ impl Agent {
                 tools.len()
             ));
             let api_start = Instant::now();
+            if let Some(status) = status {
+                status.request();
+            }
 
             // Publish status for TUI to show during Task execution
             Bus::global().publish(BusEvent::SubagentStatus(SubagentStatus {
@@ -200,22 +219,26 @@ impl Agent {
             self.provider.set_session_id(&self.session.id);
             self.provider
                 .set_soft_interrupt_queue(self.soft_interrupt_queue());
-            let completion = self
-                .provider
-                .complete_split(
+            let completion = tokio::select! {
+                biased;
+                _ = self.graceful_shutdown.notified() => break 'turn_loop,
+                result = self.provider.complete_split(
                     send_messages,
                     &tools,
                     &split_prompt.static_part,
                     &split_prompt.dynamic_part,
                     self.provider_session_id.as_deref(),
-                )
-                .await;
+                ) => result,
+            };
             self.sync_bound_account_route();
             let mut stream = match completion {
                 Ok(stream) => stream,
                 Err(e) if self.provider.owns_agent_loop() => {
                     self.checkpoint_relay_error(&crate::util::format_error_chain(&e));
                     return Err(e);
+                }
+                Err(e) if self.provider.handles_tools_internally() => {
+                    return Err(e.context(crate::network_retry::INFERENCE_NO_REPLAY));
                 }
                 Err(e) => {
                     let err_chain = crate::util::format_error_chain(&e);
@@ -236,9 +259,6 @@ impl Agent {
             drop(memory_pending);
             drop(messages);
             drop(split_prompt);
-
-            // Successful API call - reset retry counter
-            context_limit_retries = 0;
 
             logging::info(&format!(
                 "API stream opened in {:.2}s",
@@ -276,7 +296,6 @@ impl Agent {
                 crate::provider::stores_reasoning_content_for_context(&provider_name);
             let mut reasoning_content = String::new();
             let mut reasoning_signature = String::new();
-            let mut openai_reasoning_items: Vec<ContentBlock> = Vec::new();
             // Provider-executed tool items (e.g. native web search), stored
             // verbatim at their position in the response for exact replay.
             let mut provider_native_items =
@@ -351,6 +370,11 @@ impl Agent {
                     }
                 };
 
+                receipts.observe(&event, saw_message_end)?;
+                if let Some(status) = status {
+                    status.observe(&event);
+                }
+                executed_native_tool |= crate::network_retry::stream_event_commits_work(&event);
                 let input_tool_id = match &event {
                     StreamEvent::ToolInputDeltaFor { id, .. }
                     | StreamEvent::ToolUseEndFor { id } => Some(id.clone()),
@@ -406,11 +430,18 @@ impl Agent {
                         }
                     }
                     StreamEvent::ToolUseStart { id, name } => {
-                        if streaming_tools.contains_key(&id)
-                            || tool_calls.iter().any(|tool: &ToolCall| tool.id == id)
+                        if streaming_tools
+                            .get(&id)
+                            .is_some_and(|(tc, _)| tc.name == name)
                         {
                             continue;
                         }
+                        anyhow::ensure!(
+                            !streaming_tools.contains_key(&id)
+                                && !tool_calls.iter().any(|tool: &ToolCall| tool.id == id),
+                            "{}: duplicate tool ID",
+                            crate::network_retry::INFERENCE_NO_REPLAY
+                        );
                         if trace {
                             eprintln!("\n[trace] tool_use_start name={} id={}", name, id);
                         }
@@ -513,6 +544,11 @@ impl Agent {
                             );
                         }
                         sdk_tool_results.insert(tool_use_id, (content, is_error));
+                        self.checkpoint_receipts(
+                            &mut text_content,
+                            &mut tool_calls,
+                            &mut sdk_tool_results,
+                        )?;
                     }
                     StreamEvent::GeneratedImage {
                         id,
@@ -617,6 +653,11 @@ impl Agent {
                         content,
                         client_ids,
                     } => {
+                        if print_output
+                            && let Some(summary) = crate::todo::auto_poke_display_summary(&content)
+                        {
+                            eprintln!("{summary}");
+                        }
                         let _ = self.record_relayed_soft_interrupt(content, client_ids);
                     }
                     StreamEvent::ConnectionPhase { phase } => {
@@ -625,6 +666,13 @@ impl Agent {
                         }
                     }
                     StreamEvent::StatusDetail { detail } => {
+                        if print_output
+                            && !preview_shown
+                            && detail == crate::message::video::PREVIEW
+                        {
+                            eprintln!("{detail}");
+                            preview_shown = true;
+                        }
                         if trace {
                             eprintln!("[trace] status_detail={}", detail);
                         }
@@ -670,7 +718,6 @@ impl Agent {
                         generated_image_contexts.clear();
                         reasoning_content.clear();
                         reasoning_signature.clear();
-                        openai_reasoning_items.clear();
                         provider_native_items.clear();
                         openai_native_compaction = None;
                         saw_message_end = false;
@@ -703,8 +750,7 @@ impl Agent {
                         if reason.is_some() {
                             stop_reason = reason;
                         }
-                        // Don't break yet - wait for SessionId which comes after MessageEnd
-                        // (but stream close will also end the loop for providers without SessionId)
+                        // A provider may still send accounting and tool receipts.
                     }
                     StreamEvent::SessionId(sid) => {
                         if trace {
@@ -712,10 +758,6 @@ impl Agent {
                         }
                         self.provider_session_id = Some(sid.clone());
                         self.session.provider_session_id = Some(sid);
-                        // We've received session_id, can exit the loop now
-                        if saw_message_end {
-                            break;
-                        }
                     }
                     StreamEvent::UpstreamProvider { provider } => {
                         // Log upstream provider for local trace output
@@ -731,12 +773,13 @@ impl Agent {
                         status,
                     } => {
                         if store_reasoning_content {
-                            openai_reasoning_items.push(ContentBlock::OpenAIReasoning {
+                            provider_native_items.push_openai_reasoning(
+                                text_content.len(),
                                 id,
                                 summary,
                                 encrypted_content,
                                 status,
-                            });
+                            );
                         }
                     }
                     StreamEvent::Compaction {
@@ -786,6 +829,7 @@ impl Agent {
                             tool_name.clone(),
                             ToolCall::normalize_input_to_object(input),
                             ctx,
+                            self.soft_interrupt_queue(),
                         )
                         .await;
                         if tool_result.is_err() {
@@ -800,6 +844,7 @@ impl Agent {
                             let _ = sender.send(native_result).await;
                         }
                     }
+                    // prepare_stream_item normalizes both error representations.
                     StreamEvent::Error {
                         message,
                         retry_after_secs,
@@ -1003,9 +1048,6 @@ impl Agent {
                 Some(&reasoning_signature),
                 store_reasoning_content,
             );
-            if store_reasoning_content {
-                content_blocks.extend(openai_reasoning_items.iter().cloned());
-            }
             for tc in &tool_calls {
                 content_blocks.push(tc.to_tool_use_block());
             }
@@ -1038,19 +1080,12 @@ impl Agent {
                 let _ = self.apply_openai_native_compaction(encrypted_content, compacted_count)?;
             }
 
-            if self.provider.owns_agent_loop() {
+            if self.provider.owns_agent_loop()
+                || (tool_calls.is_empty() && self.provider.handles_tools_internally())
+            {
                 final_text = text_content;
                 break;
             }
-
-            // If stop_reason indicates truncation (e.g. max_tokens), discard tool calls
-            // with null/empty inputs since they were likely truncated mid-generation.
-            // This prevents executing broken tool calls and instead requests a continuation.
-            self.filter_truncated_tool_calls(
-                stop_reason.as_deref(),
-                &mut tool_calls,
-                assistant_message_id.as_ref(),
-            );
 
             if tool_calls.is_empty() && !generated_image_contexts.is_empty() {
                 for blocks in generated_image_contexts.drain(..) {
@@ -1126,26 +1161,6 @@ impl Agent {
                 tool_calls.len()
             ));
 
-            // If provider handles tools internally (like Claude Code CLI), only run native tools locally
-            if self.provider.handles_tools_internally() {
-                tool_calls.retain(|tc| JCODE_NATIVE_TOOLS.contains(&tc.name.as_str()));
-                if tool_calls.is_empty() {
-                    if !generated_image_contexts.is_empty() {
-                        for blocks in generated_image_contexts.drain(..) {
-                            self.add_message(Role::User, blocks);
-                        }
-                        self.session.save()?;
-                        logging::info(
-                            "Continuing turn so model can inspect generated image visual context",
-                        );
-                        continue;
-                    }
-                    logging::info("Provider handles tools internally - task complete");
-                    break;
-                }
-                logging::info("Provider handles tools internally - executing native tools locally");
-            }
-
             turn_tool_calls += tool_calls.len();
             let used_batch = tool_calls.iter().any(|tc| tc.name == "batch");
             sequential_single_tool_rounds = Self::update_sequential_tool_rounds(
@@ -1166,7 +1181,25 @@ impl Agent {
             let mut malformed_calls: Vec<MalformedToolCallInfo> = Vec::new();
             let mut executed_valid_call = false;
             let mut tool_results_dirty = false;
-            for tc in tool_calls {
+            for (index, tc) in tool_calls.into_iter().enumerate() {
+                if self.is_graceful_shutdown() {
+                    self.checkpoint_stopped_tools()?;
+                    break 'turn_loop;
+                }
+                if index > 0
+                    && super::turn_streaming_mpsc::has_user_prompt(&self.soft_interrupt_queue)
+                {
+                    self.add_message(
+                        Role::User,
+                        vec![ContentBlock::ToolResult {
+                            tool_use_id: tc.id,
+                            content: "[Skipped: user interrupted]".into(),
+                            is_error: Some(true),
+                        }],
+                    );
+                    tool_results_dirty = true;
+                    continue;
+                }
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| self.session.id.clone());
@@ -1206,63 +1239,6 @@ impl Agent {
                 // bound in handle_malformed_tool_round below.
                 executed_valid_call = true;
                 self.validate_tool_allowed(&tc.name)?;
-
-                let is_native_tool = JCODE_NATIVE_TOOLS.contains(&tc.name.as_str());
-
-                // Check if SDK already executed this tool
-                if let Some((sdk_content, sdk_is_error)) = sdk_tool_results.remove(&tc.id) {
-                    // For native tools, ignore SDK errors and execute locally
-                    if is_native_tool && sdk_is_error {
-                        if trace {
-                            eprintln!(
-                                "[trace] sdk_error_for_native_tool name={} id={}, executing locally",
-                                tc.name, tc.id
-                            );
-                        }
-                        // Fall through to local execution below
-                    } else {
-                        if trace {
-                            eprintln!(
-                                "[trace] using_sdk_result name={} id={} is_error={}",
-                                tc.name, tc.id, sdk_is_error
-                            );
-                        }
-                        if print_output {
-                            print!("\n  → ");
-                            let preview = if sdk_content.len() > 200 {
-                                format!("{}...", crate::util::truncate_str(&sdk_content, 200))
-                            } else {
-                                sdk_content.clone()
-                            };
-                            println!("{}", preview.lines().next().unwrap_or("(done via SDK)"));
-                        }
-
-                        Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
-                            session_id: self.session.id.clone(),
-                            message_id: message_id.clone(),
-                            tool_call_id: tc.id.clone(),
-                            tool_name: tc.name.clone(),
-                            status: if sdk_is_error {
-                                ToolStatus::Error
-                            } else {
-                                ToolStatus::Completed
-                            },
-                            intent: tc.intent.clone(),
-                            title: None,
-                        }));
-
-                        self.add_message(
-                            Role::User,
-                            vec![ContentBlock::ToolResult {
-                                tool_use_id: tc.id,
-                                content: sdk_content,
-                                is_error: if sdk_is_error { Some(true) } else { None },
-                            }],
-                        );
-                        tool_results_dirty = true;
-                        continue;
-                    }
-                }
 
                 // SDK didn't execute this tool, run it locally
                 if print_output {
@@ -1308,6 +1284,7 @@ impl Agent {
                     tc.name.clone(),
                     tc.input.clone(),
                     ctx,
+                    self.soft_interrupt_queue(),
                 )
                 .await;
                 crate::telemetry::record_tool_call();
@@ -1355,7 +1332,7 @@ impl Agent {
                         );
                         tool_results_dirty = true;
                     }
-                    Err(e) => {
+                    Err(mut e) => {
                         crate::telemetry::record_tool_failure();
                         Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                             session_id: self.session.id.clone(),
@@ -1367,7 +1344,7 @@ impl Agent {
                             title: None,
                         }));
 
-                        let error_msg = format!("Error: {}", e);
+                        let (error_msg, blocks) = tool_error_result(&tc.id, &mut e);
                         if trace {
                             eprintln!(
                                 "[trace] tool_exec_error name={} id={} {}",
@@ -1379,13 +1356,13 @@ impl Agent {
                         }
                         self.add_message_with_duration(
                             Role::User,
-                            vec![ContentBlock::ToolResult {
-                                tool_use_id: tc.id,
-                                content: error_msg,
-                                is_error: Some(true),
-                            }],
+                            blocks,
                             Some(tool_elapsed.as_millis() as u64),
                         );
+                        if e.is::<crate::tool::remote_exec::UnknownToolOutcome>() {
+                            self.checkpoint_stopped_tools()?;
+                            return Err(e);
+                        }
                         tool_results_dirty = true;
                     }
                 }
@@ -1418,7 +1395,15 @@ impl Agent {
             }
 
             // Check for soft interrupts (e.g. Telegram messages) and inject them for the next turn
+            self.maybe_queue_swarm_nudge(&lease.swarm_nudge, &tools);
             let injected = self.inject_soft_interrupts();
+            if print_output {
+                for item in &injected {
+                    if let Some(summary) = crate::todo::auto_poke_display_summary(&item.content) {
+                        eprintln!("{summary}");
+                    }
+                }
+            }
             if !injected.is_empty() {
                 let total_chars: usize = injected.iter().map(|item| item.content.len()).sum();
                 logging::info(&format!(

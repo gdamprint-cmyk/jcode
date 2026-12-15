@@ -269,7 +269,8 @@ fn task_metadata(
         "tool_name": task.tool_name,
         "status": status_label(&task.status),
         "is_terminal": is_terminal(&task.status),
-        "is_success": is_success(&task.status, task.exit_code),
+        "outcome_unknown": task.outcome_unknown(),
+        "is_success": if task.outcome_unknown() { None } else { is_success(&task.status, task.exit_code) },
         "exit_code": task.exit_code,
         "error": task.error,
         "session_id": task.session_id,
@@ -378,23 +379,41 @@ fn output_preview(output: &str, tail: Option<usize>) -> (String, bool) {
 
 const USER_INPUT_WAIT_NOTE: &str = "Wait ended early because the user sent a message. The task is still running in the background. Respond to the user first, then wait again if still needed.";
 
+/// A background command's admission was acknowledged, not its side effect.
+/// Direct inspection remains available even after an agent wait stops.
+fn require_receipt(ctx: &ToolContext, task: &background::TaskStatusFile) -> Result<()> {
+    if ctx.execution_mode == super::ToolExecutionMode::AgentTurn
+        && task.session_id == ctx.session_id
+        && task.outcome_unknown()
+    {
+        return Err(super::remote_exec::UnknownToolOutcome::new(format!(
+            "Background task {} did not return a receipt. The command may have completed. Check the workspace and logs. Do not rerun it automatically.",
+            task.task_id
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 async fn user_input_wait_output(
     manager: &background::BackgroundTaskManager,
     task_id: &str,
-) -> ToolOutput {
+    ctx: &ToolContext,
+) -> Result<ToolOutput> {
     let task = manager.status(task_id).await;
     let mut output = format!("{USER_INPUT_WAIT_NOTE}\n\n");
     if let Some(task) = &task {
+        require_receipt(ctx, task)?;
         output.push_str(&format_task_details(task));
     }
-    ToolOutput::new(output)
+    Ok(ToolOutput::new(output)
         .with_title(format!("bg wait {}", task_id))
         .with_metadata(json!({
             "task_id": task_id,
             "wait_reason": "user_message",
             "timed_out": false,
             "status": task.as_ref().map(|task| status_label(&task.status)),
-        }))
+        })))
 }
 
 fn wait_reason_label(reason: background::BackgroundTaskWaitReason) -> &'static str {
@@ -641,13 +660,20 @@ impl BgTool {
                         task.task_id,
                         crate::util::truncate_str(&display_name, 28),
                         task.tool_name,
-                        status_label(&task.status),
+                        if task.outcome_unknown() {
+                            "unknown"
+                        } else {
+                            status_label(&task.status)
+                        },
                         duration,
                         crate::util::truncate_str(&progress, 28),
                         &task.session_id[..8.min(task.session_id.len())]
                     ));
                 }
 
+                if tasks.iter().any(|task| task.outcome_unknown()) {
+                    output.push_str("\nUnknown: no receipt. Check the workspace and logs before taking further action. Do not rerun these tasks.\n");
+                }
                 Ok(ToolOutput::new(output).with_title("bg list").with_metadata(json!({
                     "tasks": tasks.iter().map(|task| task_metadata(manager, task)).collect::<Vec<_>>(),
                     "count": tasks.len(),
@@ -663,6 +689,7 @@ impl BgTool {
                         .status(&task_id)
                         .await
                         .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
+                    require_receipt(&ctx, &task)?;
                     if !output.is_empty() {
                         output.push_str("\n---\n");
                     }
@@ -710,6 +737,7 @@ impl BgTool {
                 let rendered = if let Some(ref info) = status
                     && info.status != crate::bus::BackgroundTaskStatus::Running
                 {
+                    require_receipt(&ctx, info)?;
                     let mut header = format!(
                         "[task {} · status: {}",
                         task_id,
@@ -869,6 +897,7 @@ impl BgTool {
                         output.push_str("\n\n");
                     }
                     for task in &tasks {
+                        require_receipt(&ctx, task)?;
                         output.push_str(&format!(
                             "- {} · {} · {}\n",
                             task.task_id,
@@ -924,13 +953,14 @@ impl BgTool {
                     ) => result,
                     _ = user_input, if blocking => {
                         drop(wait_guard);
-                        return Ok(user_input_wait_output(manager, &task_id).await);
+                        return user_input_wait_output(manager, &task_id, &ctx).await;
                     }
                 };
                 drop(wait_guard);
                 match wait_result {
                     Some(wait_result) => {
                         let task = wait_result.task;
+                        require_receipt(&ctx, &task)?;
                         let reason = wait_result.reason;
                         let reason_str = wait_reason_label(reason);
                         let mut output = match reason {

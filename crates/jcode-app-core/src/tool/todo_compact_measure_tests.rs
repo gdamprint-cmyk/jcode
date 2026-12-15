@@ -41,6 +41,7 @@ fn board() -> Vec<TodoItem> {
 fn finished_cards_leave_the_model_facing_board() {
     let todos = board();
     let plan = TodoPlan {
+        future_work: Vec::new(),
         title: None,
         user_intention: Some("ship the thing".to_string()),
         understands_user_intent: Some(IntentUnderstanding::Clear),

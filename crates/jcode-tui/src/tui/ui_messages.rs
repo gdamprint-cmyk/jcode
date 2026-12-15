@@ -34,7 +34,7 @@ use super::*;
 mod cache_support;
 use crate::message::{
     ParsedBackgroundTaskNotification, ParsedBackgroundTaskProgressNotification,
-    parse_background_task_notification_markdown,
+    hosted_swarm_wait_outcome, parse_background_task_notification_markdown,
     parse_background_task_progress_notification_markdown, strip_ansi_escape_sequences,
 };
 use cache_support::{centered_wrap_width, left_pad_lines_for_centered_mode};
@@ -428,8 +428,16 @@ pub(super) fn needs_message_separator(msg: &DisplayMessage) -> bool {
 }
 
 pub(crate) fn is_routine_swarm_await_result(msg: &DisplayMessage) -> bool {
-    if !matches!(msg.effective_role(), "system" | "background_task" | "swarm") {
+    let role = msg.effective_role();
+    if !matches!(role, "system" | "background_task" | "swarm") {
         return false;
+    }
+    // Hosted workers report their own outcomes separately. A satisfied wait
+    // only acknowledges the watch, not the success of the underlying work.
+    if role == "background_task"
+        && let Some(outcome) = hosted_swarm_wait_outcome(&msg.content)
+    {
+        return outcome == "satisfied";
     }
     let summary = if msg
         .content
@@ -1306,6 +1314,12 @@ fn render_todos_message_with_cap(
             .all(|todo| !crate::todo::is_incomplete_todo(todo))
     {
         lines = render_finished_todo_summary(&todos, base_indent, inner_width, None);
+        todo_summary::push_future_directions(
+            &mut lines,
+            &plan.future_work,
+            base_indent,
+            inner_width,
+        );
         if centered {
             left_pad_lines_for_centered_mode(&mut lines, width);
         }
@@ -2818,17 +2832,15 @@ pub(crate) fn render_background_task_message(
     if is_swarm_await_started(msg) {
         return Vec::new();
     }
+    if let Some(outcome) = hosted_swarm_wait_outcome(&msg.content) {
+        return render_compact_swarm_await(outcome, width);
+    }
     if msg
         .content
         .trim_start()
         .starts_with("🐝 **Swarm await finished**")
     {
-        return render_compact_swarm_await(
-            "🐝 Swarm await",
-            &compact_swarm_await_summary(&msg.content),
-            width,
-        )
-        .unwrap_or_default();
+        return render_compact_swarm_await(&compact_swarm_await_summary(&msg.content), width);
     }
     if let Some(progress) = parse_background_task_progress_notification_markdown(&msg.content) {
         if progress.tool_name == "selfdev-build" {
@@ -3939,7 +3951,11 @@ fn swarm_notification_token_count(content: &str) -> usize {
 
 fn style_swarm_await_token(token: &str) -> Style {
     let trimmed = token.trim();
-    if trimmed == "timed out" || trimmed.ends_with(" timed out") || trimmed.ends_with(" blocked") {
+    if trimmed == "timed out"
+        || trimmed.ends_with(" timed out")
+        || trimmed.ends_with(" blocked")
+        || trimmed.starts_with("interrupted by gateway restart")
+    {
         Style::default().fg(todo_warning_color())
     } else if trimmed.ends_with(" failed") || trimmed.ends_with(" cancelled") {
         Style::default().fg(todo_failure_color())
@@ -3960,16 +3976,9 @@ fn style_swarm_await_token(token: &str) -> Style {
     }
 }
 
-fn render_compact_swarm_await(
-    title: &str,
-    content: &str,
-    width: u16,
-) -> Option<Vec<Line<'static>>> {
-    if title != "🐝 Swarm await" {
-        return None;
-    }
+fn render_compact_swarm_await(content: &str, width: u16) -> Vec<Line<'static>> {
     if width == 0 {
-        return Some(Vec::new());
+        return Vec::new();
     }
     // Older persisted notifications may contain only a checkmark and a count.
     let content = content.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -4003,7 +4012,7 @@ fn render_compact_swarm_await(
     if markdown::center_code_blocks() {
         left_pad_lines_for_centered_mode(&mut lines, width);
     }
-    Some(lines)
+    lines
 }
 
 fn render_compact_plan_graph(title: &str, content: &str, width: u16) -> Option<Vec<Line<'static>>> {
@@ -4084,8 +4093,8 @@ pub(crate) fn render_swarm_message(
     {
         return lines;
     }
-    if let Some(lines) = render_compact_swarm_await(title, &msg.content, width) {
-        return lines;
+    if title == "🐝 Swarm await" {
+        return render_compact_swarm_await(&msg.content, width);
     }
     if let Some(lines) = render_compact_plan_graph(title, &msg.content, width) {
         return lines;

@@ -248,12 +248,7 @@ impl App {
         let mcp_manager = Arc::new(RwLock::new(McpManager::with_config(
             crate::mcp::McpConfig::default(),
         )));
-        if session.model.is_none() {
-            session.model = Some(provider.model());
-        }
-        if session.provider_key.is_none() {
-            session.provider_key = crate::session::derive_session_provider_key(provider.name());
-        }
+        session.initialize_provider(provider.as_ref());
         let display = config().display.clone();
         let features = config().features.clone();
         let autoreview_enabled = session
@@ -332,6 +327,7 @@ impl App {
             queued_messages: Vec::new(),
             queued_images: Vec::new(),
             queued_commands: Vec::new(),
+            queued_command_attachments: Vec::new(),
             hidden_queued_system_messages: Vec::new(),
             upstream_provider: None,
             connection_type: None,
@@ -464,6 +460,7 @@ impl App {
             remote_session_facts_provisional: false,
             remote_startup_phase: None,
             remote_startup_phase_started: None,
+            experience: Default::default(),
             pending_startup_transcript: None,
             pending_history_base: None,
             startup_display_snapshot: None,
@@ -579,6 +576,7 @@ impl App {
             remote_todos_cache: Default::default(),
             remote_todos_requested_at: None,
             remote_todos_pushed: false,
+            live_todo_worker_session: None,
             todo_card_rendered_hash: 0,
             todo_completion_report: Default::default(),
             pinned_todos_payload: None,
@@ -759,8 +757,7 @@ impl App {
         let mcp_manager = Arc::new(RwLock::new(McpManager::new()));
         let mut session = Session::create(None, None);
         session.mark_active();
-        session.model = Some(provider.model());
-        session.provider_key = crate::session::derive_session_provider_key(provider.name());
+        session.initialize_provider(provider.as_ref());
         session.ensure_initial_session_context_message();
         let display = config().display.clone();
         let features = config().features.clone();
@@ -871,6 +868,7 @@ impl App {
             queued_messages: Vec::new(),
             queued_images: Vec::new(),
             queued_commands: Vec::new(),
+            queued_command_attachments: Vec::new(),
             hidden_queued_system_messages: Vec::new(),
             upstream_provider: None,
             connection_type: None,
@@ -1003,6 +1001,7 @@ impl App {
             remote_session_facts_provisional: false,
             remote_startup_phase: None,
             remote_startup_phase_started: None,
+            experience: Default::default(),
             pending_startup_transcript: None,
             pending_history_base: None,
             startup_display_snapshot: None,
@@ -1118,6 +1117,7 @@ impl App {
             remote_todos_cache: Default::default(),
             remote_todos_requested_at: None,
             remote_todos_pushed: false,
+            live_todo_worker_session: None,
             todo_card_rendered_hash: 0,
             todo_completion_report: Default::default(),
             pinned_todos_payload: None,
@@ -1450,11 +1450,6 @@ impl App {
                 false
             }
         }
-    }
-
-    /// Create an App instance for remote mode (connecting to server)
-    pub fn new_for_remote(resume_session: Option<String>) -> Self {
-        Self::new_for_remote_with_options(resume_session, false)
     }
 
     /// Mark that a server was just spawned - run_remote will retry initial connection
