@@ -859,7 +859,17 @@ impl OpenRouterProvider {
             {
                 return false;
             }
-            request["reasoning_effort"] = serde_json::json!(effort);
+            // HY4's direct mode is named no_think, not the OpenAI spelling.
+            // Reference: https://github.com/Tencent-Hunyuan/Hy4-flash/blob/main/README.md
+            let wire = if effort == "none"
+                && self.profile_id.as_deref() == Some("opencode-go")
+                && self.model_snapshot() == "hy4-flash"
+            {
+                "no_think"
+            } else {
+                effort
+            };
+            request["reasoning_effort"] = serde_json::json!(wire);
         } else if self.supports_deepseek_reasoning_effort() {
             let effort = match effort {
                 "minimal" => "low",
@@ -1103,6 +1113,11 @@ impl OpenRouterProvider {
     pub(crate) fn supports_any_reasoning_effort(&self) -> bool {
         self.supports_deepseek_reasoning_effort()
             || self.supports_openai_reasoning_effort()
+            // These gateways have their own effort ladder and wire branch.
+            // Keep the setter/getter consistent even for non-DeepSeek models
+            // such as hy4-flash. An opt-out still offers only the local swarm
+            // mode via available_efforts. Do not select any new default.
+            || Self::profile_speaks_openai_effort_vocabulary(self.profile_id.as_deref())
             || (!self.minimax_reasoning_disabled_by_profile()
                 && Self::profile_supports_minimax_reasoning_effort(self.profile_id.as_deref()))
             || Self::profile_supports_unified_reasoning(

@@ -57,6 +57,18 @@ impl Drop for EnvVarGuard {
     }
 }
 
+fn isolate_profile_dirs(temp: &TempDir) -> Vec<EnvVarGuard> {
+    // Platform config files and per-user profile stores have separate
+    // roots. On Windows HOME alone does not isolate a profile store.
+    vec![
+        EnvVarGuard::set("XDG_CONFIG_HOME", temp.path()),
+        EnvVarGuard::set("HOME", temp.path()),
+        EnvVarGuard::set("USERPROFILE", temp.path()),
+        EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming")),
+        EnvVarGuard::remove("JCODE_HOME"),
+    ]
+}
+
 fn test_config_dir(temp: &TempDir) -> std::path::PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -1011,9 +1023,7 @@ fn test_configured_api_base_rejects_insecure_http_remote() {
 fn autodetects_single_saved_openai_compatible_profile() {
     let _lock = ENV_LOCK.lock();
     let temp = TempDir::new().expect("create temp dir");
-    let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", temp.path());
-    let _home = EnvVarGuard::set("HOME", temp.path());
-    let _appdata = EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming"));
+    let _dirs = isolate_profile_dirs(&temp);
     let _env = isolate_openrouter_autodetect_env();
 
     let opencode = jcode_base::provider_catalog::resolve_openai_compatible_profile(
@@ -1036,9 +1046,7 @@ fn autodetects_single_saved_openai_compatible_profile() {
 fn autodetects_single_saved_local_openai_compatible_profile() {
     let _lock = ENV_LOCK.lock();
     let temp = TempDir::new().expect("create temp dir");
-    let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", temp.path());
-    let _home = EnvVarGuard::set("HOME", temp.path());
-    let _appdata = EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming"));
+    let _dirs = isolate_profile_dirs(&temp);
     let _env = isolate_openrouter_autodetect_env();
 
     let lmstudio = jcode_base::provider_catalog::resolve_openai_compatible_profile(
@@ -1069,9 +1077,7 @@ fn openrouter_transport_state_distinguishes_runtime_identities() {
     // autodetect tests do, so this test does not read whatever provider
     // profile happens to be configured on the host machine.
     let temp = TempDir::new().expect("create temp dir");
-    let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", temp.path());
-    let _home = EnvVarGuard::set("HOME", temp.path());
-    let _appdata = EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming"));
+    let _dirs = isolate_profile_dirs(&temp);
     let _env = isolate_openrouter_autodetect_env();
 
     assert_eq!(
@@ -1132,9 +1138,7 @@ fn openrouter_transport_state_distinguishes_runtime_identities() {
 fn does_not_guess_when_multiple_saved_openai_compatible_profiles_exist() {
     let _lock = ENV_LOCK.lock();
     let temp = TempDir::new().expect("create temp dir");
-    let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", temp.path());
-    let _home = EnvVarGuard::set("HOME", temp.path());
-    let _appdata = EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming"));
+    let _dirs = isolate_profile_dirs(&temp);
     let _env = isolate_openrouter_autodetect_env();
 
     let opencode = jcode_base::provider_catalog::resolve_openai_compatible_profile(
@@ -1166,9 +1170,7 @@ fn does_not_guess_when_multiple_saved_openai_compatible_profiles_exist() {
 fn autodetected_profile_seeds_default_model_and_cache_namespace() {
     let _lock = ENV_LOCK.lock();
     let temp = TempDir::new().expect("create temp dir");
-    let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", temp.path());
-    let _home = EnvVarGuard::set("HOME", temp.path());
-    let _appdata = EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming"));
+    let _dirs = isolate_profile_dirs(&temp);
     let _env = isolate_openrouter_autodetect_env();
 
     let zai = jcode_base::provider_catalog::resolve_openai_compatible_profile(
@@ -1453,6 +1455,71 @@ fn nous_and_opencode_profiles_expose_full_openai_effort_ladder() {
         ladder.contains(&"xhigh") && ladder.contains(&"max"),
         "step-3.7-flash still accepts the other rungs: {ladder:?}"
     );
+}
+
+#[test]
+fn gateway_effort_on_hy4_does_not_depend_on_a_deepseek_model_name() {
+    // The old coverage selected a DeepSeek model. That inadvertently made
+    // the capability check pass via a model-name heuristic on every profile.
+    for (profile, model) in [
+        ("opencode-go", "hy4-flash"),
+        ("nous-free", "tencent/hy4-flash"),
+    ] {
+        let provider = OpenRouterProvider {
+            profile_id: Some(profile.into()),
+            ..make_custom_compatible_provider()
+        };
+        provider.set_model(model).unwrap();
+        assert_eq!(
+            provider.reasoning_effort(),
+            None,
+            "no implicit change of main effort"
+        );
+        assert!(provider.available_efforts().contains(&"low"));
+        provider
+            .set_reasoning_effort("low")
+            .expect("advertised effort selectable");
+        assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+        let mut body = serde_json::json!({});
+        assert!(provider.apply_resolved_reasoning_effort(&mut body, "low", false));
+        assert_eq!(body["reasoning_effort"], "low");
+    }
+}
+
+#[test]
+fn gateway_model_opt_out_removes_wire_efforts() {
+    let provider = OpenRouterProvider {
+        profile_id: Some("opencode-go".into()),
+        static_reasoning_config: HashMap::from([("hy4-flash".into(), (Some(false), None))]),
+        ..make_custom_compatible_provider()
+    };
+    provider.set_model("hy4-flash").unwrap();
+    assert_eq!(provider.available_efforts(), vec!["swarm"]);
+    assert!(provider.set_reasoning_effort("low").is_err());
+    assert!(provider.set_reasoning_effort("max").is_err());
+    let mut body = serde_json::json!({});
+    assert!(!provider.apply_resolved_reasoning_effort(&mut body, "low", false));
+    assert!(body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn direct_hy4_mode_is_scoped_to_the_verified_model_and_route() {
+    for (profile, model, expected) in [
+        ("opencode-go", "hy4-flash", "no_think"),
+        ("opencode-go", "another-model", "none"),
+        ("nous-paid", "tencent/hy4-flash", "none"),
+    ] {
+        let provider = OpenRouterProvider {
+            profile_id: Some(profile.into()),
+            ..make_custom_compatible_provider()
+        };
+        provider.set_model(model).unwrap();
+        provider.set_reasoning_effort("none").unwrap();
+        assert_eq!(provider.reasoning_effort().as_deref(), Some("none"));
+        let mut body = serde_json::json!({});
+        assert!(provider.apply_resolved_reasoning_effort(&mut body, "none", false));
+        assert_eq!(body["reasoning_effort"], expected);
+    }
 }
 
 #[test]
