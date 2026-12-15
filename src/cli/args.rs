@@ -216,6 +216,10 @@ pub(crate) enum Command {
     /// Connect to a running server
     Connect,
 
+    /// Evaluate one isolated, tool-free skill example from JSON on stdin.
+    #[command(hide = true)]
+    EvolutionSample,
+
     /// Run a single message and exit
     Run {
         /// Set the reasoning effort for this run (overrides a resumed session)

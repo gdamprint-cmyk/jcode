@@ -16,6 +16,8 @@ use std::process::{Command as ProcessCommand, Stdio};
 use crate::{browser, gateway, memory, session, storage};
 
 mod ambient;
+mod evolution_sample;
+pub(super) use evolution_sample::run_evolution_sample;
 
 mod menubar;
 mod provider_setup;

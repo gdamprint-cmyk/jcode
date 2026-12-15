@@ -46,6 +46,20 @@ fn validate_serverless_context_guard(required: bool, serverless: bool) -> Result
 }
 
 pub(crate) async fn run_main(mut args: Args) -> Result<()> {
+    // Sample evaluation is deliberately isolated from session restore, SSH, the
+    // agent loop, MCP, memory, fallbacks and any recursive learning callbacks.
+    if matches!(&args.command, Some(Command::EvolutionSample)) {
+        anyhow::ensure!(
+            matches!(args.provider, ProviderChoice::OpencodeGo)
+                && args.model.as_deref() == Some("hy4-flash")
+                && args.ssh.is_none()
+                && args.resume.is_none()
+                && args.provider_profile.is_none()
+                && !args.serverless,
+            "evolution-sample requires --provider opencode-go --model hy4-flash, no overrides"
+        );
+        return commands::run_evolution_sample().await;
+    }
     #[cfg(unix)]
     if let Some(Command::ApiBridge {
         require_serverless_context,
@@ -284,6 +298,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
     }
 
     match args.command {
+        Some(Command::EvolutionSample) => unreachable!("isolated sample dispatched above"),
         Some(Command::Mcp { action }) => super::mcp::run(action).await?,
         Some(Command::Serve {
             temporary_server,
