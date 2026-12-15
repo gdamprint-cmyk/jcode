@@ -1167,27 +1167,47 @@ impl OpenRouterProvider {
         reasoning_effort_support: Option<bool>,
         profile_id: Option<&str>,
     ) -> Option<String> {
+        Self::initial_effort_from(
+            reasoning_effort_support,
+            profile_id,
+            jcode_base::config::config()
+                .provider
+                .openai_reasoning_effort
+                .as_deref(),
+        )
+    }
+
+    fn initial_effort_from(
+        reasoning_effort_support: Option<bool>,
+        profile_id: Option<&str>,
+        configured: Option<&str>,
+    ) -> Option<String> {
+        if reasoning_effort_support == Some(false) {
+            return None;
+        }
+        // Use the profile's actual vocabulary at construction too. Leave
+        // an unset gateway effort unset and preserve the operator's knob.
+        if Self::profile_speaks_openai_effort_vocabulary(profile_id) {
+            return configured.and_then(Self::normalize_openai_reasoning_effort);
+        }
+        if Self::profile_supports_openai_reasoning_effort(profile_id) {
+            // Same fallback as configured_effort_for_model on a model switch.
+            return Self::normalize_openai_reasoning_effort(configured.unwrap_or("low"));
+        }
         let supported = reasoning_effort_support.unwrap_or(
             Self::profile_supports_reasoning_effort(profile_id)
-                || Self::profile_supports_openai_reasoning_effort(profile_id)
                 || Self::profile_supports_minimax_reasoning_effort(profile_id),
         );
         if !supported {
             return None;
         }
-        jcode_base::config::config()
-            .provider
-            .openai_reasoning_effort
-            .as_deref()
-            .and_then(|effort| {
-                if Self::profile_supports_openai_reasoning_effort(profile_id) {
-                    Self::normalize_openai_reasoning_effort(effort)
-                } else if Self::profile_supports_minimax_reasoning_effort(profile_id) {
-                    Self::normalize_minimax_reasoning_effort(effort)
-                } else {
-                    Self::normalize_reasoning_effort(effort)
-                }
-            })
+        configured.and_then(|effort| {
+            if Self::profile_supports_minimax_reasoning_effort(profile_id) {
+                Self::normalize_minimax_reasoning_effort(effort)
+            } else {
+                Self::normalize_reasoning_effort(effort)
+            }
+        })
     }
 
     fn profile_rejects_image_input(profile_id: Option<&str>) -> bool {

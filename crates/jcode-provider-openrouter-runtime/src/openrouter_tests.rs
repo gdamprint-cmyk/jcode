@@ -1487,6 +1487,24 @@ fn gateway_effort_on_hy4_does_not_depend_on_a_deepseek_model_name() {
 }
 
 #[test]
+fn gateway_initial_effort_uses_configuration_without_inventing_a_default() {
+    let resolve = OpenRouterProvider::initial_effort_from;
+    for profile in ["opencode-go", "nous-free"] {
+        assert_eq!(resolve(None, Some(profile), None), None);
+        for value in ["none", "high", "xhigh"] {
+            assert_eq!(
+                resolve(None, Some(profile), Some(value)).as_deref(),
+                Some(value)
+            );
+            assert_eq!(resolve(Some(false), Some(profile), Some(value)), None);
+        }
+    }
+    assert_eq!(resolve(None, Some("zai"), None).as_deref(), Some("low"));
+    assert_eq!(resolve(Some(false), Some("zai"), None), None);
+    assert_eq!(resolve(None, Some("custom"), Some("high")), None);
+}
+
+#[test]
 fn gateway_model_opt_out_removes_wire_efforts() {
     let provider = OpenRouterProvider {
         profile_id: Some("opencode-go".into()),
@@ -2376,9 +2394,7 @@ fn named_profile_context_window_survives_provider_qualified_model() {
 fn named_openai_compatible_loads_api_key_from_env_file() {
     let _lock = ENV_LOCK.lock();
     let temp = TempDir::new().expect("create temp dir");
-    let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", temp.path());
-    let _home = EnvVarGuard::set("HOME", temp.path());
-    let _appdata = EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming"));
+    let _dirs = isolate_profile_dirs(&temp);
     let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
     let _api_key = EnvVarGuard::remove("CUSTOM_API_KEY");
     write_test_api_key(&temp, "custom.env", "CUSTOM_API_KEY", "from-env-file");
