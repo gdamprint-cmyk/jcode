@@ -118,6 +118,43 @@ fn match_the_requested_action_even_when_words_cross_domains() {
 }
 
 #[test]
+fn checking_an_open_board_for_duplicates_is_not_a_retry_or_a_code_edit() {
+    let rows = CATALOG
+        .iter()
+        .map(|(topic, lesson)| {
+            json!({
+                "topic":topic, "version":"1122334455667788", "features":lesson.anchors,
+                "expires":200
+            })
+        })
+        .collect::<Vec<_>>();
+    let data = serde_json::to_vec(&json!({
+        "schema":1,"catalog":&*CATALOG_ID,"rules":rows
+    }))
+    .unwrap();
+    for (q, allowed) in [
+        (
+            "Check the visible reservation form for double bookings",
+            "browser",
+        ),
+        (
+            "Review the open announcements board for duplicate posts",
+            "browser",
+        ),
+        ("Обнови схему данных для каталога кружка", "engineering"),
+        (
+            "Check whether that booking patch actually saved",
+            "continuity",
+        ),
+    ] {
+        assert!(
+            choose(&data, q, 100).is_none_or(|r| r.topic == allowed),
+            "{q}"
+        );
+    }
+}
+
+#[test]
 fn abstain_when_another_skill_competes_even_if_not_installed() {
     let data = serde_json::to_vec(&rules()).unwrap();
     assert!(choose(&data, "Продолжи сессию и добавь тест в скрипт", 100).is_none());
