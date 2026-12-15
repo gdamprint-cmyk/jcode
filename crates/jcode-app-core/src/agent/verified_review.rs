@@ -35,6 +35,8 @@ static CATALOG_ID: LazyLock<String> = LazyLock::new(|| {
 struct Lesson {
     advice: String,
     veto: Vec<String>,
+    #[serde(default)]
+    unless: Vec<Vec<Vec<String>>>,
     anchors: Vec<String>,
     features: BTreeMap<String, Vec<Vec<String>>>,
 }
@@ -57,9 +59,13 @@ struct Active {
 }
 
 // A plain fragment supports inflected phrases. '=' means a complete word,
-// '^' a word stem at the start of a token. In particular "стой" is not
+// '^' a word stem at the start of a token, '~' the start of a request.
+// In particular "стой" is not
 // a stop request in "пустой", and "report" is unrelated to a code repo.
 fn matches_word(text: &str, words: &[&str], pattern: &str) -> bool {
+    if let Some(prefix) = pattern.strip_prefix('~') {
+        return text.trim_start().starts_with(prefix);
+    }
     if let Some(word) = pattern.strip_prefix('=') {
         return words.contains(&word);
     }
@@ -89,6 +95,10 @@ fn choose(data: &[u8], request: &str, now: i64) -> Option<Rule> {
     let mut context = None;
     for (topic, lesson) in CATALOG.iter() {
         if !lesson.veto.iter().any(contains)
+            && !lesson
+                .unless
+                .iter()
+                .any(|groups| groups.iter().all(|group| group.iter().any(contains)))
             && lesson.anchors.iter().any(|key| {
                 lesson
                     .features

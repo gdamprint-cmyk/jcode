@@ -36,7 +36,7 @@ fn short_compiled_lesson_with_veto_and_exact_catalog_only() {
                 .iter()
                 .all(|key| lesson.features.contains_key(key))
         );
-        for groups in lesson.features.values() {
+        for groups in lesson.features.values().chain(&lesson.unless) {
             assert!(!groups.is_empty());
             for group in groups {
                 assert!(!group.is_empty() && group.iter().all(|word| !word.trim().is_empty()));
@@ -61,6 +61,60 @@ fn word_boundaries_distinguish_a_cancellation_from_an_adjective() {
     assert!(!matches_word("report", &["report"], "=repo"));
     assert!(matches_word("repo!", &["repo"], "=repo"));
     assert!(!matches_word("полей", &["полей"], "=поле"));
+    assert!(matches_word("  сделай заказ", &[], "~сделай "));
+    assert!(!matches_word("что значит сделай заказ", &[], "~сделай "));
+    assert!(!matches_word("происходит", &["происходит"], "^исход"));
+    assert!(matches_word("исходниках", &["исходниках"], "^исход"));
+}
+
+#[test]
+fn match_the_requested_action_even_when_words_cross_domains() {
+    let rules: Vec<_> = CATALOG
+        .iter()
+        .map(|(topic, lesson)| {
+            json!({
+                "topic": topic, "version":"1234567890abcdef", "features":lesson.anchors,
+                "expires":200
+            })
+        })
+        .collect();
+    let data = serde_json::to_vec(&json!({
+        "schema": 1, "catalog": &*CATALOG_ID, "rules": rules
+    }))
+    .unwrap();
+    for request in [
+        "Напиши короткое объяснение, что обычно происходит на этапе выбора доставки.",
+        "Продолжи сессию и исправь скрипт",
+        "Объясни что такое корзина на сайте",
+        "Напиши письмо о выборе доставки",
+        "Проверь инвентарь у себя в цехе",
+        "Проверь версию приложения на втором компьютере",
+        "Исправь ошибку в тексте письма о приложении",
+        "Check the latest version of the app on my desktop",
+        "Не трогай вкладку, я сам открою корзину",
+    ] {
+        assert!(choose(&data, request, 100).is_none(), "{request}");
+    }
+    for (request, topic) in [
+        (
+            "Найди причину падения приложения при открытии заказов",
+            "engineering",
+        ),
+        ("Продолжи нашу сессию", "continuity"),
+        ("Открой корзину на сайте", "browser"),
+        (
+            "Проверь цикл опроса реле, кажется он дважды включает свет.",
+            "engineering",
+        ),
+        ("Добавь проверку пустого поля в форме заказа", "engineering"),
+    ] {
+        let picked = choose(&data, request, 100);
+        assert_eq!(
+            picked.as_ref().map(|r| r.topic.as_str()),
+            Some(topic),
+            "{request}"
+        );
+    }
 }
 
 #[test]
