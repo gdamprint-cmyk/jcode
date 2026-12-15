@@ -347,7 +347,7 @@ pub fn write_goal_page(
     goal: &Goal,
     display: GoalDisplayMode,
 ) -> Result<crate::side_panel::SidePanelSnapshot> {
-    let page_id = goal_page_id(&goal.id);
+    let page_id = scoped_goal_page_id(goal);
     let page_title = format!("Goal: {}", goal.title);
     let focus = match display {
         GoalDisplayMode::None => false,
@@ -362,12 +362,26 @@ pub fn write_goal_page(
         &render_goal_detail(goal),
         focus,
     )?;
-    attach_goal_to_session(session_id, goal, working_dir)?;
+    // Refreshing content must not implicitly switch the session to a page
+    // that happens to be open in the background.
+    if display != GoalDisplayMode::UpdateOnly {
+        attach_goal_to_session(session_id, goal, working_dir)?;
+    }
     Ok(snapshot)
 }
 
 pub fn goal_page_id(id: &str) -> String {
     format!("goal.{}", jcode_task_types::sanitize_goal_id(id))
+}
+
+pub fn scoped_goal_page_id(goal: &Goal) -> String {
+    match goal.scope {
+        GoalScope::Project => goal_page_id(&goal.id),
+        GoalScope::Global => format!(
+            "goal.global.{}",
+            jcode_task_types::sanitize_goal_id(&goal.id)
+        ),
+    }
 }
 
 pub fn header_badge(
