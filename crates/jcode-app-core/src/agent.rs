@@ -24,6 +24,9 @@ mod tools;
 mod turn_execution;
 mod turn_loops;
 mod turn_ownership;
+mod verified_review;
+#[cfg(test)]
+mod verified_turn_tests;
 pub(crate) use turn_ownership::{
     RuntimeMutationLease, TurnLease, TurnObserver, TurnPublicationPin,
 };
@@ -202,6 +205,8 @@ pub struct Agent {
     /// True for a skill-review fork. The fork runs a turn, and a turn's end
     /// would otherwise trigger another review — an unbounded chain of forks.
     suppress_skill_review: bool,
+    /// Ephemeral routing for this user turn only. Never part of persisted history.
+    verified_turn: Option<verified_review::Turn>,
     /// The detached skill-review tasks, if any are running.
     ///
     /// The review must not hold the turn, so it runs as a detached task. But
@@ -372,6 +377,7 @@ impl Agent {
             skill_review_turns_since_last: 0,
             skill_review_enabled: None,
             suppress_skill_review: false,
+            verified_turn: None,
             skill_review_tasks: Vec::new(),
             reasoning_effort_user_override: false,
             jarvis_default_effort_applied: false,

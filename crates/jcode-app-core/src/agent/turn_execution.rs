@@ -40,6 +40,9 @@ impl Agent {
         // `jcode run` uses this path, so headless turns fire the same
         // lifecycle hooks as streaming turns (docs/HOOKS.md).
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
+        if result.is_ok() {
+            self.maybe_run_skill_review(start_message_index).await;
+        }
         result
     }
 
@@ -63,7 +66,7 @@ impl Agent {
         display_role: Option<crate::session::StoredDisplayRole>,
         status: Option<&crate::server::CaptureStatus>,
     ) -> Result<String> {
-        self.capture_with_attachments(user_message, Vec::new(), display_role, status)
+        self.capture_with_attachments(user_message, Vec::new(), display_role, status, false)
             .await
     }
 
@@ -72,8 +75,16 @@ impl Agent {
         user_message: &str,
         attachments: Vec<(String, String)>,
     ) -> Result<String> {
-        self.capture_with_attachments(user_message, attachments, None, None)
-            .await
+        // Public one-shot JSON runs deserve the same verified review. Do
+        // not enroll internal captures (swarm workers and review forks).
+        let start = self.message_count();
+        let result = self
+            .capture_with_attachments(user_message, attachments, None, None, true)
+            .await;
+        if result.is_ok() && self.verified_turn.is_some() {
+            self.maybe_run_skill_review(start).await;
+        }
+        result
     }
 
     async fn capture_with_attachments(
@@ -82,6 +93,7 @@ impl Agent {
         attachments: Vec<(String, String)>,
         display_role: Option<crate::session::StoredDisplayRole>,
         status: Option<&crate::server::CaptureStatus>,
+        public_run: bool,
     ) -> Result<String> {
         let lease = self.claim_server_turn()?;
         let _runtime_activity =
@@ -94,6 +106,9 @@ impl Agent {
             display_role,
             false,
         )?;
+        if !public_run {
+            self.verified_turn = None;
+        }
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
         }
@@ -221,6 +236,9 @@ impl Agent {
         self.fire_turn_start_hook("chat");
         let result = self.run_reserved_turn_streaming_mpsc(lease, event_tx).await;
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
+        if result.is_ok() {
+            self.maybe_run_skill_review(start_message_index).await;
+        }
         result
     }
 
@@ -246,6 +264,9 @@ impl Agent {
         self.fire_turn_start_hook("failover");
         let result = self.run_reserved_turn_streaming_mpsc(lease, event_tx).await;
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
+        if result.is_ok() {
+            self.maybe_run_skill_review(start_message_index).await;
+        }
         result
     }
 
@@ -367,6 +388,15 @@ impl Agent {
         let input_id = self.add_message_with_display_role(Role::User, blocks, display_role);
         if starts_turn {
             self.begin_model_usage_turn(&input_id);
+        }
+        self.verified_turn = None;
+        if starts_turn
+            && matches!(
+                display_role,
+                None | Some(crate::session::StoredDisplayRole::JarvisUser)
+            )
+        {
+            self.begin_verified_turn(user_message, &input_id);
         }
         self.session.save()
     }
