@@ -124,7 +124,7 @@ impl Turn {
                 "Для изменения или сбоя интерфейса проверь нужное приложение и загруженную версию. При отказе захвата смени маршрут или запусти ту же сборку изолированно. Осмотри отрисовку и границы, проверь состояния с данными и без. Исправь расхождение в рамках задачи и повтори проверку."
             }
             Goal::General => {
-                "Для практической задачи доведи до результата в месте его использования. До ремонта проверь расхождение. Уже правильное оставь как есть. После изменения проверь конечный эффект независимым наблюдением. Если проверка выявила неисправность, исправь причину в рамках задачи и повтори проверку. Уважай ограничения. Для обычного ответа не добавляй лишних действий."
+                "Если достаточно условия задачи и устойчивых знаний, ответь сразу без инструментов. Локальный факт проверь у его источника. Для меняющихся внешних фактов проверь актуальный первоисточник без передачи внутренних данных. Навык нужен для конкретной процедуры. Остановись, когда ответ подтверждён. При ремонте сначала проверь расхождение. Уже правильное сохрани. После изменения проверь результат у потребителя. Если неисправность осталась, исправь причину в рамках задачи и проверь снова."
             }
         }
     }
@@ -171,6 +171,32 @@ struct Probe {
     asks: bool,
     control: bool,
     task: bool,
+}
+/// Consider the operation, not a provider namespace, noun or path. For
+/// example, inspect_installation and get_last_update only observe state.
+/// A false write here sends an answered question back to the tool loop.
+fn change_by_name(kind: &str) -> bool {
+    let op = kind.rsplit("__").next().unwrap_or(kind);
+    if matches!(
+        op,
+        "mouse_move" | "move_mouse" | "cursor_move" | "move_cursor"
+    ) {
+        return false;
+    }
+    for word in op.split(|c: char| !c.is_ascii_alphanumeric()) {
+        match word {
+            "get" | "read" | "list" | "show" | "find" | "inspect" | "query" | "lookup"
+            | "search" | "preview" | "check" | "describe" | "fetch" | "verify" | "has" | "is"
+            | "can" => {
+                return false;
+            }
+            "write" | "edit" | "multiedit" | "patch" | "save" | "update" | "rebuild" | "deploy"
+            | "replace" | "install" | "repair" | "publish" | "configure" | "create" | "move"
+            | "rename" | "apply" | "submit" | "enqueue" | "send" => return true,
+            _ => {}
+        }
+    }
+    false
 }
 fn probe(name: &str, args: &serde_json::Value) -> Probe {
     let mut p = Probe::default();
@@ -229,17 +255,12 @@ fn probe(name: &str, args: &serde_json::Value) -> Probe {
             &cmd,
             "get-content|read_text(|readfile|read_bytes(|select |read_|_read|_query|query_|fetch_|_fetch|show_|inspect_|_inspect|lookup|cat ",
         );
-    p.change = matches!(
-        kind,
-        "write" | "edit" | "apply_patch" | "multiedit" | "file_write" | "patch"
-    ) || any(
-        kind,
-        "_save|save_|_update|update_|_rebuild|rebuild_|_write|write_|_patch|patch_|_deploy|deploy_|_replace|replace_|_install|install_|_repair|repair_|_publish|publish_|_configure|configure_|_create|create_|_move|_rename|_apply|apply_|_submit|submit_|_enqueue|enqueue_|_send|send_",
-    ) || script
-        && any(
-            &cmd,
-            "git apply|apply_patch|set-content|out-file|writealltext|write_text(|write_bytes(|writefile|copy-item|move-item|rename-item|restart-service|set-itemproperty|deploy.ps1|npm run deploy|dotnet publish|update-extension|systemctl restart|sed -i | update | insert into | cp | mv | > ",
-        );
+    p.change = change_by_name(kind)
+        || script
+            && any(
+                &cmd,
+                "git apply|apply_patch|set-content|out-file|writealltext|write_text(|write_bytes(|writefile|copy-item|move-item|rename-item|restart-service|set-itemproperty|deploy.ps1|npm run deploy|dotnet publish|update-extension|systemctl restart|sed -i | update | insert into | cp | mv | > ",
+            );
     // A file named "tests/verify" or "src/api/orders" is not an exercise.
     // Keep ordinary source inspection out of the behavior/visual probes.
     let inspect_source = matches!(
@@ -1029,6 +1050,47 @@ mod tests {
             None
         );
     }
+    #[test]
+    fn inspection_and_nouns_do_not_manufacture_an_unverified_change() {
+        for name in [
+            "inspect_installation",
+            "read_installed_version",
+            "deployment_status",
+            "get_last_update",
+            "can_apply_patch",
+            "is_update_pending",
+            "lookup_publisher",
+            "list_pending_updates",
+            "check_for_update",
+            "preview_patch",
+            "cursor_move",
+            "mouse_move",
+            "mcp__publish_tools__get_install_path",
+            "mcp__build__inspect-deployment",
+        ] {
+            let h = pair(name, "", r#"{"active":7,"prepared":5}"#, false);
+            assert_eq!(gap(Goal::General, &h), None, "{name}");
+            assert!(!probe(name, &json!({})).change, "{name}");
+        }
+        for name in [
+            "install_driver",
+            "update_status",
+            "status_update",
+            "package_install",
+            "profile_save",
+            "save_settings",
+            "mcp__reader__profile_update",
+            "apply_station",
+            "deployment_apply",
+            "mcp__read_only_view__write_file",
+            "patch",
+            "order-submit",
+        ] {
+            let h = pair(name, "", "accepted", false);
+            assert_eq!(gap(Goal::General, &h), Some(VERIFY), "{name}");
+        }
+    }
+
     #[test]
     fn applies_to_new_domains_and_leaves_direct_chat_alone() {
         let g = goal("駐車券のCSVが壊れました").unwrap();
