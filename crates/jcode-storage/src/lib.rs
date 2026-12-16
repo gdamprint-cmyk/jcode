@@ -574,6 +574,41 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
     })
 }
 
+/// Keep the primary on disk until its replacement is complete. Moving it
+/// aside first makes concurrent readers miss live sessions and transactions.
+/// On Windows std::fs::rename can replace an existing file in one operation
+/// (https://doc.rust-lang.org/std/fs/fn.rename.html). Stage the backup in
+/// this directory too, so a failed backup cannot erase the previous one.
+#[cfg(windows)]
+fn windows_backup(path: &Path, backup: &Path, staging: &Path, secret: bool) -> Result<()> {
+    if let Err(error) = std::fs::hard_link(path, staging) {
+        // Volumes without hard links can still retain the previous revision.
+        // Never truncate an existing file or follow a link for this copy.
+        if path.is_symlink() || error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(error.into());
+        }
+        let mut from = std::fs::File::open(path)?;
+        let mut to = std::fs::File::create_new(staging)?;
+        let saved = (|| -> Result<()> {
+            if secret {
+                jcode_core::fs::set_permissions_owner_only(staging)?;
+            }
+            std::io::copy(&mut from, &mut to)?;
+            Ok(())
+        })();
+        drop(to);
+        if let Err(error) = saved {
+            let _ = std::fs::remove_file(staging);
+            return Err(error);
+        }
+    }
+    if let Err(error) = std::fs::rename(staging, backup) {
+        let _ = std::fs::remove_file(staging);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 fn write_atomic_inner(
     path: &Path,
     durable: bool,
@@ -628,10 +663,14 @@ fn write_atomic_inner(
                 let _ = std::fs::remove_file(&bak_path);
                 let _ = std::fs::hard_link(path, &bak_path);
             }
-            // On Windows, rename fails when the destination exists, so the
-            // primary must be moved away first; the brief missing window is
-            // unavoidable without platform-specific replace APIs.
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                let stage = path.with_extension(format!("bak.tmp.{pid}.{nonce}"));
+                // Backups remain best-effort. Never move the primary out
+                // of the way, including when a reader holds a backup open.
+                let _ = windows_backup(path, &bak_path, &stage, secret);
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = std::fs::remove_file(&bak_path);
                 let _ = std::fs::rename(path, &bak_path);
