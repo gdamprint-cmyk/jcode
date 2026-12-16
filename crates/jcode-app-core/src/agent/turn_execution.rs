@@ -110,6 +110,7 @@ impl Agent {
             self.verified_turn = None;
             self.follow_through = None;
             self.owner_workflow_enabled = false;
+            self._tool_policy_registration.set_local_names(None);
         }
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
@@ -424,6 +425,8 @@ impl Agent {
         {
             self.begin_verified_turn(user_message, &input_id);
             self.start_follow_through(user_message, &input_id);
+            self._tool_policy_registration
+                .set_local_names(self.owner_workflow_enabled.then_some(user_message));
         }
         self.session.save()
     }

@@ -54,6 +54,7 @@ pub(crate) mod sdk;
 pub mod selfdev;
 pub(crate) mod serde_coerce;
 pub(crate) mod session_http;
+pub(crate) mod search_scope;
 mod session_search;
 pub(crate) mod session_search_index;
 mod side_panel;
@@ -123,6 +124,7 @@ pub(crate) use session_search::spawn_recent_index_warmup;
 
 #[derive(Clone, Debug, Default)]
 struct SessionToolPolicy {
+    local_names: search_scope::Names,
     creation_ceiling: Option<HashSet<String>>,
     allowed_tools: Option<HashSet<String>>,
     disabled_tools: HashSet<String>,
@@ -169,6 +171,7 @@ pub(crate) fn register_session_tool_policy(
     policies.insert(
         session_id.to_string(),
         SessionToolPolicy {
+            local_names: Default::default(),
             creation_ceiling: None,
             allowed_tools,
             disabled_tools,
@@ -193,6 +196,7 @@ pub(crate) fn set_session_tool_policy(
     policies.insert(
         session_id.to_string(),
         SessionToolPolicy {
+            local_names: Default::default(),
             creation_ceiling: None,
             allowed_tools,
             disabled_tools,
@@ -241,6 +245,7 @@ pub(crate) fn restrict_swarm_child(parent: &str, child: &str) -> Result<()> {
         .get_mut(child)
         .ok_or_else(|| anyhow::anyhow!("missing worker policy"))?;
     dest.disabled_tools.extend(source.disabled_tools);
+    dest.local_names = source.local_names;
     for limit in [source.allowed_tools, source.creation_ceiling]
         .into_iter()
         .flatten()
@@ -987,6 +992,13 @@ impl Registry {
             }
         }
 
+        // Inspect the actual outbound query, including any pre-tool edits.
+        // No lookup is credited unless the tool really ran.
+        if ctx.execution_mode == ToolExecutionMode::AgentTurn
+            && search_scope::would_disclose(&ctx.session_id, resolved_name, &input, is_custom)
+        {
+            anyhow::bail!(search_scope::NOT_SENT);
+        }
         crate::logging::event_info(
             "TOOL_LIFECYCLE",
             Self::tool_lifecycle_fields("start", name, resolved_name, &input, &ctx),

@@ -528,6 +528,16 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                     if p.control || !p.task {
                         continue;
                     }
+                    // A declined public query supplies no evidence and cannot
+                    // erase a real failure. Never nudge a second disclosure.
+                    if *is_error == Some(true)
+                        && !p.change
+                        && !p.command
+                        && content.strip_prefix("Error: ")
+                            == Some(crate::tool::search_scope::NOT_SENT)
+                    {
+                        continue;
+                    }
                     let out = content
                         .chars()
                         .take(3072)
@@ -947,6 +957,23 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[test]
+    fn declined_public_query_is_not_evidence_or_a_reason_to_repeat_it() {
+        let mut muted = pair(
+            "websearch",
+            "",
+            &format!("Error: {}", crate::tool::search_scope::NOT_SENT),
+            true,
+        );
+        if let ContentBlock::ToolUse { input, .. } = &mut muted[0].content[0] {
+            *input = json!({"query":"private station name"});
+        }
+        assert_eq!(gap(Goal::General, &muted), None);
+        let mut history = pair("write", "edit", "write error", true).to_vec();
+        history.extend(muted);
+        assert_eq!(gap(Goal::General, &history), Some(RETRY));
     }
 
     fn article(name: &str, url: &str, result: &str) -> [StoredMessage; 2] {
