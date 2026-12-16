@@ -325,12 +325,6 @@ impl Agent {
         if !self.skill_review_enabled.unwrap_or(cfg.enabled)
             || cfg.verified_python.is_none()
             || cfg.model.as_deref() != Some("hy4-flash")
-            || self.suppress_skill_review
-            || self.session.is_debug
-            || self.session.is_canary
-            || self.session.parent_id.is_some()
-            || self.session.system_prompt.is_some()
-            || self.provider.owns_agent_loop()
             || paused()
         {
             return;

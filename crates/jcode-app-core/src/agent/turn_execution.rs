@@ -108,6 +108,8 @@ impl Agent {
         )?;
         if !public_run {
             self.verified_turn = None;
+            self.follow_through = None;
+            self.owner_workflow_enabled = false;
         }
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
@@ -344,6 +346,19 @@ impl Agent {
         self.session.save()
     }
 
+    /// The interactive CLI uses set_canary("self-dev") for its normal
+    /// owner sessions, including sessions reattached after a reload.
+    /// Keep genuine test builds and internal workers out of both paths.
+    fn owner_session(&self) -> bool {
+        !self.suppress_skill_review
+            && !self.session.is_debug
+            && (!self.session.is_canary
+                || self.session.testing_build.as_deref() == Some("self-dev"))
+            && self.session.parent_id.is_none()
+            && self.session.system_prompt.is_none()
+            && !self.provider.owns_agent_loop()
+    }
+
     /// Append and persist a user message without starting a model turn.
     pub(crate) fn append_user_context_message(
         &mut self,
@@ -398,11 +413,14 @@ impl Agent {
         }
         self.verified_turn = None;
         self.follow_through = None;
+        self.owner_workflow_enabled = false;
         if starts_turn
             && matches!(
                 display_role,
                 None | Some(crate::session::StoredDisplayRole::JarvisUser)
             )
+            && !user_message.trim_start().starts_with("[auto]")
+            && self.owner_session()
         {
             self.begin_verified_turn(user_message, &input_id);
             self.start_follow_through(user_message, &input_id);

@@ -95,3 +95,67 @@ async fn successful_public_turns_enter_review_exactly_once_and_internal_turns_ne
     drop(_home);
     crate::config::invalidate_config_cache();
 }
+
+#[tokio::test]
+async fn interactive_selfdev_gets_both_owner_checks_but_workers_and_build_canaries_do_not() {
+    let _guard = crate::storage::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = EnvVarGuard::set("JCODE_HOME", dir.path());
+    let _no_hooks = EnvVarGuard::set("JCODE_HOOKS_DISABLED", "1");
+    let _memory = EnvVarGuard::set("JCODE_HINDSIGHT_MEMORY_ENABLED", "false");
+    let _no_auto = EnvVarGuard::set("JCODE_RUN_AUTO_POKE", "off");
+    std::fs::write(dir.path().join("config.toml"),
+        "[skill_review]\nenabled=true\ninterval_turns=1\nmodel=\"hy4-flash\"\nverified_python=\"unused-no-tools\"\n").unwrap();
+    let flag = dir.path().join("tools/jc-health/finish.enabled");
+    std::fs::create_dir_all(flag.parent().unwrap()).unwrap();
+    std::fs::write(&flag, "").unwrap();
+    crate::config::invalidate_config_cache();
+    let mut agent = Agent::new(Arc::new(Fixture), Registry::empty());
+    agent.session.is_debug = false;
+    agent.set_canary("self-dev");
+    let check = |agent: &mut Agent, text: &str, review: bool, guard: bool| {
+        agent.append_user_context_message(text, vec![]).unwrap();
+        assert_eq!(agent.verified_turn.is_some(), review, "review: {text}");
+        assert_eq!(agent.owner_workflow_enabled, guard, "guidance: {text}");
+        assert_eq!(agent.follow_through.is_some(), guard, "checks: {text}");
+    };
+    check(&mut agent, "owner", true, true);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    agent
+        .run_once_streaming_mpsc("ordinary interactive turn", vec![], None, tx)
+        .await
+        .unwrap();
+    assert_eq!(agent.skill_review_turns_since_last, 1);
+    assert!(agent.verified_turn.is_none());
+    assert!(agent.owner_workflow_enabled);
+    agent.run_once_capture("internal capture").await.unwrap();
+    assert!(!agent.owner_workflow_enabled && agent.follow_through.is_none());
+    assert!(agent.verified_turn.is_none());
+    check(&mut agent, "  [auto] reminder", false, false);
+    agent.session.is_debug = true;
+    check(&mut agent, "debug", false, false);
+    agent.session.is_debug = false;
+    agent.session.parent_id = Some("worker".into());
+    check(&mut agent, "child", false, false);
+    agent.session.parent_id = None;
+    agent.session.system_prompt = Some("custom".into());
+    check(&mut agent, "custom", false, false);
+    agent.session.system_prompt = None;
+    agent.suppress_skill_review = true;
+    check(&mut agent, "review worker", false, false);
+    agent.suppress_skill_review = false;
+    agent.set_canary("test-build");
+    check(&mut agent, "build canary", false, false);
+    agent.session.testing_build = None;
+    check(&mut agent, "unlabeled canary", false, false);
+    agent.set_canary("self-dev");
+    agent.skill_review_enabled = Some(false);
+    check(&mut agent, "review disabled", false, true);
+    agent.skill_review_enabled = None;
+    std::fs::remove_file(&flag).unwrap();
+    check(&mut agent, "guard disabled", true, false);
+    agent.mark_closed();
+    drop(agent);
+    drop(_home);
+    crate::config::invalidate_config_cache();
+}

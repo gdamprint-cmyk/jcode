@@ -690,16 +690,6 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
 
 impl Agent {
     pub(super) fn start_follow_through(&mut self, request: &str, input_id: &str) {
-        self.owner_workflow_enabled = false;
-        if self.suppress_skill_review
-            || self.session.is_debug
-            || self.session.is_canary
-            || self.session.parent_id.is_some()
-            || self.session.system_prompt.is_some()
-            || self.provider.owns_agent_loop()
-        {
-            return;
-        }
         self.owner_workflow_enabled = crate::storage::jcode_dir()
             .is_ok_and(|h| h.join("tools/jc-health/finish.enabled").is_file());
         if self.owner_workflow_enabled
