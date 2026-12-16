@@ -137,6 +137,18 @@ async fn check_reminder_prefix(owner: bool) {
 }
 
 #[tokio::test]
+async fn session_memory_switch_controls_attribution_even_with_a_frozen_prompt() {
+    let _guard = crate::storage::lock_test_env();
+    let provider: Arc<dyn Provider> = Arc::new(SystemPromptCaptureProvider::default());
+    let mut agent = Agent::new(provider, Registry::empty());
+    for enabled in [true, false, true] {
+        agent.set_memory_enabled(enabled);
+        let prompt = agent.build_system_prompt_split(None);
+        assert_eq!(prompt.static_part.contains("**From memory**"), enabled);
+    }
+}
+
+#[tokio::test]
 async fn pending_alerts_and_reminder_only_turn_publish_context_entries() {
     let _guard = crate::storage::lock_test_env();
     let provider: Arc<dyn Provider> = Arc::new(SystemPromptCaptureProvider::default());

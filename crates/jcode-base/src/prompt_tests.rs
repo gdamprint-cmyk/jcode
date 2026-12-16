@@ -43,6 +43,22 @@ fn base_prompt_keeps_specialized_modes_project_scoped() {
 }
 
 #[test]
+fn memory_guidance_only_for_memory_capable_sessions() {
+    for enabled in [true,false] {
+        let capabilities = PromptCapabilities {
+            mermaid: false,
+            memory: enabled,
+        };
+        let parts = base_system_prompt_parts(capabilities,None);
+        assert_eq!(parts.iter().any(|p| p.contains("**From memory**")), enabled);
+        if enabled {
+            assert!(parts.iter().any(|p| p.contains("Relevant facts or Synthesized context")));
+            assert!(parts.iter().any(|p| p.contains("Cite live observations as live evidence")));
+        }
+    }
+}
+
+#[test]
 fn mermaid_prompt_module_follows_capability() {
     let (enabled, _) = build_system_prompt_split_with_capabilities(
         None,
@@ -50,7 +66,10 @@ fn mermaid_prompt_module_follows_capability() {
         false,
         None,
         None,
-        PromptCapabilities { mermaid: true },
+        PromptCapabilities {
+            mermaid: true,
+            ..Default::default()
+        },
     );
     assert!(enabled.static_part.contains(MERMAID_PROMPT));
 
@@ -60,7 +79,10 @@ fn mermaid_prompt_module_follows_capability() {
         false,
         None,
         None,
-        PromptCapabilities { mermaid: false },
+        PromptCapabilities {
+            mermaid: false,
+            ..Default::default()
+        },
     );
     assert!(!disabled.static_part.contains("Mermaid diagrams"));
     assert!(!disabled.static_part.contains("fenced `mermaid` code block"));

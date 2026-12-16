@@ -156,6 +156,7 @@ struct Probe {
     command: bool,
     asks: bool,
     control: bool,
+    reference: bool,
     task: bool,
 }
 /// Consider the operation, not a provider namespace, noun or path. For
@@ -241,6 +242,24 @@ fn probe(name: &str, args: &serde_json::Value) -> Probe {
             &cmd,
             "get-content|read_text(|readfile|read_bytes(|select |read_|_read|_query|query_|fetch_|_fetch|show_|inspect_|_inspect|lookup|cat ",
         );
+    // A missing local note may be replaced by another primary source.
+    p.reference = p.reads
+        || kind.split('_').any(|op| {
+            matches!(
+                op,
+                "note"
+                    | "guide"
+                    | "memo"
+                    | "manual"
+                    | "handbook"
+                    | "reference"
+                    | "document"
+                    | "article"
+                    | "docs"
+                    | "webfetch"
+                    | "websearch"
+            )
+        });
     p.change = change_by_name(kind)
         || script
             && any(
@@ -329,6 +348,7 @@ struct Trace {
     deep: bool,
     failed_view: bool,
     failed: bool,
+    failed_operation: bool,
     waiting: bool,
     tool: bool,
 }
@@ -396,6 +416,77 @@ fn hands_back_check(history: &[StoredMessage]) -> bool {
     })
 }
 
+// An article with an explicit link may resolve a failed lookup. It cannot
+// exercise the application or attest that a write took effect. Search results
+// alone, a different URL, an unsuccessful HTTP response or a missing citation
+// leave the original gap in place.
+fn document_link<'a>(name: &str, args: &'a serde_json::Value) -> Option<&'a str> {
+    let kind = name.rsplit("__").next()?.to_ascii_lowercase();
+    let verb = kind.split('_').next()?;
+    if !matches!(
+        verb,
+        "webfetch" | "fetch" | "get" | "read" | "open" | "view" | "web"
+    ) || any(&kind, "search|list|index|download|post|write|save|upload")
+        || args
+            .get("method")
+            .is_some_and(|v| !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("get")))
+    {
+        return None;
+    }
+    let url = ["url", "link", "href"]
+        .iter()
+        .find_map(|key| args.get(*key)?.as_str())?;
+    ((url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() < 2048
+        && !url.chars().any(char::is_whitespace))
+    .then_some(url)
+}
+
+fn cited_in_answer(last: Option<&StoredMessage>, url: &str) -> bool {
+    let Some(m) = last.filter(|m| m.role == Role::Assistant && !m.has_context_display_role())
+    else {
+        return false;
+    };
+    m.content.iter().any(|b| match b {
+        ContentBlock::Text { text, .. } => text.match_indices(url).any(|(pos, _)| {
+            text[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || "(<[:«\"".contains(c))
+                && text[pos + url.len()..]
+                    .trim_start_matches(['.', ',', ';', ':', '!'])
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || ")>]»\"".contains(c))
+        }),
+        _ => false,
+    })
+}
+
+fn usable_document(body: &str) -> bool {
+    if body.trim().len() < 12
+        || any(
+            body,
+            "/login|401 unauthorized|403 forbidden|404 not found|войти через|502 bad gateway|503 service unavailable|(0 bytes)",
+        )
+    {
+        return false;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        if v.get("status")
+            .and_then(|s| s.as_u64())
+            .is_some_and(|n| !(200..300).contains(&n) || n == 202 || n == 204)
+            || v.get("current").and_then(|s| s.as_bool()) == Some(false)
+            || v.get("error").is_some_and(|e| !e.is_null())
+            || v.get("body")
+                .is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
     let mut t = Trace::default();
     let mut pending = HashMap::new();
@@ -414,7 +505,10 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                 ContentBlock::ToolUse {
                     id, name, input, ..
                 } if m.role == Role::Assistant => {
-                    pending.insert(id.as_str(), probe(name, input));
+                    let p = probe(name, input);
+                    let document = document_link(name, input)
+                        .filter(|_| !(p.change || p.command || p.shallow || p.view || p.workflow));
+                    pending.insert(id.as_str(), (p, document));
                     allow_image = false;
                 }
                 ContentBlock::ToolResult {
@@ -422,7 +516,7 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                     content,
                     is_error,
                 } => {
-                    let Some(p) = pending.remove(tool_use_id.as_str()) else {
+                    let Some((p, document)) = pending.remove(tool_use_id.as_str()) else {
                         continue;
                     };
                     allow_image = false;
@@ -454,6 +548,23 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                                 "access denied|permission denied|connection refused|timed out|screen unavailable|нет доступа|недоступен|\"ok\":false|\"ok\": false|traceback (most recent call|failed to capture|not connected|command not found|not recognized as|\"success\":false|\"success\": false",
                             ));
                     t.tool = true;
+                    if let Some(url) = document {
+                        if failed {
+                            t.failed = true;
+                        } else if goal == Goal::General
+                            && t.failed
+                            && !t.failed_operation
+                            && !t.changed
+                            && observed
+                            && usable_document(&out)
+                            && cited_in_answer(history.last(), url)
+                        {
+                            t.failed = false;
+                        }
+                        // Documentation is never a runtime check, even if its
+                        // tool is called open_reference or its URL says test.
+                        continue;
+                    }
                     let client_reply = if !p.reads && !p.shallow && !p.change {
                         state.transaction
                     } else {
@@ -483,6 +594,12 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                             continue;
                         }
                         t.failed = true;
+                        t.failed_operation |= !p.reference
+                            || p.change
+                            || p.command
+                            || p.view
+                            || p.behavior
+                            || p.shallow;
                         if p.view {
                             t.failed_view = true
                         }
@@ -840,6 +957,93 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    fn article(name: &str, url: &str, result: &str) -> [StoredMessage; 2] {
+        let mut items = pair(name, "", result, false);
+        if let ContentBlock::ToolUse { input, .. } = &mut items[0].content[0] {
+            *input = json!({"url":url});
+        }
+        items
+    }
+    fn answer(s: &str) -> StoredMessage {
+        message(
+            Role::Assistant,
+            ContentBlock::Text {
+                text: s.into(),
+                cache_control: None,
+            },
+        )
+    }
+
+    #[test]
+    fn cited_document_can_resolve_a_missing_resource_without_an_extra_turn() {
+        let url = "https://example.invalid/manual";
+        let mut base = Vec::from(pair("company_guide", "", "missing", true));
+        base.extend(pair("websearch", "manual", "two published links", false));
+        assert_eq!(gap(Goal::General, &base), Some(RETRY));
+        let text = answer("Limit 44. [Manual](https://example.invalid/manual).");
+        for name in [
+            "get_article",
+            "webfetch",
+            "mcp__example__open_reference",
+            "read_page",
+        ] {
+            let mut h = base.clone();
+            h.extend(article(name, url, "current published limit per job is 44"));
+            assert_eq!(gap(Goal::General, &h), Some(RETRY));
+            for unsupported in [
+                "old document",
+                "https://example.invalid/manual-v1",
+                "https://example.invalid/manual?archived=1",
+            ] {
+                h.push(answer(unsupported));
+                assert_eq!(gap(Goal::General, &h), Some(RETRY));
+                h.pop();
+            }
+            h.push(text.clone());
+            assert_eq!(gap(Goal::General, &h), None);
+        }
+        for body in [
+            r#"{"status":404,"body":"missing page"}"#,
+            r#"{"status":"pending"}"#,
+            r#"{"current":false,"value":44}"#,
+            "Fetched URL (0 bytes)",
+            "/login 401 Unauthorized",
+        ] {
+            let mut h = base.clone();
+            h.extend(article("webfetch", url, body));
+            h.push(text.clone());
+            assert_eq!(gap(Goal::General, &h), Some(RETRY));
+        }
+    }
+    #[test]
+    fn documentation_never_verifies_a_write_or_a_failed_workflow() {
+        let url = "https://example.invalid/help";
+        for (tool, failed, expect) in [
+            ("order_submit", true, RETRY),
+            ("catalog_save", false, VERIFY),
+            ("checkout_test", true, RETRY),
+            ("bash", true, RETRY),
+            ("run_export", true, RETRY),
+        ] {
+            for method in ["webfetch", "open_reference", "read_page"] {
+                let mut h = Vec::from(pair(tool, "", "something happened", failed));
+                h.extend(article(method, url, "This is only a documented process"));
+                h.push(answer("See https://example.invalid/help"));
+                assert_eq!(
+                    gap(Goal::General, &h),
+                    Some(expect),
+                    "{tool} followed by {method}"
+                );
+            }
+        }
+        let mut h = Vec::from(pair("browser_screenshot", "", "unavailable", true));
+        h.extend(article("webfetch", url, "description of a button"));
+        h.push(answer("See https://example.invalid/help"));
+        assert_eq!(gap(Goal::Visual, &h), Some(VISUAL));
+        assert!(document_link("get", &json!({"method":"POST","url":url})).is_none());
+        assert!(document_link("websearch", &json!({"url":url})).is_none());
     }
 
     #[test]
