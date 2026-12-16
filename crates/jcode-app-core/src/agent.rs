@@ -209,6 +209,7 @@ pub struct Agent {
     /// Ephemeral routing for this user turn only. Never part of persisted history.
     verified_turn: Option<verified_review::Turn>,
     follow_through: Option<follow_through::Turn>,
+    owner_workflow_enabled: bool,
     /// The detached skill-review tasks, if any are running.
     ///
     /// The review must not hold the turn, so it runs as a detached task. But
@@ -381,6 +382,7 @@ impl Agent {
             suppress_skill_review: false,
             verified_turn: None,
             follow_through: None,
+            owner_workflow_enabled: false,
             skill_review_tasks: Vec::new(),
             reasoning_effort_user_override: false,
             jarvis_default_effort_applied: false,

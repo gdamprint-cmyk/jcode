@@ -3,6 +3,10 @@
 //! reach the model here. Tool output, paths and user data are never logged.
 use super::*;
 
+// This opt-in guidance stays byte-identical across tool attempts, swarm
+// notifications and user requests. Evidence-specific checks happen in next().
+pub(super) const GUIDANCE: &str = "Для справки определи, что именно спросили. Расчёт и известный факт дай сразу, без инструментов. Публичную информацию проверь у первоисточника. Упоминание установки само по себе не требует её осмотра. Состояние установки проверяй только внутри неё. Даже при сомнении не отправляй в поиск внутренние имена, поля или значения. Если нужны обе части, сначала закончи публичную. Не смешивай действующие и отложенные значения. Как только данных достаточно, ответь. При ремонте подтверди расхождение, сохрани уже правильное и проверь результат исправления у потребителя. Жалоба на сбой обычно просит восстановить операцию, если она сломана. Health, порт и вход сами по себе этого не показывают. При правке интерфейса проверь активную сборку, отрисовку с данными и без них, границы и действие. При отказе захвата используй DOM или ту же сборку изолированно. Сбой способа проверки не повод для записи. Соблюдай явные ограничения. После сомнительной записи сначала выясни эффект чтением.";
+
 const RETRY: &str = "[auto] Outcome check. An attempted operation failed and a working route is still unclear. If it affects the requested result, continue now with a different permitted method, data source or isolated reproduction. Verify the end result. If the failure was expected or unrelated and the task is complete, finish. Preserve explicit limits. Never repeat an uncertain side effect, bypass access, or ask the owner to perform checks available to you.";
 const VERIFY: &str = "[auto] Outcome check. A change was accepted but the resulting behavior still needs an independent check. Use the actual consumer of the result, or a faithful isolated run with safe data. Acknowledge existing evidence. If a discrepancy remains, fix its cause within scope and repeat the check. Do useful work now. Do not repeat a side effect for proof, expand scope or override an explicit limit.";
 const VISUAL: &str = "[auto] Check the actual UI outcome before finishing. Confirm the requested app, loaded build and target state. If screen access fails use DOM, UIA, component rendering or an isolated copy of the real build. Reproduce the relevant populated and empty states safely. Inspect what is rendered and clipped after the last change, exercise applicable controls and verify the effect. Correct discrepancies and retest. Respect access, live work and explicit limits. Never repeat a side effect or assign your checks to the owner.";
@@ -110,40 +114,6 @@ impl Turn {
         }
     }
 
-    /// Cheap hint after a failure while the model still has the initiative.
-    /// The short-lived status is outside the static prompt cache.
-    pub(super) fn reminder(&self, history: &[StoredMessage]) -> &'static str {
-        let last_failed = history
-            .iter()
-            .rev()
-            .take(7)
-            .take_while(|m| m.id != self.id)
-            .any(|m| {
-                m.content.iter().any(|b| {
-                    matches!(
-                        b,
-                        ContentBlock::ToolResult {
-                            is_error: Some(true),
-                            ..
-                        }
-                    )
-                })
-            });
-        if last_failed {
-            return "Сбой способа проверки сам по себе не подтверждает неисправность. До записи сравни факт и требуемый результат независимым способом. Если совпадают, сохрани их без перезаписи. Если есть расхождение, исправь в рамках задачи и проверь потребителя. Не повторяй тот же вызов без нового основания. После сомнительной записи сначала выясни эффект чтением.";
-        }
-        match self.goal {
-            Goal::Workflow => {
-                "Текущая жалоба на сбой обычно означает просьбу восстановить операцию, если она сломана. Проверь реальный путь данных. Воспроизведённый сбой означает, что пора исправить причину в пределах полномочий и повторно проверить результат. Явные ограничения и запрос только на разбор соблюдай."
-            }
-            Goal::Visual => {
-                "Для изменения или сбоя интерфейса проверь нужное приложение и загруженную версию. При отказе захвата смени маршрут или запусти ту же сборку изолированно. Осмотри отрисовку и границы, проверь состояния с данными и без. Исправь расхождение в рамках задачи и повтори проверку."
-            }
-            Goal::General => {
-                "Для справки определи, что именно спросили. Расчёт и известный факт дай сразу, без инструментов. Публичную информацию проверь у первоисточника. Упоминание установки само по себе не требует её осмотра. Состояние установки проверяй только внутри неё. Даже при сомнении не отправляй в поиск внутренние имена, поля или значения. Если нужны обе части, сначала закончи публичную. Не смешивай действующие и отложенные значения. Как только данных достаточно, ответь. При ремонте подтверди расхождение, сохрани уже правильное и проверь результат исправления у потребителя."
-            }
-        }
-    }
     fn next(&mut self, history: &[StoredMessage]) -> Option<&'static str> {
         if self.verified || history.len() <= self.through {
             return None;
@@ -603,6 +573,7 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
 
 impl Agent {
     pub(super) fn start_follow_through(&mut self, request: &str, input_id: &str) {
+        self.owner_workflow_enabled = false;
         if self.suppress_skill_review
             || self.session.is_debug
             || self.session.is_canary
@@ -612,9 +583,10 @@ impl Agent {
         {
             return;
         }
-        if let Some(g) = goal(request)
-            && crate::storage::jcode_dir()
-                .is_ok_and(|h| h.join("tools/jc-health/finish.enabled").is_file())
+        self.owner_workflow_enabled = crate::storage::jcode_dir()
+            .is_ok_and(|h| h.join("tools/jc-health/finish.enabled").is_file());
+        if self.owner_workflow_enabled
+            && let Some(g) = goal(request)
         {
             let mut turn = Turn::start(input_id, g);
             turn.russian = request.chars().any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё'));
@@ -666,7 +638,38 @@ impl Agent {
     }
 }
 
-const STALLED: &str = "[auto] Workflow check. The same operation produced the same result again with no intervening change. If independent evidence already shows the requested state, finish without rewriting it. If a material gap remains, change method or fix its cause. Respect deliberate polling and explicit limits. Reconcile any uncertain write by reading its effect.";
+const STALLED: &str = "[auto] Workflow check. The same source returned identical evidence again. Reuse that evidence. For a remaining local fact inspect the active local state directly and keep private details out of search. If independent evidence already shows the requested state, finish without rewriting it. If a material gap remains, change method or fix its cause. Respect deliberate polling and explicit limits. Reconcile any uncertain write by reading its effect.";
+
+/// Different query wording may still return the same page of links. Compare
+/// the returned body byte for byte, not the echoed query or just the title.
+/// Keep identity and transport options. Do not compare distinct operations on
+/// multiplexed tools, pollers, terminal commands, failures or empty listings.
+fn search_body<'a>(name: &str, args: &serde_json::Value, content: &'a str) -> Option<&'a str> {
+    if !any(name, "search|lookup|find_") || name == "mcp" {
+        return None;
+    }
+    let keys = args.as_object()?;
+    if !keys.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "query" | "text" | "q" | "intent" | "num_results"
+        )
+    }) {
+        return None;
+    }
+    let query = ["query", "text", "q"]
+        .iter()
+        .find_map(|k| args.get(*k)?.as_str())?;
+    if query.trim().is_empty() || query.len() > 2048 {
+        return None;
+    }
+    let body = content
+        .strip_prefix("Search results for: ")
+        .and_then(|s| s.strip_prefix(query))
+        .and_then(|s| s.strip_prefix("\n\n"))
+        .unwrap_or(content);
+    any(body, "https://|http://").then_some(body)
+}
 
 /// Bounded comparison of tool identity, actual arguments and actual result.
 /// Ignore polling, turns with a new owner message and validations separated
@@ -727,10 +730,24 @@ fn repeated(history: &[StoredMessage], start: &str) -> bool {
                     {
                         continue;
                     }
-                    let entry = (name, input, content, is_error);
-                    let previous = recent.iter().filter(|v| **v == entry).count();
-                    same = previous >= if *is_error == Some(true) { 1 } else { 2 };
+                    let listing = if *is_error == Some(true) {
+                        None
+                    } else {
+                        search_body(name, input, content)
+                    };
+                    let entry = (name, input, content, is_error, listing);
                     recent.push(entry);
+                    let previous = recent[..recent.len() - 1]
+                        .iter()
+                        .filter(|v| {
+                            **v == entry
+                                || (listing.is_some()
+                                    && v.0 == name
+                                    && v.4 == listing
+                                    && v.1.get("num_results") == input.get("num_results"))
+                        })
+                        .count();
+                    same = previous >= if *is_error == Some(true) { 1 } else { 2 };
                 }
                 _ => (),
             }
@@ -782,7 +799,7 @@ fn localized(message: &'static str, russian: bool) -> &'static str {
             "[auto] Одна операция не удалась. Если это мешает цели, смени способ и выполни доступную проверку сейчас. При неясном исходе записи сначала выясни эффект чтением. Учитывай уже проверенные результаты. Не передавай свою проверку владельцу. Соблюдай его ограничения и ответь на его языке."
         }
         STALLED => {
-            "[auto] Повторная операция дала тот же результат. Если цель уже достигнута, заверши без лишней записи. Если остался пробел, поменяй метод или исправь причину в пределах полномочий. Для записи с неясным исходом сначала выясни эффект чтением. Сохрани осмысленное ожидание и явные ограничения."
+            "[auto] Повторная операция дала тот же результат. Используй уже найденное. Если остался локальный вопрос, переходи к действующему состоянию установки без внешнего поиска. Если цель уже достигнута, заверши без лишней записи. Если остался пробел, поменяй метод или исправь причину в пределах полномочий. Для записи с неясным исходом сначала выясни эффект чтением. Сохрани осмысленное ожидание и явные ограничения."
         }
         _ => message,
     }
@@ -1182,6 +1199,42 @@ mod tests {
         h.extend(pair("feed_rebuild", "", "ok", false));
         h.extend(pair("ask_dragon", "", r#"{"state":"pending"}"#, false));
         assert_eq!(gap(Goal::General, &h), None);
+    }
+
+    #[test]
+    fn rephrasing_a_search_does_not_make_the_same_results_new() {
+        fn search(query: &str, url: &str, options: serde_json::Value) -> [StoredMessage; 2] {
+            let content =
+                format!("Search results for: {query}\n\n1. **Title**\n   {url}\n   Body.");
+            let mut items = pair("websearch", "", &content, false);
+            if let ContentBlock::ToolUse { input, .. } = &mut items[0].content[0] {
+                *input = options;
+                input["query"] = json!(query);
+            }
+            items
+        }
+        let url = "https://example.invalid/edition";
+        let mut h = Vec::from(search("q1", url, json!({})));
+        h.extend(pair("read", "notes", "short", false));
+        h.extend(search("q2", url, json!({})));
+        assert!(!repeated(&h, "first"));
+        let mut unique = h.clone();
+        unique.extend(search("q3", "https://example.invalid/new", json!({})));
+        assert!(!repeated(&unique, "first"));
+        let mut multi = h.clone();
+        multi.extend(search("q3", url, json!({"server":"other"})));
+        assert!(!repeated(&multi, "first"));
+        let mut limit = h.clone();
+        limit.extend(search("q3", url, json!({"num_results":50})));
+        assert!(!repeated(&limit, "first"));
+        h.extend(search("q3", url, json!({})));
+        assert!(repeated(&h, "first"));
+        h.extend(pair("publish", "notes", "saved", false));
+        h.extend(search("q4", url, json!({})));
+        assert!(!repeated(&h, "first"));
+        assert!(search_body("websearch", &json!({"query":"p"}), "Nothing yet").is_none());
+        assert!(search_body("catalog_read", &json!({"text":"a"}), url).is_none());
+        assert!(search_body("document_search", &json!({"query":"p"}), url).is_some());
     }
 
     #[test]

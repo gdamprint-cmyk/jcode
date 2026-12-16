@@ -68,6 +68,7 @@ impl Agent {
         // Bounded budget for re-issuing a request after a transient stream
         // error. Reset whenever a request completes normally.
         let mut stream_error_retries = 0u32;
+        let mut receipts = super::streaming::ToolReceipts::default();
 
         'turn_loop: loop {
             self.ensure_creation_policy_provider()?;
@@ -338,7 +339,6 @@ impl Agent {
             let mut usage_cache_creation: Option<u64> = None;
             let mut usage_recorder = StreamUsageRecorder::new(&self.session.id);
             let mut saw_message_end = false;
-            let mut receipts = super::streaming::ToolReceipts::default();
             let mut executed_native_tool = false;
             let mut stop_reason: Option<String> = None;
             let mut sdk_tool_results: std::collections::HashMap<String, (String, bool)> =
@@ -439,9 +439,9 @@ impl Agent {
                         return Err(e);
                     }
                     Err(e) => {
-                        self.record_failed_account_route(&e.to_string());
                         usage_recorder.finish();
-                        let err_str = e.to_string();
+                        let err_str = crate::util::format_error_chain(&e);
+                        self.record_failed_account_route(&err_str);
                         if self.try_auto_compact_after_context_limit(&err_str) {
                             log_agent_provider_stream_lifecycle(
                                 logging::LogLevel::Warn,
@@ -490,15 +490,24 @@ impl Agent {
                             let _ = event_tx.send(self.take_recovery_compaction_event());
                             break;
                         }
-                        // A transport-level failure is transient by
-                        // definition: the request never produced an answer.
-                        // Re-issue it, bounded, instead of ending the turn.
-                        if super::response_recovery::is_transient_stream_error(&err_str)
+                        // Never retry a committed attempt or a draft without
+                        // ownership. Retain bounded recovery for a safe transport failure.
+                        if !executed_native_tool && !saw_message_end
+                            && !self.provider.handles_tools_internally()
+                            && super::response_recovery::is_transient_stream_error(&err_str)
                             && stream_error_retries
                                 < super::response_recovery::MAX_STREAM_ERROR_RETRIES
                         {
                             stream_error_retries += 1;
                             retry_after_stream_error = true;
+                            if !text_content.is_empty() || !tool_calls.is_empty() || !streaming_tools.is_empty()
+                                || reasoning_open || !reasoning_content.is_empty()
+                            {
+                                let _ = event_tx.send(ServerEvent::RetryRollback {
+                                    attempt: stream_error_retries + 1,
+                                    max: super::response_recovery::MAX_STREAM_ERROR_RETRIES + 1,
+                                });
+                            }
                             log_agent_provider_stream_lifecycle(
                                 logging::LogLevel::Warn,
                                 self,
@@ -1074,41 +1083,14 @@ impl Agent {
                         tool_name,
                         input,
                     } => {
-                        // Execute native tool and send result back to SDK bridge
-                        let ctx = ToolContext {
-                            session_id: self.session.id.clone(),
-                            message_id: self.session.id.clone(),
-                            tool_call_id: request_id.clone(),
-                            working_dir: self.working_dir().map(PathBuf::from),
-                            stdin_request_tx: self.stdin_request_tx.clone(),
-                            graceful_shutdown_signal: Some(self.graceful_shutdown.clone()),
-                            execution_mode: ToolExecutionMode::AgentTurn,
-                        };
-                        crate::telemetry::record_tool_call();
-                        let tool_result = super::turn_streaming_mpsc::execute_with_background(
-                            self.registry.clone(),
-                            tool_name.clone(),
-                            ToolCall::normalize_input_to_object(input),
-                            ctx,
-                            self.soft_interrupt_queue(),
-                        )
-                        .await;
-                        if tool_result.is_err() {
-                            crate::telemetry::record_tool_failure();
-                        }
-                        let native_result = match tool_result {
-                            Ok(output) => NativeToolResult::success(request_id, output.output),
-                            Err(e) => NativeToolResult::error(request_id, e.to_string()),
-                        };
-                        if let Some(sender) = self.provider.native_result_sender() {
-                            // The provider can end its stream before the tool completes.
-                            // Keep the completed tool result in history, but expose the delivery failure.
-                            if let Err(error) = sender.send(native_result).await {
-                                logging::warn(&format!(
-                                    "Could not deliver native tool result to provider: {error}"
-                                ));
-                            }
-                        }
+                        anyhow::ensure!(
+                            !streaming_tools.contains_key(&request_id)
+                                && !tool_calls.iter().any(|tc| tc.id == request_id),
+                            "{}: native call duplicates a drafted tool",
+                            crate::network_retry::INFERENCE_NO_REPLAY
+                        );
+                        self.run_native_callback(&mut receipts, request_id, tool_name, input)
+                            .await?;
                     }
                     StreamEvent::UpstreamProvider { provider } => {
                         self.last_upstream_provider = Some(provider.clone());
@@ -1119,83 +1101,6 @@ impl Agent {
                         message,
                         retry_after_secs,
                     } => {
-                        usage_recorder.finish();
-                        self.checkpoint_relay_error(&message);
-                        if self.try_auto_compact_after_context_limit(&message) {
-                            log_agent_provider_stream_lifecycle(
-                                logging::LogLevel::Warn,
-                                self,
-                                "stream_event_retry_after_compaction",
-                                api_start,
-                                vec![
-                                    ("mode", "mpsc".to_string()),
-                                    ("error", message.clone()),
-                                    (
-                                        "context_limit_retries",
-                                        (context_limit_retries + 1).to_string(),
-                                    ),
-                                ],
-                            );
-                            context_limit_retries += 1;
-                            if context_limit_retries > Self::MAX_CONTEXT_LIMIT_RETRIES {
-                                logging::warn(
-                                    "Context-limit compaction retry limit reached; giving up",
-                                );
-                                let _ = event_tx.send(ServerEvent::TurnStopped {
-                                    reason: crate::protocol::TurnStopReason::LimitReached,
-                                    message: format!(
-                                        "Context limit exceeded after {} compaction retries",
-                                        Self::MAX_CONTEXT_LIMIT_RETRIES
-                                    ),
-                                    provider_stop_reason: None,
-                                });
-                                return Err(anyhow::anyhow!(
-                                    "Context limit exceeded after {} compaction retries",
-                                    Self::MAX_CONTEXT_LIMIT_RETRIES
-                                ));
-                            }
-                            retry_after_compaction = true;
-                            let _ = event_tx.send(self.take_recovery_compaction_event());
-                            break;
-                        }
-                        // A transient stream error must not kill the turn: the
-                        // provider failed mid-stream, so the request never
-                        // produced an answer. Re-issue it, bounded.
-                        if super::response_recovery::is_transient_stream_error(&message)
-                            && stream_error_retries
-                                < super::response_recovery::MAX_STREAM_ERROR_RETRIES
-                        {
-                            stream_error_retries += 1;
-                            retry_after_stream_error = true;
-                            log_agent_provider_stream_lifecycle(
-                                logging::LogLevel::Warn,
-                                self,
-                                "stream_error_retry",
-                                api_start,
-                                vec![
-                                    ("mode", "mpsc".to_string()),
-                                    ("error", message.clone()),
-                                    ("stream_error_retries", stream_error_retries.to_string()),
-                                ],
-                            );
-                            break;
-                        }
-                        log_agent_provider_stream_lifecycle(
-                            logging::LogLevel::Error,
-                            self,
-                            "stream_event_error",
-                            api_start,
-                            vec![
-                                ("mode", "mpsc".to_string()),
-                                ("error", message.clone()),
-                                (
-                                    "retry_after_secs",
-                                    retry_after_secs
-                                        .map(|seconds| seconds.to_string())
-                                        .unwrap_or_else(|| "none".to_string()),
-                                ),
-                            ],
-                        );
                         return Err(StreamError::new(message, retry_after_secs).into());
                     }
                 }
@@ -1219,9 +1124,6 @@ impl Agent {
                 // transcript.
                 continue;
             }
-            // The request completed normally: the budget is refreshed so a
-            // later request in the same turn gets its own retries.
-            stream_error_retries = 0;
             if retry_after_compaction {
                 log_agent_provider_stream_lifecycle(
                     logging::LogLevel::Info,
@@ -1232,6 +1134,22 @@ impl Agent {
                 );
                 continue;
             }
+
+            self.checkpoint_receipts(&mut text_content, &mut tool_calls, &mut sdk_tool_results)?;
+            if self.is_graceful_shutdown() {
+                break 'turn_loop;
+            }
+            receipts.finish_attempt(
+                self.provider.as_ref(),
+                &mut tool_calls,
+                saw_message_end,
+                !streaming_tools.is_empty() || !sdk_tool_results.is_empty(),
+                stop_reason.as_deref(),
+            )?;
+            // Opening a stream is not success: the provider can reject the
+            // context in a later SSE error or terminate the body early.
+            context_limit_retries = 0;
+            stream_error_retries = 0;
 
             let api_elapsed = api_start.elapsed();
             logging::info(&format!(
@@ -1760,7 +1678,13 @@ impl Agent {
                     res = &mut tool_handle => {
                         tool_result = Some(tool_handoff::joined_tool(res));
                     }
-                    automatic = wait_for_tool_handoff(&bg_signal, &shutdown_signal, auto_background_allowed(&tc.name, &tc.input) && !tool_handoff::is_sdk_callback(self.session_id(), &tc.name), foreground_budget) => {
+                    _ = shutdown_signal.notified(), if foreground => {
+                        tool_handle.abort();
+                        tool_result = Some(Err(crate::tool::remote_exec::UnknownToolOutcome::new(
+                            "Tool wait interrupted before its receipt arrived."
+                        ).into()));
+                    }
+                    automatic = wait_for_tool_handoff(&bg_signal, &shutdown_signal, allow_background, foreground_budget), if !foreground => {
                         automatic_background = automatic;
                         if self.is_graceful_shutdown() && allow_reload_handoff {
                             tool_result = match tokio::time::timeout(
