@@ -24,6 +24,43 @@ use provider_init::ProviderChoice;
 #[path = "dispatch_debug_parent.rs"]
 mod debug_parent;
 use debug_parent::*;
+
+/// A disposable profile must keep its explicitly supplied environment. On
+/// Windows a registry refresh can silently re-enable live Hindsight and import
+/// unrelated integrations into a private server. Ordinary daemons (including
+/// Harbor handoffs) still need that refresh to pick up persistent edits.
+fn isolated_server_profile(
+    requested: Option<&str>,
+    home: Option<&std::path::Path>,
+    socket: Option<&std::path::Path>,
+) -> Result<bool> {
+    if requested != Some("1") {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        home.is_some_and(std::path::Path::is_absolute)
+            && socket.is_some_and(std::path::Path::is_absolute),
+        "JCODE_ISOLATED_PROFILE=1 requires absolute JCODE_HOME and JCODE_SOCKET"
+    );
+    Ok(true)
+}
+
+#[test]
+fn isolated_profile_is_explicit_and_requires_private_paths() {
+    let cwd = std::env::current_dir().unwrap();
+    let home = cwd.join("home");
+    let socket = cwd.join("runtime").join("work.sock");
+    for flag in [None, Some("0"), Some("true")] {
+        assert!(!isolated_server_profile(flag, Some(&home), Some(&socket)).unwrap());
+    }
+    assert!(isolated_server_profile(Some("1"), None, Some(&socket)).is_err());
+    assert!(isolated_server_profile(Some("1"), Some(&home), None).is_err());
+    let relative = std::path::Path::new("work.sock");
+    assert!(isolated_server_profile(Some("1"), Some(&home), Some(relative)).is_err());
+    assert!(isolated_server_profile(Some("1"), Some(relative), Some(&socket)).is_err());
+    assert!(isolated_server_profile(Some("1"), Some(&home), Some(&socket)).unwrap());
+}
+
 /// Optional configuration may be absent, but invalid Unicode is diagnostic.
 fn optional_env(key: &str) -> Option<String> {
     match jcode_env::var(key) {
@@ -312,13 +349,26 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             // config.toml and HKCU\Environment said true: inbound replies were
             // silently off after a landing. Refresh the persisted user
             // environment before anything reads the config.
-            let refreshed = crate::env::refresh_persisted_user_env("JCODE_");
-            if !refreshed.is_empty() {
-                crate::logging::info(&format!(
-                    "serve: refreshed persisted env keys: {}",
-                    refreshed.join(",")
-                ));
-                crate::config::invalidate_config_cache();
+            let isolated = isolated_server_profile(
+                optional_env("JCODE_ISOLATED_PROFILE").as_deref(),
+                jcode_env::var_os("JCODE_HOME")
+                    .as_deref()
+                    .map(std::path::Path::new),
+                jcode_env::var_os("JCODE_SOCKET")
+                    .as_deref()
+                    .map(std::path::Path::new),
+            )?;
+            if isolated {
+                crate::logging::info("serve: isolated profile, keeping process environment");
+            } else {
+                let refreshed = crate::env::refresh_persisted_user_env("JCODE_");
+                if !refreshed.is_empty() {
+                    crate::logging::info(&format!(
+                        "serve: refreshed persisted env keys: {}",
+                        refreshed.join(",")
+                    ));
+                    crate::config::invalidate_config_cache();
+                }
             }
             let serve_start = Instant::now();
             crate::env::set_var("JCODE_NON_INTERACTIVE", "1");
