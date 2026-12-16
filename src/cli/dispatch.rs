@@ -1367,7 +1367,7 @@ use server_lifecycle::{
 pub(crate) use server_lifecycle::{
     maybe_prompt_server_bootstrap_login, server_is_running, spawn_server, wait_for_resuming_server,
 };
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 use server_lifecycle::{spawn_lock_path, try_acquire_spawn_lock};
 
 /// Decide whether this session must run in self-dev mode.
