@@ -65,7 +65,7 @@ impl Tool for WebSearchTool {
                 "intent": super::intent_schema_property(),
                 "query": {
                     "type": "string",
-                    "description": "Search query."
+                    "description": "Use public terms. Keep credentials and private names, paths, fields and values out of searches. Check deployment state locally."
                 },
                 "num_results": {
                     "type": "integer",
