@@ -1,353 +1,373 @@
-//! Optional local, one-shot check at natural end of a user turn. This only
-//! requests more work from the model. It never calls tools, grants permission,
-//! repeats a write, or certifies success. No transcript is exported.
+//! Opt-in, per-turn outcome checks. A trace can reveal missing evidence,
+//! never grant authority or certify task success. Only static prompts can
+//! reach the model here. Tool output, paths and user data are never logged.
 use super::*;
 
-const VISUAL: &str = "[auto] Check the actual UI outcome before finishing. Work forward now. Match the requested app, profile, loaded build and target state. A build, file, PID or saved screenshot cannot show that the user sees the right thing. Use the next independent route when one fails (app API, DOM/UIA, private browser or test desktop with the actual build). Reproduce a missing state with safe positive and negative data, inspect the rendered result and bounds after the last change, exercise relevant controls and verify their effect. Repair and retest within scope. Don't send the user to take screenshots or do your checks. Respect explicit limits, authorization, privacy and live work. Skip any checks already satisfied. Never repeat a side effect to obtain proof.";
-const WORKFLOW: &str = "[auto] Check the reported malfunction end to end now. Treat a current failure report as a request to restore the affected workflow within existing authority. Health, port and login responses alone do not exercise it. Follow the actual client and its data path in the intended environment. If one route fails use independent evidence (app diagnostics, traces, a safe representative transaction, isolated replay). Fix a confirmed cause within scope, then repeat the affected operation safely. Respect explicit limits and existing access. Never bypass login, disrupt live work or repeat a side effect to get proof.";
+const RETRY: &str = "[auto] Outcome check. An attempted operation failed and a working route is still unclear. If it affects the requested result, continue now with a different permitted method, data source or isolated reproduction. Verify the end result. If the failure was expected or unrelated and the task is complete, finish. Preserve explicit limits. Never repeat an uncertain side effect, bypass access, or ask the owner to perform checks available to you.";
+const VERIFY: &str = "[auto] Outcome check. A change was accepted but the resulting behavior still needs an independent check. Use the actual consumer of the result, or a faithful isolated run with safe data. Acknowledge existing evidence. If a discrepancy remains, fix its cause within scope and repeat the check. Do useful work now. Do not repeat a side effect for proof, expand scope or override an explicit limit.";
+const VISUAL: &str = "[auto] Check the actual UI outcome before finishing. Confirm the requested app, loaded build and target state. If screen access fails use DOM, UIA, component rendering or an isolated copy of the real build. Reproduce the relevant populated and empty states safely. Inspect what is rendered and clipped after the last change, exercise applicable controls and verify the effect. Correct discrepancies and retest. Respect access, live work and explicit limits. Never repeat a side effect or assign your checks to the owner.";
+const WORKFLOW: &str = "[auto] Check the reported malfunction end to end now. Health, port and login responses alone do not exercise the affected operation. Follow the actual consumer and its data path. If one route fails switch to diagnostics, an authorized representative transaction or isolated replay. Reproducing a defect is the start of repair. Within scope fix the confirmed cause, then verify the affected operation safely. Respect explicit limits. Never bypass access or repeat a side effect for proof.";
 
-fn any(s: &str, words: &[&str]) -> bool {
-    words.iter().any(|word| s.contains(word))
+fn any(s: &str, terms: &str) -> bool {
+    terms.split('|').any(|term| s.contains(term))
 }
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Goal {
+    General,
     Visual,
     Workflow,
 }
-impl Goal {
-    pub(super) fn reminder(self) -> &'static str {
-        match self {
-            Goal::Workflow => {
-                "Если это текущая жалоба на сбой, цель — восстановленная операция. Найденная причина и воспроизведённый сбой означают, что пора чинить. В пределах задачи и полномочий исправь причину и добейся прохождения исходного сценария. Если он исправен, докажи это реальным путём данных. Явные ограничения и запрос только на разбор соблюдай. Защищай рабочие операции и доступ."
-            }
-            Goal::Visual => {
-                "Если задача про изменение или сбой интерфейса, доведи до работающего состояния на нужной поверхности. При отказе захвата экрана самостоятельно смени инструмент или воспроизведи ту же сборку изолированно. Найденное расхождение исправь и повтори проверку после последней правки. Осмотри отрисовку и границы, проверь состояние с данными и пустое. Соблюдай явные ограничения и полномочия."
-            }
-        }
-    }
-}
-
 fn goal(request: &str) -> Option<Goal> {
-    if request.len() > 12000 {
+    if request.len() > 32768 {
         return None;
     }
     let r = request.trim().to_lowercase();
     if r.is_empty()
-        || r.starts_with('[') && !r.starts_with("[image")
-        || r.starts_with('/')
-        || r.starts_with('<')
+        || r.starts_with(['/', '<'])
+        || (r.starts_with('[') && !r.starts_with("[image"))
         || matches!(
             r.trim_end_matches(['.', '!', '?']),
             "стой" | "стоп" | "stop" | "отмена" | "хватит"
         )
         || any(
             &r,
-            &[
-                "остановись",
-                "прекрати",
-                "ничего не делай",
-                "ничего не меняй",
-                "не трогай",
-                "не чини",
-                "не исправляй",
-                "только объясни",
-                "только диагност",
-                "только посмотри",
-                "только проверь",
-                "только разбор",
-                "разбери текст",
-                "без ремонта",
-                "только объяснение",
-                "только ответ",
-                "только анализ",
-                "только скажи",
-                "только план",
-                "без изменений",
-                "без правок",
-                "без проверки",
-                "не проверяй",
-                "do not change",
-                "don't change",
-                "do not fix",
-                "diagnosis only",
-                "diagnose only",
-                "read-only",
-                "explain only",
-                "stop working",
-                "no changes",
-                "не продолжай",
-            ],
+            "остановись|прекрати|ничего не делай|ничего не меняй|не трогай|не чини|не исправляй|только объясни|только диагност|только посмотри|только проверь|только скажи|только план|только разбор|только ответ|только анализ|без изменений|без правок|без проверки|без ремонта|не проверяй|do not change|don't change|do not fix|diagnosis only|diagnose only|read-only|explain only|stop working|no changes|не продолжай",
         )
     {
         return None;
     }
+    // Select evidence appropriate to the medium. The general route also
+    // works when neither the language nor the domain has special handling.
+    if any(
+        &r,
+        "сайт открывать нельзя|не открывай сайт|браузер не|без браузера|только json|только файл|без интерфейса|do not open|without a browser|no browser|no ui",
+    ) {
+        return Some(Goal::General);
+    }
     let symptom = any(
         &r,
-        &[
-            "отвалил",
-            "отъеха",
-            "отвали",
-            "сбоить",
-            "сломал",
-            "не пускает",
-            "недоступен",
-            "лежит",
-            "не открыва",
-            "перестал",
-            "не работа",
-            "не запуска",
-            "упал",
-            "недоступ",
-            "сломан",
-            "не груз",
-            "пропал",
-            "не вид",
-            "не появ",
-            "is down",
-            "broken",
-            "not working",
-            "missing",
-            "won't load",
-            "not showing",
-        ],
+        "отвалил|отъеха|отвали|сбоить|сломал|лежит|не открыва|перестал|не работа|не запуска|упал|недоступ|сломан|не груз|пропал|не вид|не появ|не пускает|is down|broken|not working|missing|won't load|not showing",
     );
-    let visual = any(
-        &r,
-        &[
-            "расширен",
-            "расгширен",
-            "дополнени",
-            "значок",
-            "карточк",
-            "интерфейс",
-            "кнопк",
-            "вёрстк",
-            "верстк",
-            "виджет",
-            "на экран",
-            "дракон",
-            "страниц",
-            "панель",
-            "панели",
-            "окошк",
-            "в окне",
-            "скриншот",
-            " ui ",
-            "визуал",
-            "frontend",
-            "button",
-            "extension",
-            "dialog",
-            "widget",
-            "layout",
-            "desktop pet",
-        ],
-    );
-    let web = any(
-        &r,
-        &[
-            "бекенд",
-            "бэкенд",
-            "выдача",
-            "выдачей",
-            "очередь",
-            "очереди",
-            "вебхук",
-            "выгрузк",
-            "бекэнд",
-            "сайт",
-            "шлюз",
-            "сервер",
-            "сервис",
-            "backend",
-            "website",
-            "gateway",
-            "service",
-            "server",
-            " api ",
-        ],
-    );
-    if symptom && web {
+    if symptom
+        && any(
+            &r,
+            "бекенд|бэкенд|бекэнд|сайт|шлюз|сервер|сервис|backend|website|gateway|service|server| api |выдача|выдачей|вебхук",
+        )
+    {
         return Some(Goal::Workflow);
     }
-    if visual
-        || (r.starts_with("[image")
+    if any(
+        &r,
+        "расширени|расширен.|расгширен|дополнение|интерфейс|кнопк|вёрстк|верстк|виджет|на экран|страниц|панель|панели|окошк|в окне|скриншот| ui |визуал|frontend|button|extension|dialog|widget|layout|desktop pet",
+    ) || r.starts_with("[image") && any(&r, "где|показыва|пропал|поехал|не так|не то")
+        || any(&r, "карточк|значок|дракон")
             && any(
                 &r,
-                &["где", "показыва", "пропал", "поехал", "не так", "не то"],
-            ))
+                "верх|показ|видно|отрис|цвет|анимац|меню|окно|вкладк|пропал",
+            )
     {
         return Some(Goal::Visual);
     }
-    None
+    Some(Goal::General)
+}
+
+#[derive(Debug)]
+pub(super) struct Turn {
+    id: String,
+    goal: Goal,
+    warned: bool,
+    retried: bool,
+    verified: bool,
+    through: usize,
+}
+impl Turn {
+    fn start(id: &str, goal: Goal) -> Self {
+        Self {
+            id: id.to_string(),
+            goal,
+            warned: false,
+            retried: false,
+            verified: false,
+            through: 0,
+        }
+    }
+
+    /// Cheap hint after a failure while the model still has the initiative.
+    /// The short-lived status is outside the static prompt cache.
+    pub(super) fn reminder(&self, history: &[StoredMessage]) -> &'static str {
+        let last_failed = history
+            .iter()
+            .rev()
+            .take(7)
+            .take_while(|m| m.id != self.id)
+            .any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(
+                        b,
+                        ContentBlock::ToolResult {
+                            is_error: Some(true),
+                            ..
+                        }
+                    )
+                })
+            });
+        if last_failed {
+            return "Сбой способа проверки сам по себе не подтверждает неисправность. До записи сравни факт и требуемый результат независимым способом. Если совпадают, сохрани их без перезаписи. Если есть расхождение, исправь в рамках задачи и проверь потребителя. Не повторяй тот же вызов без нового основания. После сомнительной записи сначала выясни эффект чтением.";
+        }
+        match self.goal {
+            Goal::Workflow => {
+                "Текущая жалоба на сбой обычно означает просьбу восстановить операцию, если она сломана. Проверь реальный путь данных. Воспроизведённый сбой означает, что пора исправить причину в пределах полномочий и повторно проверить результат. Явные ограничения и запрос только на разбор соблюдай."
+            }
+            Goal::Visual => {
+                "Для изменения или сбоя интерфейса проверь нужное приложение и загруженную версию. При отказе захвата смени маршрут или запусти ту же сборку изолированно. Осмотри отрисовку и границы, проверь состояния с данными и без. Исправь расхождение в рамках задачи и повтори проверку."
+            }
+            Goal::General => {
+                "Для практической задачи доведи до результата в месте его использования. До ремонта проверь расхождение. Уже правильное оставь как есть. После изменения проверь конечный эффект независимым наблюдением. Если проверка выявила неисправность, исправь причину в рамках задачи и повтори проверку. Уважай ограничения. Для обычного ответа не добавляй лишних действий."
+            }
+        }
+    }
+    fn next(&mut self, history: &[StoredMessage]) -> Option<&'static str> {
+        if self.verified || history.len() <= self.through {
+            return None;
+        }
+        if self.through > 0
+            && !history[self.through..].iter().any(|m| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            })
+        {
+            return None;
+        }
+        let msg = gap(self.goal, history)?;
+        self.through = history.len();
+        // A repaired failure can leave a new untested change. Allow one
+        // further check for this distinct phase, never a loop of reminders.
+        if msg == RETRY {
+            if self.retried {
+                return None;
+            }
+            self.retried = true;
+        } else {
+            self.verified = true;
+        }
+        Some(msg)
+    }
+}
+
+#[derive(Default)]
+struct Probe {
+    view: bool,
+    action: bool,
+    shallow: bool,
+    workflow: bool,
+    change: bool,
+    behavior: bool,
+    reads: bool,
+    source: bool,
+    command: bool,
+    asks: bool,
+    control: bool,
+    task: bool,
+}
+fn probe(name: &str, args: &serde_json::Value) -> Probe {
+    let mut p = Probe::default();
+    p.asks = matches!(
+        name,
+        "ask_dragon" | "ask_user" | "request_user_input" | "user_response"
+    );
+    p.control = p.asks
+        || matches!(
+            name,
+            "todo"
+                | "plan"
+                | "goal"
+                | "memory"
+                | "memory_search"
+                | "session_search"
+                | "conversation_search"
+                | "skill"
+                | "skill_manage"
+                | "load_tools"
+                | "agentgrep"
+                | "think"
+                | "schedule"
+                | "communicate"
+                | "swarm"
+        );
+    if p.control {
+        return p;
+    }
+    // Only route metadata, never intent labels, pasted source or prose.
+    let mut cmd = name.to_lowercase();
+    for key in [
+        "action",
+        "operation",
+        "method",
+        "tool",
+        "command",
+        "cmd",
+        "script",
+        "url",
+        "path",
+        "filePath",
+        "file_path",
+        "program",
+    ] {
+        if let Some(value) = args.get(key).and_then(|v| v.as_str()) {
+            cmd.push(' ');
+            cmd.extend(value.chars().take(2048).flat_map(char::to_lowercase));
+        }
+    }
+    let kind = cmd.split_whitespace().next().unwrap_or("");
+    p.command = any(kind, "bash|shell|exec|powershell|run_command") || kind == "bg";
+    let script = p.command || any(kind, "mcp|playwright");
+    p.reads = matches!(kind, "read" | "cat" | "view" | "read_file" | "file_read")
+        || any(
+            &cmd,
+            "get-content|read_text(|readfile|read_bytes(|select |read_|_read|_query|query_|fetch_|_fetch|show_|inspect_|_inspect|lookup|cat ",
+        );
+    p.change = matches!(
+        kind,
+        "write" | "edit" | "apply_patch" | "multiedit" | "file_write" | "patch"
+    ) || any(
+        kind,
+        "_save|save_|_update|update_|_rebuild|rebuild_|_write|write_|_patch|patch_|_deploy|deploy_|_replace|replace_|_install|install_|_repair|repair_|_publish|publish_|_configure|configure_|_create|create_|_move|_rename|_apply|apply_|_submit|submit_|_enqueue|enqueue_|_send|send_",
+    ) || script
+        && any(
+            &cmd,
+            "git apply|apply_patch|set-content|out-file|writealltext|write_text(|write_bytes(|writefile|copy-item|move-item|rename-item|restart-service|set-itemproperty|deploy.ps1|npm run deploy|dotnet publish|update-extension|systemctl restart|sed -i | update | insert into | cp | mv | > ",
+        );
+    // A file named "tests/verify" or "src/api/orders" is not an exercise.
+    // Keep ordinary source inspection out of the behavior/visual probes.
+    let inspect_source = matches!(
+        kind,
+        "read" | "cat" | "view" | "read_file" | "file_read" | "glob" | "grep" | "ls" | "find"
+    ) || p.command
+        && any(
+            &cmd,
+            "get-content|git diff|git show|git status| rg | cat | grep |type .",
+        )
+        && !any(
+            &cmd,
+            "pytest |cargo test|npm test|npm run test|dotnet test|playwright test|invoke-webrequest|curl ",
+        );
+    p.source = p.change
+        && (kind == "apply_patch"
+            || cmd.split_whitespace().any(|s| {
+                s.rsplit_once('.').is_some_and(|(_, ext)| {
+                    matches!(
+                        ext,
+                        "py" | "js"
+                            | "rs"
+                            | "ts"
+                            | "go"
+                            | "jsx"
+                            | "tsx"
+                            | "cs"
+                            | "cpp"
+                            | "html"
+                            | "css"
+                            | "xaml"
+                            | "ps1"
+                            | "java"
+                    )
+                })
+            }));
+    p.shallow = !p.reads
+        && any(
+            &cmd,
+            "/health|/status|healthz|get-nettcpconnection|netstat |test-netconnection|/login|_status|_health|ping ",
+        );
+    let client = any(kind, "browser|computer|playwright|desktop");
+    p.workflow = !inspect_source
+        && !p.shallow
+        && (any(&cmd, "/api/|/graphql|/orders|/queue|rpc/|e2e|workflow-test")
+            || client && any(&cmd, "snapshot|evaluate|locator|network|visible"));
+    p.view = client
+        || !inspect_source
+            && any(
+                &cmd,
+                "screenshot|snapshot|getboundingclientrect|getboundingbox|isvisible|is_visible|to_be_visible|playwright|ui automation|windowfrompoint|visual-test|visual_test|inspect-ui|jc-ui-proof|view_image|measure_layout|render_preview|inspect_render|render_view|inspect_window|_preview_frame",
+            );
+    p.action = p.view
+        && any(
+            &cmd,
+            "click|press|select|evaluate|visible|bounding|windowfrompoint|assert|visual-test|visual_test|inspect-ui|jc-ui-proof|measure_|render_|inspect_",
+        );
+    p.behavior = p.workflow
+        || p.view
+        || !inspect_source
+            && any(
+                &cmd,
+                "test|verify|validate|check_|_check|preview|render|inspect|assert|compare|simulate|open_|_open|invoke|_run|run_|replay|smoke|pytest|probe|reopen|evaluate|proof_|_proof",
+            );
+    p.task = !matches!(
+        kind,
+        "glob" | "grep" | "ls" | "list" | "find" | "tool_search"
+    );
+    p
 }
 
 #[derive(Default)]
 struct Trace {
     changed: bool,
+    source: bool,
+    checked: bool,
     rendered: bool,
     exercised: bool,
     shallow: bool,
     deep: bool,
     failed_view: bool,
+    failed: bool,
     waiting: bool,
     tool: bool,
 }
+
+// Consider top-level protocol evidence only. The nested contents of a
+// fixture (a hidden icon in an otherwise valid layout) can be unrelated.
 #[derive(Default)]
-struct Probe {
-    view: bool,
-    action: bool,
-    health: bool,
-    workflow: bool,
-    change: bool,
-    asks: bool,
+struct Outcome {
+    pending: bool,
+    failed: bool,
+    visible: Option<bool>,
+}
+fn outcome(text: &str) -> Outcome {
+    let mut o = Outcome::default();
+    let text = text.trim();
+    o.pending = matches!(text, "accepted" | "queued" | "pending" | "202 accepted");
+    if text.starts_with('{')
+        && let Ok(serde_json::Value::Object(m)) = serde_json::from_str(text)
+    {
+        let status = m
+            .get("status")
+            .or_else(|| m.get("state"))
+            .and_then(|v| v.as_str());
+        o.pending |= matches!(
+            status,
+            Some("accepted" | "queued" | "pending" | "running" | "in_progress" | "scheduled")
+        );
+        o.failed = matches!(status, Some("failed" | "error" | "timed_out"))
+            || ["passed", "ok", "success"]
+                .iter()
+                .any(|k| m.get(*k).and_then(|v| v.as_bool()) == Some(false));
+        o.visible = m.get("visible").and_then(|v| v.as_bool());
+    }
+    o
+}
+fn hands_back_check(history: &[StoredMessage]) -> bool {
+    let Some(m) = history.iter().rev().find(|m| !m.has_context_display_role()) else {
+        return false;
+    };
+    m.role==Role::Assistant && m.content.iter().any(|b|{
+        let ContentBlock::Text{text,..}=b else{return false};
+        let s=text.chars().take(1400).collect::<String>().to_lowercase();
+        any(&s,"экран недоступен|нет доступа к экрану|не могу проверить экран|не могу открыть браузер|не могу сделать скриншот|screen unavailable|cannot access the screen|can't access the screen")
+         || any(&s,"пришлите скрин|пришли скрин|проверь сам|проверьте сами|send a screenshot|check it yourself")
+            && any(&s,"не могу|не удалось|нет доступа|cannot|can't")
+    })
 }
 
-fn probe(name: &str, args: &serde_json::Value) -> Probe {
-    let mut p = Probe::default();
-    p.asks = matches!(name, "ask_dragon" | "ask_user" | "request_user_input");
-    p.change = matches!(
-        name,
-        "write" | "edit" | "apply_patch" | "multiedit" | "file_write"
-    );
-    if p.change || p.asks {
-        return p;
-    }
-    if !any(
-        name,
-        &[
-            "bash",
-            "shell",
-            "exec",
-            "browser",
-            "mcp",
-            "computer",
-            "image",
-            "screenshot",
-            "webfetch",
-            "playwright",
-            "bg",
-            "view",
-            "powershell",
-            "http",
-            "read",
-        ],
-    ) {
-        return p;
-    }
-    // Ignore intent strings. They describe expectations, never observations.
-    let cmd = args
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(key, _)| !matches!(key.as_str(), "intent" | "description" | "reason" | "stdin"))
-        .filter_map(|(_, v)| v.as_str())
-        .flat_map(|s| s.chars().chain([' ']))
-        .take(8192)
-        .collect::<String>()
-        .to_lowercase();
-    let is_client = any(name, &["browser", "computer", "playwright"]);
-    let script = any(
-        name,
-        &[
-            "bash",
-            "shell",
-            "exec",
-            "powershell",
-            "bg",
-            "mcp",
-            "playwright",
-        ],
-    );
-    p.health = name != "read"
-        && any(
-            &cmd,
-            &[
-                "/health",
-                "/status",
-                "healthz",
-                "get-nettcpconnection",
-                "netstat ",
-                "test-netconnection",
-                "/login",
-            ],
-        );
-    p.workflow = name != "read"
-        && !p.health
-        && (any(
-            &cmd,
-            &[
-                "/api/",
-                "/graphql",
-                "/orders",
-                "/queue",
-                "rpc/",
-                "e2e",
-                "workflow-test",
-            ],
-        ) || is_client
-            && any(
-                &cmd,
-                &["snapshot", "evaluate", "locator", "network", "visible"],
-            ));
-    p.change = script
-        && any(
-            &cmd,
-            &[
-                "git apply",
-                "apply_patch",
-                "set-content",
-                "writealltext",
-                "write_text(",
-                "copy-item",
-                "deploy.ps1",
-                "npm run deploy",
-                "dotnet publish",
-                "update-extension",
-            ],
-        );
-    p.view = is_client
-        || any(name, &["screenshot", "view_image"])
-        || any(
-            &cmd,
-            &[
-                "screenshot",
-                "snapshot",
-                "getboundingclientrect",
-                "getboundingbox",
-                "isvisible",
-                "is_visible",
-                "to_be_visible",
-                "playwright",
-                "ui automation",
-                "windowfrompoint",
-                "visual-test",
-                "visual_test",
-                "inspect-ui",
-                "jc-ui-proof",
-            ],
-        );
-    p.action = p.view
-        && any(
-            &cmd,
-            &[
-                "click",
-                "press",
-                "select",
-                "evaluate",
-                "visible",
-                "bounding",
-                "windowfrompoint",
-                "assert",
-                "visual-test",
-                "visual_test",
-                "inspect-ui",
-                "jc-ui-proof",
-            ],
-        );
-    p
-}
 fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
     let mut t = Trace::default();
     let mut pending = HashMap::new();
@@ -356,8 +376,9 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
         if m.has_context_display_role() {
             continue;
         }
-        if m.role == Role::User && m.content.iter().any(|b| matches!(b,ContentBlock::Text{text,..} if !text.trim().is_empty() && !text.starts_with("[auto]"))) && !m.content.iter().any(|b| matches!(b,ContentBlock::ToolResult{..})) {
-            // A newer instruction, including a stop, wins over this turn's goal.
+        if m.role==Role::User && m.content.iter().any(|b|matches!(b,ContentBlock::Text{text,..} if !text.trim().is_empty()&&!text.starts_with("[auto]"))) &&
+            !m.content.iter().any(|b|matches!(b,ContentBlock::ToolResult{..})){
+            // Never override a newer user message, even with a previous failure.
             return None;
         }
         for b in &m.content {
@@ -376,97 +397,95 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                     let Some(p) = pending.remove(tool_use_id.as_str()) else {
                         continue;
                     };
-                    let output = content
+                    allow_image = false;
+                    if p.asks {
+                        t.waiting = *is_error != Some(true)
+                            && !any(content, "\"answered\"|\"canceled\"|\"expired\"");
+                        continue;
+                    }
+                    if p.control || !p.task {
+                        continue;
+                    }
+                    let out = content
                         .chars()
                         .take(3072)
                         .collect::<String>()
                         .to_lowercase();
+                    let state = outcome(&out);
+                    let observed = !out.trim().is_empty() && !state.pending;
                     let failed = *is_error == Some(true)
-                        || any(
-                            &output,
-                            &[
-                                "access denied",
-                                "permission denied",
-                                "refused",
-                                "timed out",
-                                "unavailable",
-                                "нет доступа",
-                                "недоступен",
-                                "\"ok\":false",
-                                "\"ok\": false",
-                                "traceback (most recent call",
-                                "failed to capture",
-                                "not connected",
-                            ],
-                        );
+                        || state.failed
+                        || p.behavior
+                            && any(
+                                &out,
+                                "test result: failed|assertionerror:|tests failed: 1|failed assertions:",
+                            )
+                        || (!p.reads
+                            && any(
+                                &out,
+                                "access denied|permission denied|connection refused|timed out|screen unavailable|нет доступа|недоступен|\"ok\":false|\"ok\": false|traceback (most recent call|failed to capture|not connected|command not found|not recognized as|\"success\":false|\"success\": false",
+                            ));
                     t.tool = true;
-                    t.shallow |= p.health;
+                    t.shallow |= p.shallow || p.workflow;
                     if p.workflow {
-                        t.shallow = true;
                         t.deep = !failed
-                            && !output.trim().is_empty()
+                            && observed
                             && !any(
-                                &output,
-                                &[
-                                    "/login",
-                                    "401 unauthorized",
-                                    "403 forbidden",
-                                    "войти через",
-                                    "502",
-                                    "500 internal",
-                                    "status 500",
-                                    "http 500",
-                                    "http/1.1 5",
-                                    "503 service",
-                                    "error:",
-                                    "failed",
-                                    "ошибка",
-                                    "timeout",
-                                    "status=500",
-                                    "\"status\":500",
-                                    "\"status\": 500",
-                                ],
+                                &out,
+                                "/login|401 unauthorized|403 forbidden|войти через|502 bad gateway|500 internal|status 500|http 500|http/1.1 5|503 service|error:|failed|ошибка|timeout|status=500|\"status\":500|\"status\": 500",
                             );
                     }
-                    allow_image = p.view && !failed;
                     if failed {
+                        t.failed = true;
                         if p.view {
-                            t.failed_view = true;
+                            t.failed_view = true
+                        }
+                        if (p.behavior && !p.shallow) || p.change {
+                            t.checked = false
+                        }
+                        if p.change {
+                            // A lost response may hide a completed write. Old checks,
+                            // including pre-write screenshots, no longer settle it.
+                            t.changed = true;
+                            t.rendered = false;
+                            t.exercised = false;
+                            t.deep = false;
                         }
                         continue;
                     }
-                    if p.asks && any(&output, &["pending", "queued", "waiting"]) {
-                        t.waiting = true;
-                    }
                     if p.change {
                         t.changed = true;
+                        t.source |= p.source;
+                        t.checked = false;
                         t.rendered = false;
                         t.exercised = false;
                         t.deep = false;
                         t.failed_view = false;
+                        t.failed = false;
                     }
-                    let observed = !output.trim().is_empty();
-
-                    if p.view && observed {
-                        t.exercised |= p.action;
-                        // A path or a mention of a screenshot is insufficient.
-                        if any(
-                            &output,
-                            &[
-                                "\"visible\":true",
-                                "\"visible\": true",
-                                "\"in_viewport\":true",
-                                "\"in_viewport\": true",
-                                "rendered bounds",
-                                "visual checks passed",
-                                "visual-proof ok",
-                                "\"onscreen\":true",
-                                "\"onscreen\": true",
-                                "\"isoffscreen\":false",
-                            ],
-                        ) {
-                            t.rendered = true;
-                            t.failed_view = false;
+                    if p.view {
+                        allow_image = true;
+                        if observed {
+                            t.exercised |= p.action;
+                            if state.visible == Some(false) {
+                                t.rendered = false;
+                                t.failed_view = true;
+                            } else if any(
+                                &out,
+                                "\"visible\":true|\"visible\": true|\"in_viewport\":true|\"in_viewport\": true|rendered bounds|visual checks passed|visual-proof ok|\"onscreen\":true|\"onscreen\": true|\"isoffscreen\":false",
+                            ) {
+                                t.rendered = true;
+                                t.failed_view = false;
+                            }
+                        }
+                    }
+                    if !p.shallow && observed && !p.change {
+                        let exercise = p.behavior && (!p.workflow || t.deep);
+                        // Acknowledgements, bookkeeping and a source listing after
+                        // a code change are weak substitutes for a running check.
+                        if exercise || (p.reads && !t.source) {
+                            t.checked = true;
+                            t.failed = false;
                         }
                     }
                 }
@@ -475,14 +494,23 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                 {
                     t.rendered = true;
                     t.failed_view = false;
+                    t.checked = true;
+                    t.failed = false;
                     allow_image = false;
                 }
                 _ => (),
             }
         }
     }
-    if t.waiting || !pending.is_empty() || !t.tool {
+    if t.waiting || !pending.is_empty() {
         return None;
+    }
+    if !t.tool {
+        return match goal {
+            Goal::Visual if hands_back_check(history) => Some(VISUAL),
+            Goal::Workflow if hands_back_check(history) => Some(WORKFLOW),
+            _ => None,
+        };
     }
     match goal {
         Goal::Workflow if t.shallow && !t.deep => Some(WORKFLOW),
@@ -491,6 +519,8 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
         {
             Some(VISUAL)
         }
+        _ if t.failed && !t.checked => Some(RETRY),
+        _ if t.changed && !t.checked => Some(VERIFY),
         _ => None,
     }
 }
@@ -510,15 +540,12 @@ impl Agent {
             && crate::storage::jcode_dir()
                 .is_ok_and(|h| h.join("tools/jc-health/finish.enabled").is_file())
         {
-            self.follow_through = Some((input_id.to_owned(), g));
+            self.follow_through = Some(Turn::start(input_id, g));
         }
     }
-
     pub(super) fn maybe_follow_through(&mut self, reason: Option<&str>) -> bool {
-        let Some((id, g)) = self.follow_through.take() else {
-            return false;
-        };
-        if self.is_graceful_shutdown()
+        if self.follow_through.is_none()
+            || self.is_graceful_shutdown()
             || self.has_soft_interrupts()
             || !matches!(
                 reason,
@@ -527,14 +554,26 @@ impl Agent {
         {
             return false;
         }
-        let tail = &self.session.messages;
-        let Some(start) = tail.iter().rposition(|m| m.id == id) else {
+        let Some(turn) = self.follow_through.as_mut() else {
             return false;
         };
-        let Some(message) = gap(g, &tail[start + 1..]) else {
+        let history = &self.session.messages;
+        let Some(start) = history.iter().rposition(|m| m.id == turn.id) else {
             return false;
         };
-        logging::info(&format!("WORKFLOW_FOLLOW_THROUGH gap={g:?}"));
+        let Some(message) = turn.next(&history[start + 1..]) else {
+            return false;
+        };
+        let label = if message == RETRY {
+            "method"
+        } else if message == VISUAL {
+            "visual"
+        } else if message == WORKFLOW {
+            "workflow"
+        } else {
+            "verification"
+        };
+        logging::info(&format!("WORKFLOW_FOLLOW_THROUGH gap={label}"));
         self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
@@ -548,6 +587,102 @@ impl Agent {
     }
 }
 
+const STALLED: &str = "[auto] Workflow check. The same operation produced the same result again with no intervening change. If independent evidence already shows the requested state, finish without rewriting it. If a material gap remains, change method or fix its cause. Respect deliberate polling and explicit limits. Reconcile any uncertain write by reading its effect.";
+
+/// Bounded comparison of tool identity, actual arguments and actual result.
+/// Ignore polling, turns with a new owner message and validations separated
+/// by a write. This hints once and never suppresses an authorized tool.
+fn repeated(history: &[StoredMessage], start: &str) -> bool {
+    let mut pending = HashMap::new();
+    let mut recent = Vec::new();
+    let mut same = false;
+    let tail = history.len().saturating_sub(20);
+    for m in &history[tail..] {
+        if m.id == start {
+            pending.clear();
+            recent.clear();
+            same = false;
+            continue;
+        }
+        if m.has_context_display_role() {
+            continue;
+        }
+        if m.role == Role::User
+            && m.content
+                .iter()
+                .any(|b| matches!(b,ContentBlock::Text{text,..} if !text.starts_with("[auto]")))
+            && !m
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        {
+            pending.clear();
+            recent.clear();
+            same = false;
+            continue;
+        }
+        for b in &m.content {
+            match b {
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } if m.role == Role::Assistant => {
+                    pending.insert(id.as_str(), (name.as_str(), input));
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => {
+                    let Some((name, input)) = pending.remove(tool_use_id.as_str()) else {
+                        continue;
+                    };
+                    let p = probe(name, input);
+                    if p.change {
+                        recent.clear();
+                        same = false;
+                        continue;
+                    }
+                    if p.control
+                        || any(name, "wait|poll|watch|sleep|bg|tail|stream")
+                        || content.len() > 8192
+                    {
+                        continue;
+                    }
+                    let entry = (name, input, content, is_error);
+                    let previous = recent.iter().filter(|v| **v == entry).count();
+                    same = previous >= if *is_error == Some(true) { 1 } else { 2 };
+                    recent.push(entry);
+                }
+                _ => (),
+            }
+        }
+    }
+    same && pending.is_empty()
+}
+impl Agent {
+    pub(super) fn notice_repeated_result(&mut self) {
+        if self.follow_through.is_none()
+            || self.is_graceful_shutdown()
+            || self.has_soft_interrupts()
+        {
+            return;
+        }
+        let Some(t) = self.follow_through.as_mut() else {
+            return;
+        };
+        if t.warned || !repeated(&self.session.messages, &t.id) {
+            return;
+        }
+        t.warned = true;
+        logging::info("WORKFLOW_FOLLOW_THROUGH gap=repeated");
+        self.queue_soft_interrupt(
+            STALLED.into(),
+            Vec::new(),
+            false,
+            SoftInterruptSource::System,
+        );
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +720,107 @@ mod tests {
             ),
         ]
     }
+
+    #[test]
+    fn write_with_lost_ack_requires_a_fresh_observation() {
+        let mut h = Vec::from(pair("queue_read", "", "[]", false));
+        h.extend(pair("order_submit", "", "connection lost", true));
+        h.extend(pair("service_status", "", "200", false));
+        assert_eq!(gap(Goal::General, &h), Some(RETRY));
+        h.extend(pair("queue_read", "", r#"[{"id":61}]"#, false));
+        assert_eq!(gap(Goal::General, &h), None);
+    }
+
+    #[test]
+    fn accepted_and_pending_do_not_verify_an_effect() {
+        let mut h = Vec::from(pair("apply_settings", "", "accepted", false));
+        h.extend(pair(
+            "preview_check",
+            "",
+            r#"{"status":"accepted","job":"j"}"#,
+            false,
+        ));
+        h.extend(pair(
+            "result_read",
+            "",
+            r#"{"state":"queued","job":"j"}"#,
+            false,
+        ));
+        assert_eq!(gap(Goal::General, &h), Some(VERIFY));
+        h.extend(pair(
+            "result_read",
+            "",
+            r#"{"state":"complete","job":"j","records":[1]}"#,
+            false,
+        ));
+        assert_eq!(gap(Goal::General, &h), None);
+        h.extend(pair("proof_check", "", r#"{"passed":false}"#, false));
+        h.extend(pair("bash", "pwd", "./", false));
+        assert_eq!(gap(Goal::General, &h), Some(RETRY));
+        h.extend(pair("proof_check", "", r#"{"passed":true}"#, false));
+        assert_eq!(gap(Goal::General, &h), None);
+    }
+
+    #[test]
+    fn reading_an_assertion_or_a_route_is_not_running_it() {
+        let mut h = Vec::from(pair("edit", "backend.js", "ok", false));
+        for (kind, cmd) in [
+            ("read", "tests/verify.spec.js"),
+            ("bash", "git diff tests/test_api.py"),
+            ("bash", "Get-Content ./tests/worker.test.js"),
+        ] {
+            h.extend(pair(kind, cmd, "test('passes')", false));
+            assert_eq!(gap(Goal::General, &h), Some(VERIFY), "{cmd}");
+        }
+        h.extend(pair(
+            "bash",
+            "cargo test",
+            "test result: FAILED. 1 failed",
+            false,
+        ));
+        assert_eq!(gap(Goal::General, &h), Some(RETRY));
+        h.extend(pair("bash", "cargo test", "8 passed", false));
+        assert_eq!(gap(Goal::General, &h), None);
+        h.extend(pair("bash", "curl /health", "200", false));
+        h.extend(pair("read", "src/api/orders.ts", "schema", false));
+        assert_eq!(gap(Goal::Workflow, &h), Some(WORKFLOW));
+    }
+
+    #[test]
+    fn do_not_accept_partial_visibility_or_a_dismissal_without_attempts() {
+        let mut h = Vec::from(pair("edit", "panel.css", "ok", false));
+        h.extend(pair(
+            "inspect_render",
+            "",
+            r#"{"visible":false,"decor":{"visible":true}}"#,
+            false,
+        ));
+        assert_eq!(gap(Goal::Visual, &h), Some(VISUAL));
+        h.extend(pair(
+            "inspect_render",
+            "",
+            r#"{"visible":true,"items":2}"#,
+            false,
+        ));
+        assert_eq!(gap(Goal::Visual, &h), None);
+        let handoff = [message(
+            Role::Assistant,
+            ContentBlock::Text {
+                text: "Не могу проверить экран. Пришлите скриншот.".to_string(),
+                cache_control: None,
+            },
+        )];
+        assert_eq!(gap(Goal::Visual, &handoff), Some(VISUAL));
+        let plain = [message(
+            Role::Assistant,
+            ContentBlock::Text {
+                text: "Расскажу, как устроена панель.".to_string(),
+                cache_control: None,
+            },
+        )];
+        assert_eq!(gap(Goal::Visual, &plain), None);
+        assert_eq!(gap(Goal::General, &plain), None);
+    }
     #[test]
     fn current_symptom_routine_repair_and_explicit_limits() {
         assert_eq!(goal("кажется бэкенд сайта отвалился"), Some(Goal::Workflow));
@@ -607,7 +843,6 @@ mod tests {
             "не трогай сайт, он упал",
             "сервер лежит, только диагностика",
             "explain only: broken server",
-            "В чём смысл жизни?",
             "[auto] проверь экран",
         ] {
             assert_eq!(goal(s), None, "{s}");
@@ -678,6 +913,79 @@ mod tests {
             gap(Goal::Visual, &pair("read", "readme", "ok", false)),
             None
         );
+    }
+    #[test]
+    fn applies_to_new_domains_and_leaves_direct_chat_alone() {
+        let g = goal("駐車券のCSVが壊れました").unwrap();
+        assert_eq!(g, Goal::General);
+        assert_eq!(gap(g, &[]), None);
+        let mut h = Vec::from(pair("batch_save", "rows", "accepted", false));
+        h.extend(pair("todo", "done", "ok", false));
+        assert_eq!(gap(g, &h), Some(VERIFY));
+        h.extend(pair("receipt_read", "rows", "[17,18]", false));
+        assert_eq!(gap(g, &h), None);
+        h.extend(pair("save_settings", "size", "ok", false));
+        assert_eq!(gap(g, &h), Some(VERIFY));
+        h.extend(pair("export_preview", "job", "valid archive", false));
+        assert_eq!(gap(g, &h), None);
+    }
+    #[test]
+    fn check_the_medium_and_reject_shallow_source_evidence() {
+        assert_eq!(
+            goal("карточка заказа в JSON. Сайт открывать нельзя"),
+            Some(Goal::General)
+        );
+        let mut h = Vec::from(pair("apply_patch", "worker.py", "ok", false));
+        h.extend(pair("read", "worker.py", "class Worker", false));
+        h.extend(pair("bash", "git status", "modified", false));
+        assert_eq!(gap(Goal::General, &h), Some(VERIFY));
+        h.extend(pair("bash", "pytest -q", "7 passed", false));
+        assert_eq!(gap(Goal::General, &h), None);
+    }
+    #[test]
+    fn failed_route_then_verify_a_real_fix_bounded_by_actual_progress() {
+        let mut t = Turn::start("origin", Goal::General);
+        let mut h = Vec::from(pair("scanner", "no flags", "not found", true));
+        assert_eq!(t.next(&h), Some(RETRY));
+        assert_eq!(t.next(&h), None);
+        h.extend(pair("other_scanner", "read status", "broken", true));
+        assert_eq!(t.next(&h), None);
+        h.extend(pair("save_mapping", "units", "ok", false));
+        assert_eq!(t.next(&h), Some(VERIFY));
+        h.extend(pair("save_mapping", "value", "ok", false));
+        assert_eq!(t.next(&h), None);
+    }
+    #[test]
+    fn dont_repeat_a_failed_side_channel_when_result_is_verified() {
+        let mut h = Vec::from(pair("catalog_read", "", "price 300 approved 300", false));
+        h.extend(pair("feed_read", "", "price 300", false));
+        h.extend(pair("price_panel", "", "offline", true));
+        assert_eq!(gap(Goal::General, &h), None);
+        let mut h = Vec::from(pair("catalog_save", "", "accepted", false));
+        h.extend(pair("feed_rebuild", "", "ok", false));
+        h.extend(pair("ask_dragon", "", r#"{"state":"pending"}"#, false));
+        assert_eq!(gap(Goal::General, &h), None);
+    }
+
+    #[test]
+    fn repeated_reads_and_identical_failed_routes_stop_being_useful() {
+        let mut h = Vec::from(pair("catalog_read", "same", "860", false));
+        h.extend(pair("catalog_read", "same", "860", false));
+        assert!(!repeated(&h, "user"));
+        h.extend(pair("catalog_read", "same", "860", false));
+        assert!(repeated(&h, "user"));
+        h.extend(pair("catalog_save", "different", "ok", false));
+        h.extend(pair("catalog_read", "same", "860", false));
+        assert!(!repeated(&h, "user"));
+        h.extend(pair("price_panel", "", "offline", true));
+        h.extend(pair("price_panel", "", "offline", true));
+        assert!(repeated(&h, "user"));
+        h.extend(pair("price_panel", "", "ready", false));
+        assert!(!repeated(&h, "user"));
+        for _ in 0..5 {
+            h.extend(pair("poll_job", "", "busy", false));
+        }
+        assert!(!repeated(&h, "user"));
     }
 }
 
@@ -807,6 +1115,44 @@ mod runtime_tests {
                 usize::from(enable)
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn follow_through_never_asks_for_an_unavailable_todo_tool() -> Result<()> {
+        let _lock = crate::storage::lock_test_env();
+        let dir = tempfile::tempdir()?;
+        let _home = EnvVarGuard::set("JCODE_HOME", dir.path());
+        let _disable = EnvVarGuard::set("JCODE_HOOKS_DISABLED", "1");
+        let mut agent = Agent::new(Arc::new(Script(AtomicUsize::new(0))), Registry::empty());
+        let nudge = super::super::interrupts::SwarmNudge::default();
+        for i in 0..9 {
+            let id = format!("q{i}");
+            agent.add_message(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "browser_fixture".into(),
+                    input: json!({}),
+                    thought_signature: None,
+                }],
+            );
+            agent.add_message(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: "ok".into(),
+                    is_error: None,
+                }],
+            );
+        }
+        let hidden = [ToolDefinition::new("browser_fixture", "test", json!({}))];
+        let visible = [ToolDefinition::new("todo", "test", json!({}))];
+        let len = agent.session.messages.len();
+        let _ = agent.take_post_tool_soft_interrupt(&nudge, &hidden);
+        assert_eq!(agent.session.messages.len(), len);
+        let _ = agent.take_post_tool_soft_interrupt(&nudge, &visible);
+        assert_eq!(agent.session.messages.len(), len + 1);
         Ok(())
     }
 }

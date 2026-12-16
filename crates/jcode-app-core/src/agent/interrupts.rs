@@ -681,7 +681,12 @@ impl Agent {
         swarm_nudge: &SwarmNudge,
         tools: &[ToolDefinition],
     ) -> PostToolInterruptOutcome {
-        self.maybe_queue_todo_adoption_nudge();
+        self.notice_repeated_result();
+        // A restricted client may expose only task-specific SDK tools.
+        // Do not ask it to call a tool it was not offered.
+        if tools.iter().any(|t| t.name == "todo") && !self.is_graceful_shutdown() {
+            self.maybe_queue_todo_adoption_nudge();
+        }
         self.maybe_queue_swarm_nudge(swarm_nudge, tools);
         let injected = self.inject_soft_interrupts();
         if !injected.is_empty() {

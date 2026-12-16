@@ -208,7 +208,7 @@ pub struct Agent {
     suppress_skill_review: bool,
     /// Ephemeral routing for this user turn only. Never part of persisted history.
     verified_turn: Option<verified_review::Turn>,
-    follow_through: Option<(String, follow_through::Goal)>,
+    follow_through: Option<follow_through::Turn>,
     /// The detached skill-review tasks, if any are running.
     ///
     /// The review must not hold the turn, so it runs as a detached task. But
