@@ -109,48 +109,60 @@ fn client_channel_is_pending(
         )
 }
 
-/// Reconnecting Windows terminals re-exec the current client as soon as the
+/// During a landing, Windows clients re-exec "current" as soon as the
 /// replacement accepts connections. The carrier cannot publish that client
-/// until it sees our identity. Keep the named pipe bound for its liveness
-/// probe and yield before starting the accept loop. The carrier still owns
-/// all channel writes. A dead carrier cannot keep the server from starting.
+/// until the daemon has published its identity. Older carriers briefly remove
+/// the journal while replacing it, so absence alone is not a commit signal.
+/// Keep the pipe bound for liveness probes without admitting clients early.
 #[cfg(windows)]
 pub(super) async fn await_client_activation() {
     use jcode_build_support as build;
     use std::time::{Duration, Instant};
-    let Ok(Some(tx)) = build::load_landing_transaction() else {
-        return;
-    };
     let Ok(Some(me)) = build::read_daemon_identity() else {
         return;
     };
-    let start = Instant::now();
+    let Ok(Some(target)) = build::read_shared_server_version() else {
+        return;
+    };
     let pid = std::process::id();
-    if !client_channel_is_pending(
-        &tx,
-        &me,
-        pid,
-        build::read_current_version().ok().flatten().as_deref(),
-    ) {
+    if me.pid != pid || !build::daemon_identity_matches_version(&me, &target) {
         return;
     }
-    let mut published = false;
-    while start.elapsed() < Duration::from_secs(2) {
-        tokio::time::sleep(Duration::from_millis(16)).await;
-        published = build::read_current_version().ok().flatten().as_deref()
-            == Some(tx.target_version.as_str());
-        if published
-            || !matches!(build::load_landing_transaction(),Ok(Some(next))
-            if next.started_at==tx.started_at && next.target_version==tx.target_version)
-        {
+    let start = Instant::now();
+    let published =
+        || build::read_current_version().ok().flatten().as_deref() == Some(target.as_str());
+    if published() {
+        return;
+    }
+    let Ok(lock) = build::landing_lock_path() else {
+        return;
+    };
+    let mut journal_gaps = 0;
+    // A crashed, cancelled or unrelated landing must not hold startup.
+    // Only the carrier ever changes the client channels.
+    while start.elapsed() < Duration::from_secs(10) && !published() {
+        let writer = std::fs::read_to_string(&lock)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        if !writer.is_some_and(jcode_sys::windows::is_process_running) {
             break;
         }
+        match build::load_landing_transaction() {
+            Ok(Some(tx)) => {
+                if tx.target_version != target || !client_channel_is_pending(&tx, &me, pid, None) {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => journal_gaps += 1,
+        }
+        tokio::time::sleep(Duration::from_millis(16)).await;
     }
     crate::logging::info(&format!(
-        "Landing client channel before accept: target={} published={} wait_ms={}",
-        tx.target_version,
-        published,
-        start.elapsed().as_millis()
+        "Landing client channel before accept: target={} published={} wait_ms={} journal_gaps={}",
+        target,
+        published(),
+        start.elapsed().as_millis(),
+        journal_gaps,
     ));
 }
 
@@ -199,5 +211,83 @@ mod tests {
         tx.handoff_requested_at = Some(now);
         tx.target_version = "deadbeef0".into();
         assert!(!client_channel_is_pending(&tx, &me, 27, None));
+    }
+
+    #[tokio::test]
+    async fn temporary_journal_gap_with_a_live_carrier_cannot_release_reconnecting_clients() {
+        use jcode_build_support as build;
+        use std::time::Duration;
+        let _guard = crate::storage::lock_test_env();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = jcode_env::EnvVarGuard::set("JCODE_HOME", dir.path());
+        let root = build::builds_dir().unwrap();
+        assert_eq!(root, dir.path().join("builds"));
+        let now = chrono::Utc::now();
+        let target = "aba123456";
+        let me = DaemonIdentity {
+            pid: std::process::id(),
+            exe: "shared-server".into(),
+            git_hash: target.into(),
+            version: "1.2.3-dev".into(),
+            started_at: now,
+        };
+        let tx = LandingTransaction {
+            target_version: target.into(),
+            phase: LandingPhase::HandoffRequested,
+            previous_current_version: None,
+            previous_shared_server_version: None,
+            source_fingerprint: None,
+            started_at: now,
+            handoff_requested_at: Some(now),
+            last_step: None,
+        };
+        build::publish_daemon_identity(&me).unwrap();
+        let current = build::current_version_file().unwrap();
+        std::fs::write(&current, "bbb123456").unwrap();
+        std::fs::write(build::shared_server_version_file().unwrap(), target).unwrap();
+        let lock = build::LandingLock::try_acquire().unwrap().unwrap();
+        build::save_landing_transaction(&tx).unwrap();
+        let mut wait = std::pin::pin!(await_client_activation());
+        // Same future and same writer, including one non-readable revision.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2), &mut wait)
+                .await
+                .is_err()
+        );
+        build::clear_landing_transaction().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(70), &mut wait)
+                .await
+                .is_err()
+        );
+        std::fs::write(build::landing_journal_path().unwrap(), b"{").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(45), &mut wait)
+                .await
+                .is_err()
+        );
+        build::save_landing_transaction(&tx).unwrap();
+        std::fs::write(&current, target).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), &mut wait)
+            .await
+            .unwrap();
+
+        // A gap already present on the first read must be handled too.
+        std::fs::write(&current, "bbb123456").unwrap();
+        build::clear_landing_transaction().unwrap();
+        let mut fresh = std::pin::pin!(await_client_activation());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(55), &mut fresh)
+                .await
+                .is_err()
+        );
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(1), &mut fresh)
+            .await
+            .unwrap();
+        assert_eq!(
+            build::read_current_version().unwrap().as_deref(),
+            Some("bbb123456")
+        );
     }
 }
