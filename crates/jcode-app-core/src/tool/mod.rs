@@ -3,6 +3,8 @@ pub(crate) const BACKGROUND_WAIT_GUIDANCE: &str = "While this task runs, try to 
 mod agentgrep;
 pub mod ambient;
 pub mod applet;
+#[cfg(windows)]
+pub(crate) mod ask_dragon;
 mod apply_patch;
 mod bash;
 mod batch;
@@ -536,6 +538,10 @@ impl Registry {
             );
             Self::insert_tool_timed(&mut m, &mut timings, "todo", todo::TodoTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "bg", bg::BgTool::new);
+            #[cfg(windows)]
+            if ask_dragon::root().is_some() {
+                Self::insert_tool_timed(&mut m, &mut timings, "ask_dragon", ask_dragon::AskDragon::new);
+            }
             Self::insert_tool_timed(
                 &mut m,
                 &mut timings,

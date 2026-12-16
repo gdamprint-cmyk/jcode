@@ -59,6 +59,8 @@ mod lifecycle;
 mod live_status;
 pub(crate) use live_status::CaptureStatus;
 mod live_turn;
+#[cfg(windows)]
+mod desktop_dragon;
 mod mobile_local;
 mod provider_control;
 mod reload;
@@ -1025,7 +1027,7 @@ impl Server {
         crate::mobile_runner::spawn_cloud_runner();
         // On the user's own computer, take messages the phone sends to
         // sessions running here (only while mobile sync is enabled).
-        mobile_local::spawn(mobile_local::DaemonSessions {
+        let local_sessions = mobile_local::DaemonSessions {
             sessions: Arc::clone(&self.sessions),
             soft_interrupt_queues: Arc::clone(&self.soft_interrupt_queues),
             swarm: live_turn::LiveTurnSwarmContext::new(
@@ -1035,7 +1037,12 @@ impl Server {
                 &self.event_counter,
                 &self.swarm_event_tx,
             ),
-        });
+        };
+        #[cfg(windows)]
+        if temporary_server_policy.is_none() {
+            desktop_dragon::spawn(local_sessions.clone());
+        }
+        mobile_local::spawn(local_sessions);
         Self::spawn_cloud_activity_keepalive(Arc::clone(&self.swarm_state.members));
 
         // Initialize the memory agent early so it's ready for all sessions
