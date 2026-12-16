@@ -5,6 +5,7 @@ mod cache_monitor_tests;
 mod compaction;
 mod conversation_reset;
 mod environment;
+mod follow_through;
 mod idle_hibernation;
 mod inline_tail;
 mod interrupts;
@@ -207,6 +208,7 @@ pub struct Agent {
     suppress_skill_review: bool,
     /// Ephemeral routing for this user turn only. Never part of persisted history.
     verified_turn: Option<verified_review::Turn>,
+    follow_through: Option<(String, follow_through::Goal)>,
     /// The detached skill-review tasks, if any are running.
     ///
     /// The review must not hold the turn, so it runs as a detached task. But
@@ -378,6 +380,7 @@ impl Agent {
             skill_review_enabled: None,
             suppress_skill_review: false,
             verified_turn: None,
+            follow_through: None,
             skill_review_tasks: Vec::new(),
             reasoning_effort_user_override: false,
             jarvis_default_effort_applied: false,

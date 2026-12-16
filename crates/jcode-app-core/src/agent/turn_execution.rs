@@ -390,6 +390,7 @@ impl Agent {
             self.begin_model_usage_turn(&input_id);
         }
         self.verified_turn = None;
+        self.follow_through = None;
         if starts_turn
             && matches!(
                 display_role,
@@ -397,6 +398,7 @@ impl Agent {
             )
         {
             self.begin_verified_turn(user_message, &input_id);
+            self.start_follow_through(user_message, &input_id);
         }
         self.session.save()
     }

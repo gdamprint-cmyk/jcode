@@ -196,6 +196,10 @@ impl Agent {
         split
             .dynamic_part
             .push_str(&crate::screen_context::dynamic_prompt(self.session_id()));
+        if let Some((_, goal)) = &self.follow_through {
+            split.dynamic_part.push_str("\n\n[owner workflow]\n");
+            split.dynamic_part.push_str(goal.reminder());
+        }
         // A verified lesson is a short, compiled-in advisory for this turn
         // only, outside the static cache prefix and the persisted transcript.
         if let Some(advice) = self.verified_turn.as_ref().and_then(|turn| turn.advice()) {

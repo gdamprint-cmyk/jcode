@@ -1522,6 +1522,12 @@ impl Agent {
                 )? {
                     NoToolCallOutcome::Break => {
                         if saw_message_end
+                            && !text_content.trim().is_empty()
+                            && self.maybe_follow_through(stop_reason.as_deref())
+                        {
+                            continue;
+                        }
+                        if saw_message_end
                             && !self.is_graceful_shutdown()
                             && let Some(event) = incomplete_turn_stop(stop_reason.as_deref())
                         {

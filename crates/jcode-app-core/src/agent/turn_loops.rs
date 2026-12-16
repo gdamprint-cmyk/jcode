@@ -1120,6 +1120,9 @@ impl Agent {
                 )? {
                     continue;
                 }
+                if !visible_text_is_empty && self.maybe_follow_through(stop_reason.as_deref()) {
+                    continue;
+                }
                 // Surface silent guardrail/refusal stops instead of returning
                 // an empty final answer with no explanation.
                 if let Some(notice) = Self::provider_guardrail_notice(
