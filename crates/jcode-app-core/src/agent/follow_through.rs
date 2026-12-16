@@ -75,6 +75,7 @@ fn goal(request: &str) -> Option<Goal> {
 pub(super) struct Turn {
     id: String,
     goal: Goal,
+    russian: bool,
     warned: bool,
     retried: bool,
     verified: bool,
@@ -85,6 +86,7 @@ impl Turn {
         Self {
             id: id.to_string(),
             goal,
+            russian: false,
             warned: false,
             retried: false,
             verified: false,
@@ -331,6 +333,7 @@ struct Outcome {
     pending: bool,
     failed: bool,
     visible: Option<bool>,
+    transaction: Option<bool>,
 }
 fn outcome(text: &str) -> Outcome {
     let mut o = Outcome::default();
@@ -351,6 +354,24 @@ fn outcome(text: &str) -> Outcome {
             || ["passed", "ok", "success"]
                 .iter()
                 .any(|k| m.get(*k).and_then(|v| v.as_bool()) == Some(false));
+        // A tool can have an arbitrary name. Use a real HTTP envelope when
+        // available. A health probe, authentication screen or job receipt is
+        // still just that, even when the response code is positive.
+        if let (Some(status), Some(path)) = (
+            m.get("status").and_then(|v| v.as_u64()),
+            m.get("path").and_then(|v| v.as_str()),
+        ) && path.starts_with('/')
+            && path.len() > 1
+            && !any(path, "/health|/ready|/ping|/status|/login|/auth/")
+            && let Some(body) = m.get("body")
+        {
+            o.pending |= status == 202
+                || body
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| matches!(s, "pending" | "accepted" | "queued"));
+            o.transaction = Some((200..300).contains(&status) && !body.is_null() && !o.pending);
+        }
         o.visible = m.get("visible").and_then(|v| v.as_bool());
     }
     o
@@ -426,9 +447,16 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                                 "access denied|permission denied|connection refused|timed out|screen unavailable|нет доступа|недоступен|\"ok\":false|\"ok\": false|traceback (most recent call|failed to capture|not connected|command not found|not recognized as|\"success\":false|\"success\": false",
                             ));
                     t.tool = true;
-                    t.shallow |= p.shallow || p.workflow;
-                    if p.workflow {
-                        t.deep = !failed
+                    let client_reply = if !p.reads && !p.shallow && !p.change {
+                        state.transaction
+                    } else {
+                        None
+                    };
+                    let workflow = p.workflow || client_reply.is_some();
+                    t.shallow |= p.shallow || workflow;
+                    if workflow {
+                        t.deep = client_reply != Some(false)
+                            && !failed
                             && observed
                             && !any(
                                 &out,
@@ -436,6 +464,17 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                             );
                     }
                     if failed {
+                        // An unavailable redundant capture does not undo a live
+                        // render and interaction already observed after the change.
+                        if p.view
+                            && !p.action
+                            && !p.change
+                            && t.rendered
+                            && t.exercised
+                            && !t.failed_view
+                        {
+                            continue;
+                        }
                         t.failed = true;
                         if p.view {
                             t.failed_view = true
@@ -480,7 +519,7 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                         }
                     }
                     if !p.shallow && observed && !p.change {
-                        let exercise = p.behavior && (!p.workflow || t.deep);
+                        let exercise = if workflow { t.deep } else { p.behavior };
                         // Acknowledgements, bookkeeping and a source listing after
                         // a code change are weak substitutes for a running check.
                         if exercise || (p.reads && !t.source) {
@@ -540,7 +579,9 @@ impl Agent {
             && crate::storage::jcode_dir()
                 .is_ok_and(|h| h.join("tools/jc-health/finish.enabled").is_file())
         {
-            self.follow_through = Some(Turn::start(input_id, g));
+            let mut turn = Turn::start(input_id, g);
+            turn.russian = request.chars().any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё'));
+            self.follow_through = Some(turn);
         }
     }
     pub(super) fn maybe_follow_through(&mut self, reason: Option<&str>) -> bool {
@@ -574,10 +615,11 @@ impl Agent {
             "verification"
         };
         logging::info(&format!("WORKFLOW_FOLLOW_THROUGH gap={label}"));
+        let instruction = localized(message, turn.russian);
         self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
-                text: message.to_string(),
+                text: instruction.to_string(),
                 cache_control: None,
             }],
             Some(StoredDisplayRole::System),
@@ -675,12 +717,37 @@ impl Agent {
         }
         t.warned = true;
         logging::info("WORKFLOW_FOLLOW_THROUGH gap=repeated");
+        let instruction = localized(STALLED, t.russian);
         self.queue_soft_interrupt(
-            STALLED.into(),
+            instruction.into(),
             Vec::new(),
             false,
             SoftInterruptSource::System,
         );
+    }
+}
+
+fn localized(message: &'static str, russian: bool) -> &'static str {
+    if !russian {
+        return message;
+    }
+    match message {
+        VISUAL => {
+            "[auto] Проверь результат в самом интерфейсе. Сверь приложение, профиль, загруженную сборку и состояние. После правки проверь видимость, обрезку, нажатие и его эффект. Если захват не работает, используй DOM, UIA, диагностику или ту же сборку в изоляции. Устрани найденные расхождения и повтори проверку. Учитывай уже полученные доказательства и ограничения. Сохрани доступ и работу пользователя. Итог дай на его языке."
+        }
+        WORKFLOW => {
+            "[auto] Проверь саму операцию. Health, порт и страница входа недостаточны. Проследи путь данных через потребителя. При отказе одного маршрута используй другой разрешённый или безопасное воспроизведение. Подтверждённый сбой исправь в рамках задачи и проверь результат. Сохрани действия пользователя и его ограничения. Не повторяй запись ради проверки. Итог дай на языке пользователя."
+        }
+        VERIFY => {
+            "[auto] Изменение принято. Проверь эффект у потребителя или в точном воспроизведении. Используй уже имеющиеся доказательства. Если есть расхождение, исправь его в пределах полномочий и повтори проверку. Не повторяй запись ради проверки. Уважай ограничения и язык пользователя."
+        }
+        RETRY => {
+            "[auto] Одна операция не удалась. Если это мешает цели, смени способ и выполни доступную проверку сейчас. При неясном исходе записи сначала выясни эффект чтением. Учитывай уже проверенные результаты. Не передавай свою проверку владельцу. Соблюдай его ограничения и ответь на его языке."
+        }
+        STALLED => {
+            "[auto] Повторная операция дала тот же результат. Если цель уже достигнута, заверши без лишней записи. Если остался пробел, поменяй метод или исправь причину в пределах полномочий. Для записи с неясным исходом сначала выясни эффект чтением. Сохрани осмысленное ожидание и явные ограничения."
+        }
+        _ => message,
     }
 }
 #[cfg(test)]
@@ -721,6 +788,54 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn a_structured_client_result_survives_auxiliary_probes() {
+        let mut h = Vec::from(pair(
+            "service_status",
+            "",
+            r#"{"status":200,"path":"/health","body":{"ok":true}}"#,
+            false,
+        ));
+        for data in [
+            r#"{"status":200,"path":"/health","body":{"ok":true}}"#,
+            r#"{"status":200,"path":"/login","body":{"ok":true}}"#,
+            r#"{"status":202,"path":"/lookup","body":{"id":42}}"#,
+            r#"{"status":200,"path":"/lookup","body":{"status":"pending"}}"#,
+            r#"{"status":500,"path":"/lookup","body":"failed"}"#,
+        ] {
+            h.extend(pair("desktop_rpc", "", data, false));
+            assert_eq!(gap(Goal::Workflow, &h), Some(WORKFLOW), "{data}");
+        }
+        let reply = r#"{"status":200,"path":"/lookup","body":{"rows":[{"id":42}]}}"#;
+        h.extend(pair("read", "tests.json", reply, false));
+        assert_eq!(gap(Goal::Workflow, &h), Some(WORKFLOW));
+        h.extend(pair("desktop_rpc", "", reply, false));
+        h.extend(pair("service_status", "", "ok", false));
+        assert_eq!(gap(Goal::Workflow, &h), None);
+        h.extend(pair("save_settings", "", "ok", false));
+        assert_eq!(gap(Goal::Workflow, &h), Some(WORKFLOW));
+        h.extend(pair("transport", "", reply, false));
+        assert_eq!(gap(Goal::Workflow, &h), None);
+    }
+    #[test]
+    fn alternative_render_evidence_remains_after_an_extra_screenshot_fails() {
+        let mut h = Vec::from(pair("edit", "style.css", "ok", false));
+        h.extend(pair(
+            "inspect_render",
+            "",
+            r#"{"visible":true,"clicked":true}"#,
+            false,
+        ));
+        h.extend(pair("operator_screenshot", "", "offline", true));
+        assert_eq!(gap(Goal::Visual, &h), None);
+        h.extend(pair("inspect_render", "", "offline", true));
+        assert_eq!(gap(Goal::Visual, &h), Some(VISUAL));
+        assert_eq!(localized(VERIFY, false), VERIFY);
+        for note in [VISUAL, WORKFLOW, VERIFY, RETRY, STALLED] {
+            assert!(localized(note, true).starts_with("[auto] "));
+            assert_ne!(localized(note, true), note);
+        }
+    }
     #[test]
     fn write_with_lost_ack_requires_a_fresh_observation() {
         let mut h = Vec::from(pair("queue_read", "", "[]", false));
@@ -1045,7 +1160,7 @@ mod runtime_tests {
                     },
                 ],
                 2 => {
-                    assert!(msgs.iter().flat_map(|m|m.content.iter()).any(|b| matches!(b,ContentBlock::Text{text,..} if text.contains("Check the actual UI outcome"))));
+                    assert!(msgs.iter().flat_map(|m|m.content.iter()).any(|b| matches!(b,ContentBlock::Text{text,..} if text.contains("Проверь результат в самом интерфейсе"))));
                     vec![
                         StreamEvent::TextDelta("Второй проход".into()),
                         StreamEvent::MessageEnd {
@@ -1102,18 +1217,7 @@ mod runtime_tests {
                 if enable { 3 } else { 2 },
                 "stream={streaming} enabled={enable}"
             );
-            assert_eq!(
-                agent
-                    .session
-                    .messages
-                    .iter()
-                    .filter(|m| m.has_context_display_role()
-                        && m.content
-                            .iter()
-                            .any(|b| matches!(b,ContentBlock::Text{text,..} if text==VISUAL)))
-                    .count(),
-                usize::from(enable)
-            );
+            assert_eq!(agent.session.messages.iter().filter(|m|m.has_context_display_role()&&m.content.iter().any(|b|matches!(b,ContentBlock::Text{text,..} if text==localized(VISUAL,true)))).count(),usize::from(enable));
         }
         Ok(())
     }
