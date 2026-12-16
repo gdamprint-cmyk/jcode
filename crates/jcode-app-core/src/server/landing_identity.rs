@@ -87,3 +87,117 @@ pub fn publish_identity_and_recover() {
         crate::logging::info(&format!("landing recovery at startup: {recovery:?}"));
     }
 }
+
+#[cfg(windows)]
+fn client_channel_is_pending(
+    transaction: &jcode_build_support::LandingTransaction,
+    identity: &DaemonIdentity,
+    pid: u32,
+    current: Option<&str>,
+) -> bool {
+    use jcode_build_support::{LandingPhase, daemon_identity_proves_version};
+    identity.pid == pid
+        && matches!(
+            transaction.phase,
+            LandingPhase::HandoffRequested | LandingPhase::DaemonVerified
+        )
+        && current != Some(transaction.target_version.as_str())
+        && daemon_identity_proves_version(
+            identity,
+            &transaction.target_version,
+            transaction.handoff_requested_at,
+        )
+}
+
+/// Reconnecting Windows terminals re-exec the current client as soon as the
+/// replacement accepts connections. The carrier cannot publish that client
+/// until it sees our identity. Keep the named pipe bound for its liveness
+/// probe and yield before starting the accept loop. The carrier still owns
+/// all channel writes. A dead carrier cannot keep the server from starting.
+#[cfg(windows)]
+pub(super) async fn await_client_activation() {
+    use jcode_build_support as build;
+    use std::time::{Duration, Instant};
+    let Ok(Some(tx)) = build::load_landing_transaction() else {
+        return;
+    };
+    let Ok(Some(me)) = build::read_daemon_identity() else {
+        return;
+    };
+    let start = Instant::now();
+    let pid = std::process::id();
+    if !client_channel_is_pending(
+        &tx,
+        &me,
+        pid,
+        build::read_current_version().ok().flatten().as_deref(),
+    ) {
+        return;
+    }
+    let mut published = false;
+    while start.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(16)).await;
+        published = build::read_current_version().ok().flatten().as_deref()
+            == Some(tx.target_version.as_str());
+        if published
+            || !matches!(build::load_landing_transaction(),Ok(Some(next))
+            if next.started_at==tx.started_at && next.target_version==tx.target_version)
+        {
+            break;
+        }
+    }
+    crate::logging::info(&format!(
+        "Landing client channel before accept: target={} published={} wait_ms={}",
+        tx.target_version,
+        published,
+        start.elapsed().as_millis()
+    ));
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use jcode_build_support::{LandingPhase, LandingTransaction};
+    #[test]
+    fn wait_only_for_own_verified_handoff_with_unpublished_clients() {
+        let now = chrono::Utc::now();
+        let mut tx = LandingTransaction {
+            target_version: "abc123456".to_owned(),
+            phase: LandingPhase::HandoffRequested,
+            previous_current_version: None,
+            previous_shared_server_version: None,
+            source_fingerprint: None,
+            started_at: now,
+            handoff_requested_at: Some(now),
+            last_step: None,
+        };
+        let me = DaemonIdentity {
+            pid: 27,
+            exe: "channel".into(),
+            git_hash: "abc123456".into(),
+            version: "1.2.3-dev".into(),
+            started_at: now,
+        };
+        assert!(client_channel_is_pending(&tx, &me, 27, Some("111111111")));
+        assert!(!client_channel_is_pending(&tx, &me, 26, None));
+        assert!(!client_channel_is_pending(&tx, &me, 27, Some("abc123456")));
+        tx.phase = LandingPhase::DaemonVerified;
+        assert!(client_channel_is_pending(&tx, &me, 27, None));
+        for phase in [
+            LandingPhase::Begun,
+            LandingPhase::SharedServerPrepared,
+            LandingPhase::ClientsActivated,
+        ] {
+            tx.phase = phase;
+            assert!(!client_channel_is_pending(&tx, &me, 27, None));
+        }
+        tx.phase = LandingPhase::HandoffRequested;
+        tx.handoff_requested_at = None;
+        assert!(!client_channel_is_pending(&tx, &me, 27, None));
+        tx.handoff_requested_at = Some(now + chrono::Duration::seconds(1));
+        assert!(!client_channel_is_pending(&tx, &me, 27, None));
+        tx.handoff_requested_at = Some(now);
+        tx.target_version = "deadbeef0".into();
+        assert!(!client_channel_is_pending(&tx, &me, 27, None));
+    }
+}

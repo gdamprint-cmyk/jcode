@@ -2136,6 +2136,10 @@ impl Server {
         // daemon whose identity is already published: the landing can then
         // prove what runs, instead of trusting a reload command's exit code.
         landing_identity::publish_identity_and_recover();
+        #[cfg(windows)]
+        if is_shared_socket(&self.socket_path) {
+            landing_identity::await_client_activation().await;
+        }
 
         crate::logging::info(&format!("Server listening on {:?}", self.socket_path));
         crate::logging::info(&format!("Debug socket on {:?}", self.debug_socket_path));
