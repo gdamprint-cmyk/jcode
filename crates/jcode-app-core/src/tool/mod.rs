@@ -12,6 +12,7 @@ mod bg;
 #[cfg(unix)]
 pub(crate) mod bridge_reload;
 mod browser;
+pub(crate) mod ui_audit;
 mod calendar;
 mod codemode;
 mod communicate;

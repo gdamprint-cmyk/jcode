@@ -3,13 +3,19 @@
 //! reach the model here. Tool output, paths and user data are never logged.
 use super::*;
 
+#[path = "operator.rs"]
+mod operator;
+
 // This opt-in guidance stays byte-identical across tool attempts, swarm
 // notifications and user requests. Evidence-specific checks happen in next().
-pub(super) const GUIDANCE: &str = "Для справки определи, что именно спросили. Расчёт и известный факт дай сразу, без инструментов. Публичную информацию проверь у первоисточника. Упоминание установки само по себе не требует её осмотра. Состояние установки проверяй только внутри неё. Даже при сомнении не отправляй в поиск внутренние имена, поля или значения. Если нужны обе части, сначала закончи публичную. Не смешивай действующие и отложенные значения. Как только данных достаточно, ответь. При ремонте подтверди расхождение, сохрани уже правильное и проверь результат исправления у потребителя. Жалоба на сбой обычно просит восстановить операцию, если она сломана. Health, порт и вход сами по себе этого не показывают. При правке интерфейса проверь активную сборку, отрисовку с данными и без них, границы и действие. При отказе захвата используй DOM или ту же сборку изолированно. Сбой способа проверки не повод для записи. Соблюдай явные ограничения. После сомнительной записи сначала выясни эффект чтением.";
+pub(super) const GUIDANCE: &str = "Для справки определи, что именно спросили. Расчёт и известный факт дай сразу, без инструментов. Публичную информацию проверь у первоисточника. Упоминание установки само по себе не требует её осмотра. Состояние установки проверяй только внутри неё. Даже при сомнении не отправляй в поиск внутренние имена, поля или значения. Если нужны обе части, сначала закончи публичную. Не смешивай действующие и отложенные значения. Как только данных достаточно, ответь. При ремонте подтверди расхождение, сохрани уже правильное и проверь результат исправления у потребителя. Жалоба на сбой обычно просит восстановить операцию, если она сломана. Health, порт и вход сами по себе этого не показывают. В интерфейсе после правки пройди путь пользователя на активной сборке с безопасными данными. На рабочей и узкой ширине проверь пустое, заполненное и второе повторяющееся поле или блок. Связанные шаги выполняй подряд в одной открытой форме. Сверяй сохранность предыдущего ввода. Посмотри снимок целиком. Для удобства нужны обычная прокрутка, попадание в цель и эффект клика. fill, подстановка файла и автопрокрутка этого не доказывают. В браузере доступен audit с tab_id. При отказе захвата используй DOM или ту же сборку изолированно. Сбой способа проверки не повод для записи. Соблюдай явные ограничения. После сомнительной записи сначала выясни эффект чтением.";
 
 const RETRY: &str = "[auto] Outcome check. An attempted operation failed and a working route is still unclear. If it affects the requested result, continue now with a different permitted method, data source or isolated reproduction. Verify the end result. If the failure was expected or unrelated and the task is complete, finish. Preserve explicit limits. Never repeat an uncertain side effect, bypass access, or ask the owner to perform checks available to you.";
 const VERIFY: &str = "[auto] Outcome check. A change was accepted but the resulting behavior still needs an independent check. Use the actual consumer of the result, or a faithful isolated run with safe data. Acknowledge existing evidence. If a discrepancy remains, fix its cause within scope and repeat the check. Do useful work now. Do not repeat a side effect for proof, expand scope or override an explicit limit.";
 const VISUAL: &str = "[auto] Check the actual UI outcome before finishing. Confirm the requested app, loaded build and target state. If screen access fails use DOM, UIA, component rendering or an isolated copy of the real build. Reproduce the relevant populated and empty states safely. Inspect what is rendered and clipped after the last change, exercise applicable controls and verify the effect. Correct discrepancies and retest. Respect access, live work and explicit limits. Never repeat a side effect or assign your checks to the owner.";
+const OPERATE: &str = "[auto] Check usability now at the requested and a narrower size on the current build. Use a disposable fixture with realistic content and a second item where applicable. Inspect the whole screenshot, reach the target by ordinary wheel input, verify elementFromPoint and the resulting state after a real pointer action. fill, forced clicks, file injection and auto-scroll may hide defects. Try browser audit with tab_id or use a local Playwright render. Repair confirmed defects and replay. Respect limits. Never perform a live transaction for proof.";
+const SEQUENCE: &str = "[auto] Every measured click began from a freshly opened page. The requested sequence may still lose earlier state. In a disposable session exercise the connected steps in one view. web_act already returns the new state. Check what persisted and what changed. Do not retry live side effects. Keep explicit limits.";
+const OBSTRUCTED: &str = "[auto] A geometry sample flagged a blocked control. Reproduce the same state and viewport from a fresh view. Check the center hit, normal scrolling and the resulting action in isolation. Inspect clipping and the actual receiving element. Fix relevant defects and repeat the sample. If intentional, verify the intended path. Respect user limits. Do not retry live side effects.";
 const WORKFLOW: &str = "[auto] Check the reported malfunction end to end now. Health, port and login responses alone do not exercise the affected operation. Follow the actual consumer and its data path. If one route fails switch to diagnostics, an authorized representative transaction or isolated replay. Reproducing a defect is the start of repair. Within scope fix the confirmed cause, then verify the affected operation safely. Respect explicit limits. Never bypass access or repeat a side effect for proof.";
 
 fn any(s: &str, terms: &str) -> bool {
@@ -19,6 +25,8 @@ fn any(s: &str, terms: &str) -> bool {
 pub(super) enum Goal {
     General,
     Visual,
+    Usability,
+    Journey,
     Workflow,
 }
 fn goal(request: &str) -> Option<Goal> {
@@ -52,6 +60,13 @@ fn goal(request: &str) -> Option<Goal> {
         &r,
         "отвалил|отъеха|отвали|сбоить|сломал|лежит|не открыва|перестал|не работа|не запуска|упал|недоступ|сломан|не груз|пропал|не вид|не появ|не пускает|is down|broken|not working|missing|won't load|not showing",
     );
+    if operator::requested(&r) {
+        return Some(if operator::continuous(&r) {
+            Goal::Journey
+        } else {
+            Goal::Usability
+        });
+    }
     if symptom
         && any(
             &r,
@@ -145,6 +160,7 @@ impl Turn {
 
 #[derive(Default)]
 struct Probe {
+    operator: operator::Observation,
     view: bool,
     action: bool,
     shallow: bool,
@@ -312,13 +328,17 @@ fn probe(name: &str, args: &serde_json::Value) -> Probe {
         && !p.shallow
         && (any(&cmd, "/api/|/graphql|/orders|/queue|rpc/|e2e|workflow-test")
             || client && any(&cmd, "snapshot|evaluate|locator|network|visible"));
+    p.operator = operator::Observation::probe(kind, &cmd, args, p.command, inspect_source);
     p.view = client
+        || p.operator.web_sample
+        || p.operator.image_file
         || !inspect_source
             && any(
                 &cmd,
                 "screenshot|snapshot|getboundingclientrect|getboundingbox|isvisible|is_visible|to_be_visible|playwright|ui automation|windowfrompoint|visual-test|visual_test|inspect-ui|jc-ui-proof|view_image|measure_layout|render_preview|inspect_render|render_view|inspect_window|_preview_frame",
             );
     p.action = p.view
+        && !p.operator.image_file
         && any(
             &cmd,
             "click|press|select|evaluate|visible|bounding|windowfrompoint|assert|visual-test|visual_test|inspect-ui|jc-ui-proof|measure_|render_|inspect_",
@@ -489,6 +509,7 @@ fn usable_document(body: &str) -> bool {
 
 fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
     let mut t = Trace::default();
+    let mut evidence = operator::Evidence::default();
     let mut pending = HashMap::new();
     let mut allow_image = false;
     for m in history {
@@ -558,6 +579,12 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                                 "access denied|permission denied|connection refused|timed out|screen unavailable|нет доступа|недоступен|\"ok\":false|\"ok\": false|traceback (most recent call|failed to capture|not connected|command not found|not recognized as|\"success\":false|\"success\": false",
                             ));
                     t.tool = true;
+                    if matches!(goal, Goal::Visual | Goal::Usability | Goal::Journey) {
+                        if p.change {
+                            evidence.invalidate();
+                        }
+                        evidence.read(&p.operator, content, observed && !failed);
+                    }
                     if let Some(url) = document {
                         if failed {
                             t.failed = true;
@@ -666,6 +693,7 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                     if allow_image && !data.is_empty() && m.role == Role::User =>
                 {
                     t.rendered = true;
+                    evidence.pixels = true;
                     t.failed_view = false;
                     t.checked = true;
                     t.failed = false;
@@ -677,6 +705,22 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
     }
     if t.waiting || !pending.is_empty() {
         return None;
+    }
+    if evidence.outstanding() {
+        return Some(OBSTRUCTED);
+    }
+    if goal == Goal::Journey && evidence.restarted_between_steps() {
+        return Some(SEQUENCE);
+    }
+    if matches!(goal, Goal::Usability | Goal::Journey) {
+        if !evidence.exercised() || t.failed_view {
+            return Some(OPERATE);
+        }
+        // A successful explicit pointer/readback probe after the most recent
+        // change can come from an external script with an arbitrary filename.
+        if !t.failed {
+            return None;
+        }
     }
     if !t.tool {
         return match goal {
@@ -733,6 +777,12 @@ impl Agent {
         };
         let label = if message == RETRY {
             "method"
+        } else if message == OPERATE {
+            "usability"
+        } else if message == SEQUENCE {
+            "sequence"
+        } else if message == OBSTRUCTED {
+            "hit-test"
         } else if message == VISUAL {
             "visual"
         } else if message == WORKFLOW {
@@ -903,6 +953,15 @@ fn localized(message: &'static str, russian: bool) -> &'static str {
         return message;
     }
     match message {
+        OPERATE => {
+            "[auto] Дожми проверку удобства на текущей сборке. Пройди путь человека с тестовыми данными на рабочей и узкой ширине. Если есть повторяющиеся блоки, заполни два. Осмотри весь снимок. Проверь достижимость колесом, что в точку клика попадает нужный элемент (elementFromPoint), и результат настоящего нажатия. fill, подстановка файла, force и автопрокрутка могут скрыть поломку. Используй browser audit с tab_id или Playwright в изоляции. Исправь подтверждённое и повтори. Береги живые данные. Соблюдай ограничения."
+        }
+        SEQUENCE => {
+            "[auto] Каждое проверенное нажатие было первым после открытия. Это оставляет пробел в связанном сценарии. На одноразовой копии пройди шаги подряд без переоткрытия формы между ними. web_act уже возвращает новое состояние. Проверь сохранность предыдущего ввода и новый результат. Соблюдай ограничения, не повторяй рабочие записи."
+        }
+        OBSTRUCTED => {
+            "[auto] Замер выявил перекрытие или обрезку. Повтори при том же размере и в том же состоянии с чистого открытия. Проверь, куда попадёт пользователь после обычной прокрутки, и эффект нажатия на тестовых данных. Осмотри границы родителей и соседей. Исправь помеху и повтори замер. Если перекрытие задумано, проверь штатный путь. Сохрани ограничения. Не повторяй рабочие операции для доказательства."
+        }
         VISUAL => {
             "[auto] Проверь результат в самом интерфейсе. Сверь приложение, профиль, загруженную сборку и состояние. После правки проверь видимость, обрезку, нажатие и его эффект. Если захват не работает, используй DOM, UIA, диагностику или ту же сборку в изоляции. Устрани найденные расхождения и повтори проверку. Учитывай уже полученные доказательства и ограничения. Сохрани доступ и работу пользователя. Итог дай на его языке."
         }
@@ -957,6 +1016,251 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    fn sample(width: u32, blocked: bool, partial: bool) -> String {
+        let issues = if blocked {
+            json!([{"reason":"wrong-control","n":1,"target":"button","by":"textarea","box":[320,24,90,31],"px":0}])
+        } else {
+            json!([])
+        };
+        let n = if blocked { 1 } else { 0 };
+        format!(
+            "JCODE_UI_AUDIT {}",
+            json!({"v":1,"viewport":[width,720],"checked":6,"hit":6-n,
+           "deferred":0,"blocked":n,"warnings":0,"partial":partial,"issues":issues})
+        )
+    }
+
+    fn call(name: &str, input: serde_json::Value, out: &str) -> [StoredMessage; 2] {
+        let [_, r] = pair(name, "", out, false);
+        [
+            message(
+                Role::Assistant,
+                ContentBlock::ToolUse {
+                    id: "call".into(),
+                    name: name.into(),
+                    input,
+                    thought_signature: None,
+                },
+            ),
+            r,
+        ]
+    }
+
+    fn pixels() -> StoredMessage {
+        message(
+            Role::User,
+            ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: "test-only".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn ten_images_and_automated_filling_do_not_prove_a_usable_path() {
+        let mut h = Vec::from(pair("apply_patch", "pane.css", "done", false));
+        h.extend(pair("bash", "node steps.mjs", "10/10 pass", false));
+        for n in 0..10 {
+            h.extend(call(
+                "read",
+                json!({"file_path":format!("shot-{n}.png")}),
+                "image",
+            ));
+            h.push(pixels());
+        }
+        h.extend(pair(
+            "bash",
+            "node playwright fill() setInputFiles() scrollIntoViewIfNeeded() assert(x)",
+            "{\"visible\":true}",
+            false,
+        ));
+        assert_eq!(gap(Goal::Usability, &h), Some(OPERATE));
+        h.extend(pair(
+            "bash",
+            "node playwright elementFromPoint() mouse.click()",
+            "ok",
+            false,
+        ));
+        assert_eq!(gap(Goal::Usability, &h), Some(OPERATE));
+        h.extend(pair("bash", "node verify.mjs assert(result)", "ok", false));
+        assert_eq!(gap(Goal::Usability, &h), None);
+        h.extend(pair("edit", "pane.css", "done", false));
+        assert_eq!(gap(Goal::Usability, &h), Some(OPERATE));
+        h.extend(pair(
+            "bash",
+            "node test.mjs",
+            "JCODE_UI_STEP pointer=hit effect=changed",
+            false,
+        ));
+        assert_eq!(gap(Goal::Usability, &h), Some(OPERATE));
+        h.extend(call("read", json!({"file_path":"after.PNG"}), "image"));
+        h.push(pixels());
+        assert_eq!(gap(Goal::Usability, &h), None);
+    }
+
+    #[test]
+    fn geometry_failure_survives_a_screenshot_and_a_different_viewport() {
+        let a = json!({"action":"audit","tab_id":3});
+        let mut h = Vec::from(call("browser", a.clone(), &sample(1280, true, false)));
+        h.extend(call(
+            "browser",
+            json!({"action":"screenshot","tab_id":3}),
+            "{\"visible\":true}",
+        ));
+        h.push(pixels());
+        assert_eq!(gap(Goal::Visual, &h), Some(OBSTRUCTED));
+        h.extend(pair("apply_patch", "ui.css", "done", false));
+        h.extend(call("browser", a.clone(), &sample(1920, false, false)));
+        h.extend(pair(
+            "bash",
+            "node test.mjs",
+            "JCODE_UI_STEP pointer=hit effect=changed",
+            false,
+        ));
+        assert_eq!(gap(Goal::Usability, &h), Some(OBSTRUCTED));
+        h.extend(call("browser", a.clone(), &sample(1280, false, true)));
+        assert_eq!(gap(Goal::Usability, &h), Some(OBSTRUCTED));
+        h.extend(call("browser", a, &sample(1280, false, false)));
+        assert_eq!(gap(Goal::Usability, &h), None);
+        h.extend(call(
+            "mcp__ui_fast__web_view",
+            json!({}),
+            &format!("{}\nIsolated Chromium", sample(1366, true, false)),
+        ));
+        assert_eq!(gap(Goal::Usability, &h), Some(OBSTRUCTED));
+        h.extend(call(
+            "mcp__ui_fast__web_act",
+            json!({"operator":true,"action":"click"}),
+            &format!(
+                "JCODE_UI_STEP pointer=hit effect=changed\n{}\nIsolated Chromium",
+                sample(1366, false, false)
+            ),
+        ));
+        assert_eq!(gap(Goal::Usability, &h), None);
+    }
+
+    #[test]
+    fn verify_the_same_tab_and_populated_state_and_accept_mcp_wrappers() {
+        let a = json!({"action":"audit","tab_id":4});
+        let mut h = Vec::from(call("browser", a.clone(), &sample(850, true, false)));
+        h.extend(call(
+            "browser",
+            json!({"action":"audit","tab_id":5}),
+            &sample(850, false, false),
+        ));
+        h.extend(call("browser",a.clone(),"JCODE_UI_AUDIT {\"v\":1,\"viewport\":[850,720],\"checked\":1,\"hit\":1,\"deferred\":0,\"blocked\":0,\"warnings\":0,\"partial\":false,\"issues\":[]}"));
+        assert_eq!(gap(Goal::Usability, &h), Some(OBSTRUCTED));
+        h.extend(call("browser", a, &sample(850, false, false)));
+        assert_eq!(gap(Goal::Usability, &h), Some(OPERATE));
+        h.extend(call(
+            "mcp",
+            json!({"action":"call","server":"ui-fast","tool":"web_view","arguments":{}}),
+            &sample(960, true, false),
+        ));
+        assert_eq!(gap(Goal::Usability, &h), Some(OBSTRUCTED));
+        h.extend(call("mcp_call",json!({"server":"ui-fast","tool":"web_act","arguments":{"operator":true,"action":"click"}}),
+           &format!("JCODE_UI_STEP pointer=hit effect=changed\n{}\nIsolated Chromium", sample(960,false,false))));
+        assert_eq!(gap(Goal::Usability, &h), None);
+        h.extend(pair(
+            "bash",
+            "node test.mjs mouse.click() elementFromPoint()",
+            "ok",
+            false,
+        ));
+        assert_eq!(gap(Goal::Usability, &h), Some(OPERATE));
+    }
+
+    #[test]
+    fn separate_fresh_clicks_do_not_prove_a_requested_sequence() {
+        let act = |n| {
+            call(
+                "mcp__ui_fast__web_act",
+                json!({"action":"click","operator":true}),
+                &format!(
+                    "JCODE_UI_STEP pointer=hit effect=changed\nJCODE_UI_SEQUENCE {n}\n{}\nIsolated Chromium",
+                    sample(950, false, false)
+                ),
+            )
+        };
+        let mut h = Vec::from(act(1));
+        h.extend(act(1));
+        assert_eq!(gap(Goal::Journey, &h), Some(SEQUENCE));
+        assert_eq!(gap(Goal::Usability, &h), None);
+        h.extend(act(2));
+        assert_eq!(gap(Goal::Journey, &h), None);
+        h.extend(pair("edit", "main.css", "ok", false));
+        h.extend(act(1));
+        h.extend(act(1));
+        assert_eq!(gap(Goal::Journey, &h), Some(SEQUENCE));
+        h.extend(call(
+            "mcp__ui_fast__web_view",
+            json!({}),
+            &format!("{}\nJCODE_UI_SEQUENCE 2", sample(950, false, false)),
+        ));
+        assert_eq!(gap(Goal::Journey, &h), Some(SEQUENCE));
+        h.extend(act(2));
+        assert_eq!(gap(Goal::Journey, &h), None);
+    }
+
+    #[test]
+    fn geometry_does_not_interpret_page_content_or_override_stop_or_pending() {
+        let mut h = Vec::from(call(
+            "browser",
+            json!({"action":"snapshot"}),
+            &sample(1280, true, false),
+        ));
+        h.extend(call(
+            "read",
+            json!({"file_path":"README.md"}),
+            &sample(1280, true, false),
+        ));
+        h.extend(pair(
+            "bash",
+            "Get-Content playwright.sample",
+            &sample(1280, true, false),
+            false,
+        ));
+        h.extend(call(
+            "mcp__ui_fast__web_view",
+            json!({}),
+            &format!(
+                "{}\nIsolated Chromium\n{}",
+                sample(1200, false, false),
+                sample(1280, true, false)
+            ),
+        ));
+        assert_eq!(gap(Goal::Visual, &h), None);
+        h.extend(pair(
+            "bash",
+            "node check.mjs",
+            &sample(1280, true, false),
+            true,
+        ));
+        assert_eq!(gap(Goal::Usability, &h), Some(OBSTRUCTED));
+        assert_ne!(gap(Goal::General, &h), Some(OBSTRUCTED));
+        let mut t = Turn::start("turn", Goal::Usability);
+        assert_eq!(t.next(&h), Some(OBSTRUCTED));
+        h.extend(pair(
+            "bash",
+            "node check.mjs",
+            &sample(1280, true, false),
+            true,
+        ));
+        assert_eq!(t.next(&h), None);
+        h.extend(pair("ask_user", "", "{\"state\":\"pending\"}", false));
+        assert_eq!(gap(Goal::Usability, &h), None);
+        h.pop();
+        h.pop();
+        h.push(message(
+            Role::User,
+            ContentBlock::Text {
+                text: "стой".into(),
+                cache_control: None,
+            },
+        ));
+        assert_eq!(gap(Goal::Usability, &h), None);
     }
 
     #[test]
@@ -1252,14 +1556,44 @@ mod tests {
         }
         for query in [
             "После обновления страница пропала",
-            "Сверстай страницу портфолио",
             "Не нажимается кнопка в узком окне",
             "Узкая панель опять обрезана",
-            "Исправь выбор расширения файлов в диалоге с кнопкой",
-            "Redesign the web page",
             "В расширении нет нужной карточки",
         ] {
             assert_eq!(goal(query), Some(Goal::Visual), "{query}");
+        }
+    }
+    #[test]
+    fn interactive_design_is_distinct_from_a_document_or_screenshot() {
+        assert_eq!(
+            goal("Смоделировать юзерэкспириенс от и до"),
+            Some(Goal::Journey)
+        );
+        for s in [
+            "Сверстай страницу портфолио",
+            "Исправь выбор расширения файлов в диалоге с кнопкой",
+            "Redesign the web page",
+            "сломано и неюзпбельно, весь интерфейс",
+            "На сайте кнопки наезжают одна на другую",
+            "полностью понять ТЗ для этой страницы и в том же стиле нормально соберешь все?",
+            "Пройди весь путь пользователя в форме",
+            "Test the user flow on the dashboard",
+        ] {
+            assert_eq!(goal(s), Some(Goal::Usability), "{s}");
+        }
+        for s in [
+            "Сделай 12 страниц по четыре наклейки на лист",
+            "На сайте производителя проверь максимальное число страниц",
+            "Исправь текст в файле макета печати",
+            "Сделай скриншот сайта",
+            "Объясни что такое usability",
+            "только скриншот, не нажимай кнопки",
+            "По скриншоту проверь удобство формы",
+            "не открывай сайт, просто сделай CSS кнопки",
+            "Сделай расчёт по размерам экрана",
+            "What is the file extension?",
+        ] {
+            assert_ne!(goal(s), Some(Goal::Usability), "{s}");
         }
     }
     #[test]

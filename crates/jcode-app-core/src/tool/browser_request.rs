@@ -20,7 +20,7 @@ pub(super) fn bridge_request(
         "select" => "fillForm",
         "wait" => "waitFor",
         "screenshot" => "screenshot",
-        "eval" => "evaluate",
+        "eval" | "audit" => "evaluate",
         "scroll" => "scroll",
         "upload" => "uploadFile",
         "press" => "evaluate",
@@ -156,6 +156,13 @@ pub(super) fn bridge_request(
             }
         }
         "screenshot" => {}
+        "audit" => {
+            let tab = audit_target(input)?;
+            params.clear();
+            params.insert("tabId".into(), json!(tab));
+            params.insert("script".into(), json!(super::super::ui_audit::SCRIPT));
+            params.insert("pageWorld".into(), json!(false));
+        }
         "eval" => {
             let script = input
                 .script
@@ -257,6 +264,17 @@ pub(super) fn bridge_request(
         Value::Object(params),
         format!("browser {}", action),
     ))
+}
+
+// Never fall back to the currently focused tab, another frame, or caller code.
+pub(super) fn audit_target(input: &BrowserInput) -> Result<i64> {
+    if input.frame_id.is_some_and(|id| id != 0) || input.all_frames == Some(true) {
+        anyhow::bail!("audit supports only the top document of one tab");
+    }
+    input
+        .tab_id
+        .filter(|id| *id >= 0)
+        .ok_or_else(|| anyhow::anyhow!("audit requires a specific tab_id"))
 }
 
 fn apply_common_targeting(params: &mut Map<String, Value>, input: &BrowserInput) {
