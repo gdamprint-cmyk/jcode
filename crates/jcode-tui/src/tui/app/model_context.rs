@@ -28,6 +28,7 @@ impl App {
         self.provider_session_id = None;
         self.session.provider_session_id = None;
         self.upstream_provider = None;
+        self.serving_route = None;
         self.status_detail = None;
         self.invalidate_model_picker_cache();
         let active_model = self.provider.model();
@@ -1158,6 +1159,11 @@ impl App {
     /// next usage report replaces (rather than merges into) the cache
     /// counters. See [`Self::apply_stream_usage_input_report`].
     pub(super) fn mark_stream_usage_call_boundary(&mut self) {
+        // Server usage events update this snapshot regardless of client mode.
+        // Reset it with the per-call output watermark, not on compaction.
+        self.cost.settle_remote_call();
+        self.cost.remote_call = RemoteCallCost::default();
+        self.kv_cache.current_api_usage_recorded = false;
         self.streaming.streaming_usage_call_reset_pending = true;
     }
 
@@ -1254,7 +1260,7 @@ impl App {
                 .iter()
                 .rev()
                 .take_while(|m| m.role != "user")
-                .any(|m| m.title.as_deref() == Some("Account router"))
+                .any(|m| m.role != "account_router" && m.title.as_deref() == Some("Account router"))
         {
             notice.title = Some("Account router".into());
         }
@@ -1720,7 +1726,14 @@ impl App {
             return lines.join("\n");
         }
         if provider.hard_limit_reached {
-            lines.push("! Hard limit reached".to_string());
+            lines.push(
+                if provider.openai_credits.is_some() {
+                    "! Included limit reached"
+                } else {
+                    "! Hard limit reached"
+                }
+                .to_string(),
+            );
         }
 
         for limit in &provider.limits {
@@ -1738,6 +1751,13 @@ impl App {
         }
 
         let mut details = Vec::new();
+        if let Some(credits) = &provider.openai_credits {
+            details.push(format!(
+                ": {}\t{}",
+                credits.label(),
+                credits.display_value()
+            ));
+        }
         if let Some(credits) = &provider.openai_reset_credits {
             let marker = if credits.available_count > 0 {
                 '+'
@@ -1788,6 +1808,9 @@ impl App {
             return "*crit\terror".to_string();
         }
         if provider.hard_limit_reached {
+            if provider.openai_credits.is_some() {
+                return "*crit\tincluded limit".to_string();
+            }
             return "*crit\thard limit".to_string();
         }
         if let Some(peak) = provider
@@ -1798,6 +1821,7 @@ impl App {
         {
             format!("*%\t{:.0}", peak.clamp(0.0, 100.0))
         } else if provider.extra_info.is_empty()
+            && provider.openai_credits.is_none()
             && provider.openai_reset_credits.is_none()
             && provider.anthropic_limit_reset.is_none()
         {

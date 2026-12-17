@@ -26,6 +26,7 @@ const EXCLUDED: &[&str] = &["codemode", "batch"];
 const MAX_REPORT_CHARS: usize = 60_000;
 
 const DESCRIPTION: &str = "Run sandboxed JavaScript to chain, filter, or parallelize tool calls, including MCP. Supply an async function body using await/return; only returned values and console.log reach the conversation.\n\
+For large or repeated searches, filter tools.agentgrep results here and return only relevant paths, line numbers, and matching lines.\n\
 tools.<name>(args) or callTool(name, args) takes normal tool arguments; JSON output becomes objects, and failures throw. Use Promise.all for independent calls.\n\
 listTools(filter?) and describeTool(name) give names and schemas. store(key, value), load(key), storedKeys() persist JSON for the session.\n\
 No direct filesystem, network, timers, or modules. Limits: 64 MB heap, 300 s, 2000 tool calls.";
@@ -255,8 +256,8 @@ impl Tool for CodemodeTool {
             ..Limits::default()
         };
         let out = jcode_codemode::run(params.code, host.clone(), tools, store, limits).await;
-        // A catch cannot erase a lost receipt. A timeout or Promise.race can
-        // also tear down a host future before it reports an outcome. Close
+        // A catch cannot erase a lost receipt. Even after draining sibling
+        // calls, timeouts and task failures can leave outcomes missing. Close
         // admission under the same lock so a late task cannot start afterward.
         let uncertain = {
             let mut state = host.dispatch.lock().unwrap_or_else(|e| e.into_inner());

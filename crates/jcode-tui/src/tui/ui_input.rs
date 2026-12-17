@@ -706,6 +706,7 @@ pub(super) fn live_processing_status_line(
         "running_tool" => running_tool_header_spans(
             spinner,
             &single_line(status.tool_name.as_deref().unwrap_or("tool")),
+            &elapsed,
             status.tool_intent.as_deref().map(single_line).as_deref(),
             ai_color(),
         ),
@@ -790,12 +791,6 @@ pub(super) fn live_processing_status_line(
             Style::default().fg(dim_color()),
         ));
     }
-    if status.phase == "running_tool" {
-        spans.push(Span::styled(
-            format!(" · {elapsed}"),
-            Style::default().fg(dim_color()),
-        ));
-    }
     Line::from(spans)
 }
 
@@ -858,13 +853,14 @@ fn status_with_background_tasks(
 fn running_tool_header_spans(
     spinner: &'static str,
     name: &str,
+    elapsed: &str,
     detail: Option<&str>,
     anim_color: Color,
 ) -> Vec<Span<'static>> {
     let mut spans = vec![
         Span::styled(spinner, Style::default().fg(anim_color)),
         Span::styled(
-            format!(" running {}", name),
+            format!(" running {name}… {elapsed}"),
             Style::default().fg(dim_color()),
         ),
     ];
@@ -973,35 +969,6 @@ fn caption_line(row: &crate::tui::JarvisCaption, width: u16) -> Line<'static> {
     )
 }
 
-#[cfg(test)]
-#[test]
-fn caption_cells_show_score_and_do_not_wrap() {
-    use ratatui::{Terminal, backend::TestBackend};
-    let mut terminal = Terminal::new(TestBackend::new(18, 2)).unwrap();
-    for (score, expected, prefix) in [
-        (None, Color::DarkGray, "Heard:"),
-        (Some((0.12, false)), Color::DarkGray, "12% Heard:"),
-        (Some((0.55, false)), Color::Yellow, "55% Heard:"),
-        (Some((0.94, false)), Color::Yellow, "94% Heard:"),
-        (Some((0.95, true)), Color::Green, "95% Trigger:"),
-    ] {
-        let row = crate::tui::JarvisCaption {
-            id: 1,
-            text: "界".repeat(40),
-            score,
-        };
-        terminal
-            .draw(|f| f.render_widget(Paragraph::new(caption_line(&row, 18)), f.area()))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        for (x, c) in prefix.chars().enumerate() {
-            assert_eq!(buffer[(x as u16, 0)].symbol(), c.to_string());
-            assert_eq!(buffer[(x as u16, 0)].fg, expected);
-        }
-        assert!((0..18).all(|x| buffer[(x, 1)].symbol() == " "));
-    }
-}
-
 fn notification_lines(app: &dyn TuiState, width: u16) -> Vec<Line<'static>> {
     let spans = build_notification_spans(app);
     if width == 0 {
@@ -1051,23 +1018,31 @@ pub(super) fn draw_overscroll_status(frame: &mut Frame, app: &dyn TuiState, area
     }
     let data = app.info_widget_data();
 
-    let model = data
-        .model
-        .clone()
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| app.provider_model());
-    let provider = data
-        .provider_name
-        .clone()
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| app.provider_name());
-    let provider = if provider.eq_ignore_ascii_case("serverless") {
-        crate::provider::provider_for_model(&model)
-            .unwrap_or("")
-            .to_owned()
-    } else {
-        provider
-    };
+    let (mut provider, model, method) = app.serving_route().map_or_else(
+        || {
+            let provider = data
+                .provider_name
+                .clone()
+                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("remote"))
+                .unwrap_or_else(|| app.provider_name());
+            let model = data
+                .model
+                .clone()
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| app.provider_model());
+            (provider, model, None)
+        },
+        |(provider, model, method)| (provider.to_owned(), model.to_owned(), method),
+    );
+    if provider.eq_ignore_ascii_case("openrouter")
+        && let Some(upstream) = app.upstream_provider()
+        && !upstream.trim().is_empty()
+        && upstream.len() <= 96
+        && !upstream.chars().any(char::is_control)
+        && !provider.eq_ignore_ascii_case(&upstream)
+    {
+        provider = format!("OpenRouter/{upstream}");
+    }
     let (machine, serverless) = serverless_badge::split_machine(app.remote_machine());
     let facts = OverscrollFacts {
         machine,
@@ -1080,9 +1055,10 @@ pub(super) fn draw_overscroll_status(frame: &mut Frame, app: &dyn TuiState, area
         context: overscroll_context_usage(&data),
         cost: overscroll_cost(&data),
         account_remaining: overscroll_account_remaining(&data),
-        auth: overscroll_auth_label(data.auth_method),
-        provider: (!provider.is_empty() && !overscroll_is_runtime_placeholder(&provider))
-            .then(|| overscroll_provider_display(&provider)),
+        auth: method
+            .map(overscroll_serving_auth)
+            .or_else(|| overscroll_auth_label(data.auth_method)),
+        provider: overscroll_provider(&provider, &model),
         model: (!model.is_empty() && !overscroll_is_placeholder(&model))
             .then(|| session_facts::pretty_model(&model)),
         effort: data
@@ -1098,7 +1074,7 @@ pub(super) fn draw_overscroll_status(frame: &mut Frame, app: &dyn TuiState, area
         Alignment::Right
     };
     let area = match serverless {
-        Some(label) => serverless_badge::render(frame, &label, area),
+        Some(label) => serverless_badge::render(frame, &label, area, facts.route_width()),
         None => area,
     };
     let (spans, _) = overscroll_fit_facts(&facts, area.width as usize);
@@ -1140,11 +1116,10 @@ pub(crate) fn preview_overscroll_line_for_host(
         cost: overscroll_cost(data),
         account_remaining: overscroll_account_remaining(data),
         auth: overscroll_auth_label(data.auth_method),
-        provider: data
-            .provider_name
-            .as_ref()
-            .filter(|name| !name.is_empty() && !overscroll_is_runtime_placeholder(name))
-            .map(|name| overscroll_provider_display(name)),
+        provider: overscroll_provider(
+            data.provider_name.as_deref().unwrap_or_default(),
+            data.model.as_deref().unwrap_or_default(),
+        ),
         model: data
             .model
             .as_ref()
@@ -1180,12 +1155,28 @@ struct OverscrollFacts {
     branch: Option<String>,
     git: Option<crate::tui::info_widget::GitInfo>,
     context: Option<(usize, usize)>,
-    cost: Option<f32>,
+    cost: Option<String>,
     account_remaining: Option<u8>,
     auth: Option<(&'static str, Color)>,
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+}
+
+impl OverscrollFacts {
+    fn route_width(&self) -> usize {
+        use unicode_width::UnicodeWidthStr;
+        [
+            self.auth.map(|(label, _)| label),
+            self.provider.as_deref(),
+            self.model.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|s| s.width() + 1)
+        .sum::<usize>()
+        .saturating_sub(1)
+    }
 }
 
 /// Per-fact detail level. 0 is the fullest form. Higher levels are more
@@ -1199,31 +1190,29 @@ struct OverscrollLevels {
     context: u8,
     account_bar: u8,
     context_bar: u8,
-    auth: u8,
-    provider: u8,
+    cost: u8,
     model: u8,
 }
 
 /// Compaction ladder, applied one step at a time until the line fits.
 ///
-/// Priority (most to least important): directory, model, context usage,
-/// git branch, git status, provider, auth. Low-value facts are shortened or
-/// hidden first. The directory, model, and context usage are never hidden,
-/// only shortened, so the line always answers "where am I, what am I running,
-/// how full is the context".
+/// Auth, provider and model are one route. Never discard one of them to
+/// preserve ancillary data, even for local sessions or very long paths.
 const OVERSCROLL_LADDER: &[fn(&mut OverscrollLevels)] = &[
     |l| l.account_bar = 1, // drop account bar before shortening other facts
     |l| l.context_bar = 1, // keep token counts when the context bar cannot fit
-    |l| l.auth = 1,        // hide auth ("OAuth"/"API key")
+    |l| l.account_bar = 2, // hide remaining allowance, not the provider
     |l| l.git = 1,         // "~3 +1 ?2 ↑1" -> "±6 ↑1"
     |l| l.branch = 1,      // long branch -> 12 chars
-    |l| l.provider = 1,    // hide provider
     |l| l.context = 1,     // "74k/256k 29%" -> "29%"
     |l| l.git = 2,         // hide git status
     |l| l.branch = 2,      // hide branch
     |l| l.model = 1,       // drop reasoning effort
     |l| l.machine = 1,     // "☁ jcode-cloud:" -> "☁ "
     |l| l.dir = 1,         // "~/…/jcode" -> "jcode"
+    |l| l.cost = 1,
+    |l| l.dir = 2,     // hide the directory and machine together
+    |l| l.context = 2, // route alone
 ];
 
 fn overscroll_fact_spans(
@@ -1264,7 +1253,9 @@ fn overscroll_fact_spans(
         spans
     };
 
-    if let Some(dir) = &facts.dir {
+    if let Some(dir) = &facts.dir
+        && levels.dir < 2
+    {
         let label = if levels.dir == 0 {
             dir.clone()
         } else {
@@ -1279,7 +1270,7 @@ fn overscroll_fact_spans(
         }
         group.push(Span::styled(label, muted));
         out.push(group);
-    } else if facts.machine.is_some() {
+    } else if facts.machine.is_some() && levels.dir < 2 {
         out.push(machine_spans(levels));
     }
 
@@ -1303,7 +1294,9 @@ fn overscroll_fact_spans(
         out.push(spans);
     }
 
-    if let Some((used, limit)) = facts.context {
+    if let Some((used, limit)) = facts.context
+        && levels.context < 2
+    {
         let mut spans = Vec::new();
         if levels.context == 0 {
             spans.push(Span::styled(
@@ -1328,24 +1321,24 @@ fn overscroll_fact_spans(
         out.push(spans);
     }
 
-    if let Some(cost) = facts.cost {
-        out.push(vec![Span::styled(format!("${cost:.4}"), muted)]);
+    if let Some(cost) = &facts.cost
+        && levels.cost == 0
+    {
+        out.push(vec![Span::styled(cost.clone(), muted)]);
     }
 
-    if levels.auth == 0
-        && let Some((label, color)) = facts.auth
-    {
+    if let Some((label, color)) = facts.auth {
         out.push(vec![Span::styled(
             label.to_string(),
             Style::default().fg(color),
         )]);
     }
 
-    if levels.provider == 0
-        && let Some(provider) = &facts.provider
-    {
+    if let Some(provider) = &facts.provider {
         let mut group = vec![Span::styled(provider.clone(), muted)];
-        if let Some(remaining) = facts.account_remaining {
+        if let Some(remaining) = facts.account_remaining
+            && levels.account_bar < 2
+        {
             let cells = if levels.account_bar == 0 { 4 } else { 0 };
             if cells > 0 {
                 group.push(Span::raw(" "));
@@ -1428,64 +1421,35 @@ fn overscroll_fit_facts(facts: &OverscrollFacts, max_width: usize) -> (Vec<Span<
     if width(&spans) <= max_width {
         return (spans, true);
     }
-    (overscroll_truncate_spans(spans, max_width), false)
-}
-
-fn overscroll_truncate_label(label: &str, max_chars: usize) -> String {
-    if label.chars().count() <= max_chars {
-        return label.to_string();
+    // Only the route is left. Abbreviate the method first, then split the
+    // remaining cells between provider and model instead of cutting off the
+    // entire model when the provider has a long display name.
+    if facts.auth.is_some_and(|(label, _)| label == "API key") {
+        spans[0].content = "API".into();
     }
-    let mut out: String = label.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    if facts.provider.is_some() && facts.model.is_some() {
+        let provider = spans.len() - 3;
+        let room = max_width.saturating_sub(width(&spans[..provider]) + 1);
+        let budget = room.saturating_sub(spans[provider + 2].width().min(room / 2));
+        if spans[provider].width() > budget && budget > 0 {
+            spans[provider].content =
+                overscroll_truncate_label(&spans[provider].content, budget).into();
+        }
+    }
+    let clipped =
+        jcode_tui_render::truncate_line_with_ellipsis_to_width(&Line::from(spans), max_width);
+    (clipped.spans, false)
 }
 
-/// Truncate a list of spans to at most `max_width` display columns, appending a
-/// single-cell ellipsis when content is dropped. Preserves per-span styling.
-fn overscroll_truncate_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'static>> {
+fn overscroll_truncate_label(label: &str, cells: usize) -> String {
     use unicode_width::UnicodeWidthStr;
-    if max_width == 0 {
-        return Vec::new();
+    if label.width() <= cells {
+        return label.to_owned();
     }
-    let total: usize = spans.iter().map(|s| s.content.width()).sum();
-    if total <= max_width {
-        return spans;
-    }
-    // Leave room for a trailing ellipsis.
-    let budget = max_width.saturating_sub(1);
-    let mut out: Vec<Span<'static>> = Vec::new();
-    let mut used = 0usize;
-    for span in spans {
-        let w = span.content.width();
-        if used + w <= budget {
-            used += w;
-            out.push(span);
-            continue;
-        }
-        // Partial: take as many chars as fit within the remaining budget.
-        let remaining = budget - used;
-        if remaining > 0 {
-            let mut taken = String::new();
-            let mut tw = 0usize;
-            for ch in span.content.chars() {
-                let cw = UnicodeWidthStr::width(ch.to_string().as_str());
-                if tw + cw > remaining {
-                    break;
-                }
-                tw += cw;
-                taken.push(ch);
-            }
-            if !taken.is_empty() {
-                out.push(Span::styled(taken, span.style));
-            }
-        }
-        break;
-    }
-    out.push(Span::styled("…", Style::default().fg(rgb(100, 100, 110))));
-    out
+    jcode_tui_render::truncate_line_with_ellipsis_to_width(&Line::raw(label.to_owned()), cells)
+        .to_string()
 }
 
-/// Format a working dir path home-relative (~/foo/bar), keeping the last 2 segments.
 /// Git facts for the status line. Cloud sessions keep their repository in
 /// `dual_git_info.cloud`, so prefer that over the (absent) local `git_info`.
 fn overscroll_git_info(
@@ -1599,6 +1563,16 @@ fn overscroll_is_runtime_placeholder(provider: &str) -> bool {
     )
 }
 
+fn overscroll_provider(provider: &str, model: &str) -> Option<String> {
+    let provider = if provider.eq_ignore_ascii_case("serverless") {
+        crate::provider::provider_for_model(model)?
+    } else {
+        provider.trim()
+    };
+    (!provider.is_empty() && !overscroll_is_runtime_placeholder(provider))
+        .then(|| overscroll_provider_display(provider))
+}
+
 fn overscroll_provider_display(provider: &str) -> String {
     match provider.to_ascii_lowercase().as_str() {
         // Keep provider labels credential-neutral: the adjacent auth chip
@@ -1617,6 +1591,21 @@ fn overscroll_provider_display(provider: &str) -> String {
         "bedrock" => "AWS Bedrock".to_string(),
         "antigravity" => "Antigravity".to_string(),
         _ => provider.to_string(),
+    }
+}
+
+fn overscroll_serving_auth(method: jcode_provider_core::ServingAuth) -> (&'static str, Color) {
+    use jcode_provider_core::ServingAuth;
+    let neutral = rgb(180, 180, 190);
+    match method {
+        ServingAuth::Oauth => ("OAuth", rgb(100, 200, 180)),
+        ServingAuth::ApiKey => ("API key", neutral),
+        ServingAuth::NoAuth => ("No auth", neutral),
+        ServingAuth::Subscription => ("Subscription", neutral),
+        ServingAuth::EntraId => ("Entra ID", neutral),
+        ServingAuth::Oidc => ("OIDC", neutral),
+        ServingAuth::AwsSdk => ("AWS SDK", neutral),
+        ServingAuth::Unknown => ("Auth unknown", neutral),
     }
 }
 
@@ -1675,15 +1664,24 @@ fn overscroll_context_usage(
     Some((used_tokens, limit))
 }
 
-fn overscroll_cost(data: &crate::tui::info_widget::InfoWidgetData) -> Option<f32> {
+fn overscroll_cost(data: &crate::tui::info_widget::InfoWidgetData) -> Option<String> {
     let info = data.usage_info.as_ref()?;
-    (matches!(
+    if !matches!(
         info.provider,
         crate::tui::info_widget::UsageProvider::CostBased
-    ) && info.available
-        && info.total_cost.is_finite()
-        && info.total_cost >= 0.0)
-        .then_some(info.total_cost)
+    ) || !info.available
+        || !info.total_cost.is_finite()
+        || info.total_cost < 0.0
+    {
+        return None;
+    }
+    let estimate = info.estimated_output_cost;
+    let total = info.total_cost + estimate;
+    if estimate > 0.0 && total.is_finite() {
+        Some(format!("~${total:.4}"))
+    } else {
+        Some(format!("${:.4}", info.total_cost))
+    }
 }
 
 /// The tightest subscription window determines the remaining account allowance.

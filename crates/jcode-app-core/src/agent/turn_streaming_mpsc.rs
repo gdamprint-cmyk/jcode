@@ -77,7 +77,7 @@ impl Agent {
             // and without this check an Esc that landed during a stream could
             // be followed by another full request, which looks to the user like
             // the interrupt was ignored (issue #732, regression of #428).
-            if self.is_graceful_shutdown() {
+            if lease.was_interrupted(&self.graceful_shutdown) {
                 logging::info("Cancel observed at turn-loop head - not starting another request");
                 break;
             }
@@ -196,10 +196,34 @@ impl Agent {
             // model. Compare against this after the stream so we can emit a
             // `ModelChanged` and resync the UI/context-limit.
             let model_at_request_start = provider.model().to_string();
-            let credential_at_request_start = provider.active_resolved_credential();
-            let oauth_account_label_at_request_start = provider.serving_oauth_account_label();
-            let oauth_email_at_request_start =
-                crate::server::provider_oauth_email(provider.as_ref());
+            let serving_identity = || {
+                (
+                    provider.active_resolved_credential(),
+                    provider.serving_oauth_account_label(),
+                    crate::server::provider_oauth_email(provider.as_ref()),
+                )
+            };
+            let mut reported_identity = serving_identity();
+            let publish_identity = |model, identity| {
+                let (resolved_credential, provider_oauth_account_label, provider_oauth_email) =
+                    identity;
+                if event_tx
+                    .send(ServerEvent::ModelChanged {
+                        id: 0,
+                        model,
+                        provider_name: Some(provider.display_name()),
+                        context_window: Some(provider.context_window() as u64),
+                        error: None,
+                        resolved_credential,
+                        provider_oauth_email,
+                        provider_oauth_account_label,
+                        reasoning_effort: provider.reasoning_effort(),
+                    })
+                    .is_err()
+                {
+                    logging::debug("Client disconnected before the serving identity update");
+                }
+            };
             let resume_session_id = self.provider_session_id.clone();
             self.last_status_detail = None;
             // Hash the whole system prompt, not only the static block.
@@ -337,6 +361,7 @@ impl Agent {
             let mut usage_cache_read: Option<u64> = None;
             let mut usage_cache_creation: Option<u64> = None;
             let mut usage_recorder = StreamUsageRecorder::new(&self.session.id);
+            let mut serving_auth = None;
             let mut saw_message_end = false;
             let mut receipts = super::streaming::ToolReceipts::default();
             let mut executed_native_tool = false;
@@ -880,12 +905,12 @@ impl Agent {
                         if cache_creation_input_tokens.is_some() {
                             usage_cache_creation = cache_creation_input_tokens;
                         }
-                        // Publish observed counters immediately, not only when
-                        // the response finishes. Do not manufacture a missing
-                        // input or output count from context/session totals.
-                        if let (Some(input), Some(output)) = (usage_input, usage_output) {
+                        // Don't hold output updates until the provider reports
+                        // its prompt. Use the same wire zero as the final flush,
+                        // never a previous request's context or session totals.
+                        if let Some(output) = usage_output {
                             let _ = event_tx.send(ServerEvent::TokenUsage {
-                                input,
+                                input: usage_input.unwrap_or(0),
                                 output,
                                 cache_read_input: usage_cache_read,
                                 cache_creation_input: usage_cache_creation,
@@ -910,10 +935,14 @@ impl Agent {
                             );
                         }
                     }
+                    StreamEvent::CacheObservation(observation) => {
+                        self.kv_cache_monitor.observe_wire(observation);
+                    }
                     StreamEvent::ConnectionType { connection } => {
+                        let cache = self.kv_cache_monitor.note_connection(&connection);
                         crate::telemetry::record_connection_type(&connection);
                         self.last_connection_type = Some(connection.clone());
-                        let _ = event_tx.send(ServerEvent::ConnectionType { connection });
+                        let _ = event_tx.send(ServerEvent::ConnectionType { connection, cache });
                     }
                     StreamEvent::SoftInterruptRelayed {
                         content,
@@ -934,10 +963,50 @@ impl Agent {
                     StreamEvent::ServiceTier { tier, requested } => {
                         let _ = event_tx.send(ServerEvent::ServiceTierReported { requested, tier });
                     }
-                    StreamEvent::ResolvedModel { model } => {
-                        usage_recorder.resolve_model(model);
+                    StreamEvent::ServingAccount { .. } => {
+                        // A hosted turn can span hours and many inferences. The
+                        // provider applied the receipt before yielding this item.
+                        // Do not wait for MessageEnd or change the requested pin.
+                        // A future/opaque model id cannot identify the provider.
+                        // Supply its family before the account so the router can
+                        // mark the right row even on a legacy gateway.
+                        let selected = provider.model();
+                        if jcode_provider_core::core_provider_for_model(&selected).is_none()
+                            && let Some(family) = provider.serving_provider()
+                        {
+                            let _ = event_tx.send(ServerEvent::UpstreamProvider {
+                                provider: family,
+                                auth_method: None,
+                                model: Some(
+                                    provider.serving_model().unwrap_or_else(|| selected.clone()),
+                                ),
+                            });
+                        }
+                        reported_identity = serving_identity();
+                        publish_identity(selected, reported_identity.clone());
+                    }
+                    StreamEvent::ServingRoute { ref model, .. }
+                    | StreamEvent::ResolvedModel { ref model } => {
+                        if let StreamEvent::ServingRoute { auth_method, .. } = event {
+                            serving_auth = Some(auth_method);
+                        }
+                        // Only a provider's response model can refine usage.
+                        // The accepted request is for display, never a pin.
+                        if let Some(model) = jcode_provider_core::display_response_model(model) {
+                            let _ = event_tx.send(ServerEvent::UpstreamProvider {
+                                provider: provider
+                                    .serving_provider()
+                                    .unwrap_or_else(|| provider.display_name()),
+                                model: Some(model.to_owned()),
+                                auth_method: serving_auth,
+                            });
+                        }
+                        if let StreamEvent::ResolvedModel { model } = event {
+                            usage_recorder.resolve_model(model);
+                        }
                     }
                     StreamEvent::RetryRollback { attempt, max } => {
+                        serving_auth = None;
                         // Preserve reported usage from the failed attempt, but
                         // never let its model or counters bleed into the retry.
                         usage_recorder.finish();
@@ -1112,7 +1181,11 @@ impl Agent {
                     }
                     StreamEvent::UpstreamProvider { provider } => {
                         self.last_upstream_provider = Some(provider.clone());
-                        let _ = event_tx.send(ServerEvent::UpstreamProvider { provider });
+                        let _ = event_tx.send(ServerEvent::UpstreamProvider {
+                            provider,
+                            model: None,
+                            auth_method: None,
+                        });
                     }
                     // prepare_stream_item normalizes both error representations.
                     StreamEvent::Error {
@@ -1300,12 +1373,11 @@ impl Agent {
                 || usage_cache_read.is_some()
                 || usage_cache_creation.is_some()
             {
-                // Complete snapshots were already published live. Only flush here
-                // for providers that never supplied both required counters.
-                if usage_input.is_none() || usage_output.is_none() {
+                // All snapshots with output were already published live.
+                if usage_output.is_none() {
                     let _ = event_tx.send(ServerEvent::TokenUsage {
                         input: usage_input.unwrap_or(0),
-                        output: usage_output.unwrap_or(0),
+                        output: 0,
                         cache_read_input: usage_cache_read,
                         cache_creation_input: usage_cache_creation,
                         effective_budget: Some(self.effective_context_budget().await),
@@ -1359,26 +1431,9 @@ impl Agent {
             }
             // Refresh authoritative credential identity after every upstream
             // request, including auto credential resolution and OAuth failover.
-            let oauth_email_after_stream =
-                crate::server::provider_oauth_email(self.provider.as_ref());
-            let credential_after_stream = self.provider.active_resolved_credential();
-            let oauth_account_label_after_stream = self.provider.serving_oauth_account_label();
-            if model_after_stream != model_at_request_start
-                || credential_after_stream != credential_at_request_start
-                || oauth_email_after_stream != oauth_email_at_request_start
-                || oauth_account_label_after_stream != oauth_account_label_at_request_start
-            {
-                let _ = event_tx.send(ServerEvent::ModelChanged {
-                    id: 0,
-                    model: model_after_stream,
-                    provider_name: Some(self.provider.display_name()),
-                    context_window: Some(self.provider.context_window() as u64),
-                    error: None,
-                    resolved_credential: credential_after_stream,
-                    provider_oauth_email: oauth_email_after_stream,
-                    provider_oauth_account_label: oauth_account_label_after_stream,
-                    reasoning_effort: self.provider.reasoning_effort(),
-                });
+            let final_identity = serving_identity();
+            if model_after_stream != model_at_request_start || final_identity != reported_identity {
+                publish_identity(model_after_stream, final_identity);
             }
 
             // Add assistant message to history

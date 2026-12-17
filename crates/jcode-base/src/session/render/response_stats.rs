@@ -3,7 +3,7 @@
 use super::{ContentBlock, RenderedMessage, Role};
 use jcode_session_types::{ResponseStats, StoredMessage};
 
-fn is_user_prompt(message: &StoredMessage) -> bool {
+pub(super) fn is_user_prompt(message: &StoredMessage) -> bool {
     matches!(message.role, Role::User)
         && message.display_role.is_none()
         && !super::is_internal_system_reminder(message)

@@ -99,7 +99,7 @@ impl App {
             if let Some(provider) = provider
                 && let Some(label) = remote_oauth_account_label(
                     self.remote_provider_oauth_account_label.as_deref(),
-                    self.session.route_api_method.as_deref(),
+                    self.remote_credential_route_hint(),
                 )
                 && let Some(snapshot) = crate::tui::ui::header::startup_limits::for_overview(
                     provider,
@@ -168,7 +168,12 @@ impl App {
             seven_day_resets_at: None,
             spark: None,
             spark_resets_at: None,
-            total_cost: self.cost.total_cost,
+            total_cost: self.cost.total_cost + self.streaming.response_output.pending_cost,
+            estimated_output_cost: if self.is_processing {
+                self.streaming.response_output.estimated_output_cost()
+            } else {
+                0.0
+            },
             input_tokens: display_input_tokens,
             output_tokens: display_output_tokens,
             cache_read_tokens: self.streaming.streaming_cache_read_tokens,
@@ -219,6 +224,7 @@ impl App {
                 spark: None,
                 spark_resets_at: None,
                 total_cost: 0.0,
+                estimated_output_cost: 0.0,
                 input_tokens: display_input_tokens,
                 output_tokens: display_output_tokens,
                 cache_read_tokens: None,
@@ -243,7 +249,7 @@ impl App {
                     // local HTTP refresh with this machine's credentials.
                     return Some(remote_oauth_widget_usage_for_route(
                         crate::tui::info_widget::UsageProvider::Anthropic,
-                        self.session.route_api_method.as_deref(),
+                        self.remote_credential_route_hint(),
                         self.remote_provider_oauth_account_label.as_deref(),
                         false,
                         output_tps,
@@ -268,6 +274,7 @@ impl App {
                     spark: None,
                     spark_resets_at: None,
                     total_cost: 0.0,
+                    estimated_output_cost: 0.0,
                     input_tokens: 0,
                     output_tokens: 0,
                     cache_read_tokens: None,
@@ -293,7 +300,7 @@ impl App {
                     // credentials and can show a different account's windows.
                     return Some(remote_oauth_widget_usage_for_route(
                         crate::tui::info_widget::UsageProvider::OpenAI,
-                        self.session.route_api_method.as_deref(),
+                        self.remote_credential_route_hint(),
                         self.remote_provider_oauth_account_label.as_deref(),
                         self.usage_reset.openai_quota_rejected,
                         output_tps,
@@ -346,6 +353,7 @@ impl App {
                         .as_ref()
                         .and_then(|w| w.resets_at.clone()),
                     total_cost: 0.0,
+                    estimated_output_cost: 0.0,
                     input_tokens: 0,
                     output_tokens: 0,
                     cache_read_tokens: None,

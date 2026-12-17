@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// Presence, catalog and telemetry traffic must not defeat idle hibernation.
+/// Other events may mutate the transcript or start active work.
+pub(super) fn wake_reason(event: &ServerEvent) -> Option<&'static str> {
+    match event {
+        ServerEvent::Pong { .. }
+        | ServerEvent::Ack { .. }
+        | ServerEvent::SwarmStatus { .. }
+        | ServerEvent::SidePanelState { .. }
+        | ServerEvent::Todos { .. }
+        | ServerEvent::AccountUsage { .. }
+        | ServerEvent::ModelUsageUpdated { .. }
+        | ServerEvent::AvailableModelsUpdated { .. }
+        | ServerEvent::MemoryActivity { .. }
+        | ServerEvent::McpReady { .. }
+        | ServerEvent::McpStatus { .. } => None,
+        ServerEvent::History { .. } => Some("server_history"),
+        ServerEvent::SidePaneImages { .. } => Some("server_images"),
+        ServerEvent::SwarmPlan { .. } => Some("server_swarm_plan"),
+        ServerEvent::Notification { .. } => Some("server_notification"),
+        ServerEvent::ModelChanged { .. } => Some("server_model_changed"),
+        ServerEvent::AgentModelsChanged { .. } => Some("server_agent_models_changed"),
+        _ => Some("server_event"),
+    }
+}
+
 pub(in crate::tui::app) fn handle_server_event(
     app: &mut App,
     event: ServerEvent,
@@ -45,12 +70,19 @@ pub(in crate::tui::app) fn handle_server_event(
             turn_id,
             latest_turn_id,
         } => {
+            let previous = app.remote_turn_fence.active.clone();
             if app.remote_turn_fence.bootstrap(
                 session_id,
                 runtime_generation,
                 latest_turn_id,
                 turn_id,
             ) {
+                if previous != app.remote_turn_fence.active
+                    && app.remote_turn_fence.active.is_some()
+                {
+                    app.mark_stream_usage_call_boundary();
+                    remote.reset_call_output_tokens_seen();
+                }
                 if !app
                     .deferred_stream_done_identity
                     .as_ref()
@@ -64,6 +96,7 @@ pub(in crate::tui::app) fn handle_server_event(
                     && app.deferred_stream_done_id.is_none()
                 {
                     let changed = app.is_processing;
+                    app.cost.settle_remote_call();
                     app.is_processing = false;
                     app.status = ProcessingStatus::Idle;
                     app.processing_started = None;
@@ -79,6 +112,11 @@ pub(in crate::tui::app) fn handle_server_event(
                 return false;
             }
             if !same_turn {
+                app.streaming.response_output.reset();
+                app.mark_stream_usage_call_boundary();
+                remote.reset_call_output_tokens_seen();
+                app.serving_route = None;
+                app.upstream_provider = None;
                 app.deferred_stream_done_id = None;
                 app.deferred_stream_done_identity = None;
             }
@@ -112,6 +150,28 @@ pub(in crate::tui::app) fn handle_server_event(
         }
         event => (event, None),
     };
+    // The gateway confirms which credential actually served this inference.
+    // Unlike a control reply, this must not release a queued prompt or consume
+    // an account/model acknowledgement. Unscoped idle id=0 is a resume sync.
+    if (identity.is_some() || (!app.remote_turn_fence.scoped() && app.is_processing))
+        && let ServerEvent::ModelChanged {
+            id: 0,
+            model,
+            provider_name: Some(provider),
+            error: None,
+            resolved_credential: Some(credential),
+            provider_oauth_account_label,
+            ..
+        } = &event
+        && provider == "serverless"
+        && app.is_serverless_session()
+        && app.remote_provider_model.as_ref() == Some(model)
+    {
+        return app.confirm_remote_serverless_account(
+            *credential,
+            provider_oauth_account_label.as_deref(),
+        );
+    }
     if identity.is_none()
         && app.remote_turn_fence.scoped()
         && matches!(
@@ -121,6 +181,8 @@ pub(in crate::tui::app) fn handle_server_event(
                 | ServerEvent::TextReplace { .. }
                 | ServerEvent::TextSuffixReplace { .. }
                 | ServerEvent::RetryRollback { .. }
+                | ServerEvent::TokenUsage { .. }
+                | ServerEvent::KvCacheRequest { .. }
                 | ServerEvent::ReasoningDelta { .. }
                 | ServerEvent::ReasoningDone { .. }
                 | ServerEvent::ToolStart { .. }
@@ -130,6 +192,7 @@ pub(in crate::tui::app) fn handle_server_event(
                 | ServerEvent::BatchProgress { .. }
                 | ServerEvent::ConnectionPhase { .. }
                 | ServerEvent::StatusDetail { .. }
+                | ServerEvent::UpstreamProvider { model: Some(_), .. }
         )
     {
         return false;

@@ -1153,6 +1153,16 @@ pub trait TuiState {
         None
     }
 
+    /// Display-only pool key from a successful hosted inference, never a requested route.
+    fn confirmed_serverless_account_key(&self) -> Option<String> {
+        None
+    }
+
+    /// Display-only provider and response model, independent of route selection.
+    fn serving_route(&self) -> Option<(&str, &str, Option<jcode_provider_core::ServingAuth>)> {
+        None
+    }
+
     // ---- Stream / status ----
     fn streaming_tokens(&self) -> (u64, u64);
     fn streaming_cache_tokens(&self) -> (Option<u64>, Option<u64>);
@@ -2385,11 +2395,7 @@ pub(crate) fn serverless_runtime_label() -> Option<String> {
         }
     }
 
-    if has_serverless_flag {
-        return Some("serverless".to_string());
-    }
-
-    None
+    has_serverless_flag.then(|| "serverless".to_string())
 }
 
 // A submitted prompt is an explicit retry request, not an automatic retry.

@@ -79,6 +79,16 @@ async fn stream_interaction(
             .await;
         return;
     }
+    if tx
+        .send(Ok(StreamEvent::ServingRoute {
+            model: model.to_owned(),
+            auth_method: jcode_provider_core::ServingAuth::ApiKey,
+        }))
+        .await
+        .is_err()
+    {
+        return;
+    }
     for event in events {
         match event {
             InteractionEvent::Text(text) => {
@@ -337,6 +347,19 @@ impl Provider for GeminiProvider {
                 }
             };
 
+            if tx
+                .send(Ok(StreamEvent::ServingRoute {
+                    model: model.clone(),
+                    auth_method: match envelope {
+                        GeminiSseEnvelope::DeveloperApi => jcode_provider_core::ServingAuth::ApiKey,
+                        GeminiSseEnvelope::CodeAssist => jcode_provider_core::ServingAuth::Oauth,
+                    },
+                }))
+                .await
+                .is_err()
+            {
+                return;
+            }
             let _ = tx
                 .send(Ok(StreamEvent::ConnectionPhase {
                     phase: ConnectionPhase::Streaming,

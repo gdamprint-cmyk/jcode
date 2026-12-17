@@ -379,18 +379,22 @@ fn output_preview(output: &str, tail: Option<usize>) -> (String, bool) {
 
 const USER_INPUT_WAIT_NOTE: &str = "Wait ended early because the user sent a message. The task is still running in the background. Respond to the user first, then wait again if still needed.";
 
-/// A background command's admission was acknowledged, not its side effect.
-/// Direct inspection remains available even after an agent wait stops.
-fn require_receipt(ctx: &ToolContext, task: &background::TaskStatusFile) -> Result<()> {
-    if ctx.execution_mode == super::ToolExecutionMode::AgentTurn
+/// A successful inspection is a receipt for the read, not for the original
+/// command. Include the warning in text because batch drops subcall metadata.
+fn missing_receipt_notice(ctx: &ToolContext, task: &background::TaskStatusFile) -> Option<String> {
+    (ctx.execution_mode == super::ToolExecutionMode::AgentTurn
         && task.session_id == ctx.session_id
-        && task.outcome_unknown()
-    {
-        return Err(super::remote_exec::UnknownToolOutcome::new(format!(
-            "Background task {} did not return a receipt. The command may have completed. Check the workspace and logs. Do not rerun it automatically.",
+        && task.outcome_unknown())
+        .then(|| format!(
+            "Task: {}\nStatus: unknown (no receipt). The command may have completed. Check the workspace and logs. Do not rerun it automatically.\n",
             task.task_id
         ))
-        .into());
+}
+
+/// Waiting for completion gates further execution on the original receipt.
+fn require_wait_receipt(ctx: &ToolContext, task: &background::TaskStatusFile) -> Result<()> {
+    if let Some(notice) = missing_receipt_notice(ctx, task) {
+        return Err(super::remote_exec::UnknownToolOutcome::new(notice).into());
     }
     Ok(())
 }
@@ -403,7 +407,7 @@ async fn user_input_wait_output(
     let task = manager.status(task_id).await;
     let mut output = format!("{USER_INPUT_WAIT_NOTE}\n\n");
     if let Some(task) = &task {
-        require_receipt(ctx, task)?;
+        require_wait_receipt(ctx, task)?;
         output.push_str(&format_task_details(task));
     }
     Ok(ToolOutput::new(output)
@@ -525,6 +529,18 @@ async fn wait_many_polling(
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
+}
+
+// Upstream's multi-wait call sites use this name; keep our polling implementation.
+async fn wait_many(
+    manager: &background::BackgroundTaskManager,
+    session_id: &str,
+    task_ids: &[String],
+    max_wait: Duration,
+    return_on_progress: bool,
+    mode: &str,
+) -> Result<(String, Vec<background::TaskStatusFile>)> {
+    wait_many_polling(manager, session_id, task_ids, max_wait, return_on_progress, mode).await
 }
 
 /// Resolve once the bus reports progress or completion for one of `task_ids`.
@@ -689,12 +705,15 @@ impl BgTool {
                         .status(&task_id)
                         .await
                         .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
-                    require_receipt(&ctx, &task)?;
                     if !output.is_empty() {
                         output.push_str("\n---\n");
                     }
-                    output.push_str(&format_task_details(&task));
-                    if matches!(task.status, BackgroundTaskStatus::Failed) {
+                    let details = missing_receipt_notice(&ctx, &task)
+                        .unwrap_or_else(|| format_task_details(&task));
+                    output.push_str(&details);
+                    if matches!(task.status, BackgroundTaskStatus::Failed)
+                        && !task.outcome_unknown()
+                    {
                         crate::logging::warn(&format!(
                             "[tool:bg] task {} ({}) failed in session {} exit_code={:?} error={}",
                             task.task_id,
@@ -726,18 +745,33 @@ impl BgTool {
                 } else {
                     params.tail_lines.or(params.lines)
                 };
-                let output = manager.output(&task_id).await.ok_or_else(|| {
-                    anyhow::anyhow!(
+                let output = manager.output(&task_id).await;
+                let status = manager.status(&task_id).await;
+                let notice = status
+                    .as_ref()
+                    .and_then(|task| missing_receipt_notice(&ctx, task));
+                let output = match output {
+                    Some(output) => output,
+                    None if notice.is_some() => String::new(),
+                    None => anyhow::bail!(
                         "Output not found for task: {}. Task may not exist or output file was deleted.",
                         task_id
-                    )
-                })?;
+                    ),
+                };
                 let (rendered, truncated) = output_preview(&output, tail);
-                let status = manager.status(&task_id).await;
-                let rendered = if let Some(ref info) = status
+                let rendered = if let Some(notice) = notice {
+                    // Adopted tasks store the transport error in lieu of stdout.
+                    // Keep any actual partial output, but not that synthetic reply.
+                    if rendered.is_empty()
+                        || status.as_ref().and_then(|s| s.error.as_deref()) == Some(output.as_str())
+                    {
+                        notice
+                    } else {
+                        format!("{notice}\n{rendered}")
+                    }
+                } else if let Some(ref info) = status
                     && info.status != crate::bus::BackgroundTaskStatus::Running
                 {
-                    require_receipt(&ctx, info)?;
                     let mut header = format!(
                         "[task {} · status: {}",
                         task_id,
@@ -868,7 +902,7 @@ impl BgTool {
                         "any"
                     };
                     let user_input = crate::wait_registry::user_input_arrived(&ctx.session_id);
-                    let polled = wait_many_polling(
+                    let wait = wait_many(
                         manager,
                         &ctx.session_id,
                         &task_ids,
@@ -879,7 +913,7 @@ impl BgTool {
                         mode,
                     );
                     let (reason, tasks) = tokio::select! {
-                        result = polled => result?,
+                        result = wait => result?,
                         _ = user_input, if capped_wait > 0 => {
                             let mut tasks = Vec::new();
                             for task_id in &task_ids {
@@ -897,7 +931,7 @@ impl BgTool {
                         output.push_str("\n\n");
                     }
                     for task in &tasks {
-                        require_receipt(&ctx, task)?;
+                        require_wait_receipt(&ctx, task)?;
                         output.push_str(&format!(
                             "- {} · {} · {}\n",
                             task.task_id,
@@ -960,7 +994,7 @@ impl BgTool {
                 match wait_result {
                     Some(wait_result) => {
                         let task = wait_result.task;
-                        require_receipt(&ctx, &task)?;
+                        require_wait_receipt(&ctx, &task)?;
                         let reason = wait_result.reason;
                         let reason_str = wait_reason_label(reason);
                         let mut output = match reason {
@@ -1081,13 +1115,13 @@ mod tests {
             })
             .await;
         let ids = vec![task.task_id.clone()];
-        let result = wait_many_polling(&manager, sid, &ids, Duration::ZERO, false, "all")
+        let result = wait_many(&manager, sid, &ids, Duration::ZERO, false, "all")
             .await
             .unwrap();
         assert_eq!(result.0, "timeout");
         assert_eq!(crate::wait_registry::current(sid), None);
 
-        let mut future = Box::pin(wait_many_polling(
+        let mut future = Box::pin(wait_many(
             &manager,
             sid,
             &ids,

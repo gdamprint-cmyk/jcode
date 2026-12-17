@@ -44,6 +44,17 @@ impl App {
         crate::util::truncate_str(compact.as_deref().unwrap_or(&reason), 240).to_string()
     }
 
+    /// Stop this dispatch, not the user's poke preference for future turns.
+    pub(in super::super) fn stop_turn_resend(&mut self) {
+        self.cancel_pending_provider_failover("Automatic resend stopped");
+        self.clear_pending_fallback_offer();
+        self.restore_terminal_remote_retry_input();
+        self.clear_pending_remote_retry();
+        self.stop_timed_loop();
+        self.overnight_auto_poke = None;
+        crate::tui::app::commands::clear_queued_poke_messages(self);
+    }
+
     /// A terminal receipt outranks any quota or connection error in its detail.
     /// A missing vault login also stops resubmission, without a turn receipt.
     pub(in super::super) fn stop_hosted_resend(
@@ -51,23 +62,17 @@ impl App {
         stop: Option<crate::network_retry::HostedTurnStop>,
         cause: &str,
     ) {
-        use crate::network_retry::HostedTurnStop::*;
-        self.cancel_pending_provider_failover("Automatic resend stopped");
-        self.clear_pending_fallback_offer();
-        self.restore_terminal_remote_retry_input();
-        self.clear_pending_remote_retry();
-        self.stop_timed_loop();
-        self.overnight_auto_poke = None;
-        if matches!(stop, Some(RetryBudget | CommittedWork)) {
-            // End this dispatch, not the user's preference for future turns.
-            crate::tui::app::commands::clear_queued_poke_messages(self);
-        } else {
+        use crate::network_retry::{HostedTurnStop::*, SERVERLESS_RECONNECT_EXHAUSTED};
+        self.stop_turn_resend();
+        if !matches!(stop, Some(RetryBudget | CommittedWork)) {
             crate::tui::app::commands::disable_auto_poke(self);
         }
         let notice = match stop {
             Some(CommittedWork) => {
                 "The turn made progress. Check completed tools before continuing. The original prompt was not resent."
             }
+            // The error already explains that the turn was never submitted.
+            Some(RetryBudget) if cause.contains(SERVERLESS_RECONNECT_EXHAUSTED) => return,
             Some(RetryBudget) => {
                 "The runtime retried the provider. Check completed tools before resending the turn."
             }

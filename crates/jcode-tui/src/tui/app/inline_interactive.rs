@@ -681,6 +681,10 @@ impl App {
         // must not wipe the catalog this client already knows.
         let catalog_absent =
             snapshot.model_routes.is_empty() && snapshot.available_models.is_empty();
+        if provider_meta_changed {
+            self.remote_serverless_account_confirmed = false;
+            self.serving_route = None;
+        }
         if catalog_absent && !provider_name_changed {
             if provider_meta_changed {
                 self.invalidate_model_picker_cache();

@@ -678,6 +678,11 @@ impl Agent {
                         }
                         self.last_status_detail = Some(detail);
                     }
+                    // The provider already applied the serving identity. The
+                    // non-interactive loop has no attached header to refresh.
+                    StreamEvent::CacheObservation(_)
+                    | StreamEvent::ServingAccount { .. }
+                    | StreamEvent::ServingRoute { .. } => {}
                     StreamEvent::ServiceTier { tier, .. } => {
                         if trace {
                             eprintln!("[trace] provider_service_tier={tier}");

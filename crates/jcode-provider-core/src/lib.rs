@@ -26,6 +26,7 @@ pub use account_routing::{
     oauth_account_label, order_account_candidates, rotate_account_candidates,
 };
 
+pub use jcode_message_types::ServingAuth;
 pub use jcode_usage_types::{ModelUsage, compare_model_usage};
 pub use transport::is_transient_transport_error;
 
@@ -181,6 +182,31 @@ pub trait Provider: Send + Sync {
     /// Get the model identifier being used.
     fn model(&self) -> String {
         "unknown".to_string()
+    }
+
+    /// Model confirmed by the latest inference, when a relay knows it. This
+    /// is display metadata, never the model to persist, pin or send next.
+    fn serving_model(&self) -> Option<String> {
+        None
+    }
+
+    /// Actual upstream family behind a runtime wrapper, not the transport's
+    /// name and not an inference from the model's spelling.
+    fn serving_provider(&self) -> Option<String> {
+        None
+    }
+
+    /// Non-billing method observed by the executing transport. No credential
+    /// probes here: this can be read on the display path. Dual-auth providers
+    /// already report their authoritative credential via ModelChanged.
+    fn serving_auth_method(&self) -> Option<ServingAuth> {
+        None
+    }
+
+    /// Display name of the workspace executor selected by a relay, when
+    /// confirmed by this session's active worker. Never a routing authority.
+    fn execution_machine(&self) -> Option<String> {
+        None
     }
 
     /// Human-readable description of the auth method the active provider will
@@ -802,58 +828,10 @@ impl std::error::Error for SimpleCompletionError {
     }
 }
 
-/// Provider-reported usage for a non-agent completion.
-///
-/// Streams may report usage more than once (for example a start event with
-/// input tokens and a final event with output tokens). Each field keeps the
-/// latest value reported, matching how the agent turn loop treats repeated
-/// `TokenUsage` events (they are cumulative snapshots, not deltas).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SimpleCompletionUsage {
-    /// Model requested before the call, including private routing aliases.
-    pub requested_model: Option<String>,
-    /// Actual model explicitly reported by this response, never inferred.
-    pub resolved_model: Option<String>,
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub cache_read_input_tokens: Option<u64>,
-    pub cache_creation_input_tokens: Option<u64>,
-}
-
-/// Normalize optional response metadata without falling back to a configured ID.
-pub fn nonempty_response_model(model: Option<&str>) -> Option<&str> {
-    model.map(str::trim).filter(|model| !model.is_empty())
-}
-
-impl SimpleCompletionUsage {
-    pub fn observe(
-        &mut self,
-        input: Option<u64>,
-        output: Option<u64>,
-        cache_read: Option<u64>,
-        cache_creation: Option<u64>,
-    ) {
-        if input.is_some() {
-            self.input_tokens = input;
-        }
-        if output.is_some() {
-            self.output_tokens = output;
-        }
-        if cache_read.is_some() {
-            self.cache_read_input_tokens = cache_read;
-        }
-        if cache_creation.is_some() {
-            self.cache_creation_input_tokens = cache_creation;
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.input_tokens.is_none()
-            && self.output_tokens.is_none()
-            && self.cache_read_input_tokens.is_none()
-            && self.cache_creation_input_tokens.is_none()
-    }
-}
+mod completion_usage;
+pub use completion_usage::{
+    SimpleCompletionUsage, display_response_model, nonempty_response_model,
+};
 
 /// Premium request conservation mode for Copilot-compatible providers.
 /// 0 = normal (every user message is premium)

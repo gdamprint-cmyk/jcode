@@ -706,6 +706,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_connection_leader_wakes_waiters_and_releases_slot() {
+        let pool = SharedMcpPool::new(McpConfig::default());
+        let key = PoolKey::global("slow");
+        let ConnectAttempt::Leader(notify) = pool.begin_connect(&key).await else {
+            panic!("first call must lead");
+        };
+        let waiting = pool.wait_for_connect(&key, &notify);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        // Simulate a cancelled leader releasing its slot and waking followers.
+        {
+            let mut connecting = pool.connecting.lock().await;
+            connecting.remove(&key);
+        }
+        notify.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .unwrap();
+        assert!(matches!(
+            pool.begin_connect(&key).await,
+            ConnectAttempt::Leader(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn reconnect_waiter_observes_leader_completion_before_registration() {
         let pool = SharedMcpPool::new(McpConfig::default());
         let key = PoolKey::global("early");

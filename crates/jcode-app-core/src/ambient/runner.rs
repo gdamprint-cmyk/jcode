@@ -89,7 +89,7 @@ struct AmbientRunnerInner {
     active_user_sessions: RwLock<usize>,
     /// Soft interrupt queue for the currently-running ambient agent (if any).
     /// Telegram replies push messages here so they arrive mid-cycle.
-    active_cycle_queue: RwLock<Option<SoftInterruptQueue>>,
+    active_cycle_queue: RwLock<Option<(String, SoftInterruptQueue)>>,
 }
 
 impl AmbientRunnerHandle {
@@ -137,7 +137,7 @@ impl AmbientRunnerHandle {
     /// Returns true if injected into active cycle, false if queued as directive.
     pub async fn inject_message(&self, text: &str, source: &str) -> bool {
         let queue = self.inner.active_cycle_queue.read().await;
-        if let Some(ref q) = *queue
+        if let Some((session_id, q)) = queue.as_ref()
             && let Ok(mut q) = q.lock()
         {
             q.push(SoftInterruptMessage {
@@ -147,6 +147,8 @@ impl AmbientRunnerHandle {
                 source: SoftInterruptSource::User,
                 client_id: None,
             });
+            drop(q);
+            crate::wait_registry::notify_user_input(session_id);
             logging::info(&format!(
                 "{} message injected into active ambient cycle: {}",
                 source,
@@ -760,6 +762,10 @@ impl AmbientRunnerHandle {
                 }
             }
 
+            // Claiming removes items from disk before delivery starts. A
+            // private daemon must not retire between these two operations.
+            let delivery =
+                crate::server::reserve_per_run_delivery(crate::runtime_activity::global()).await;
             // Load manager to check should_run and update queue info
             let (should_run, ready_direct_items, next_direct_due) = match AmbientManager::new() {
                 Ok(mut mgr) => {
@@ -797,6 +803,7 @@ impl AmbientRunnerHandle {
                 self.deliver_ready_direct_items(&provider, ready_direct_items)
                     .await;
             }
+            drop(delivery);
 
             if !should_run {
                 let sleep_secs = if ambient_allowed {
@@ -1154,7 +1161,7 @@ impl AmbientRunnerHandle {
         // Expose the agent's soft interrupt queue so Telegram replies can be injected mid-cycle
         {
             let mut aq = self.inner.active_cycle_queue.write().await;
-            *aq = Some(agent.soft_interrupt_queue());
+            *aq = Some((ambient_session_id.clone(), agent.soft_interrupt_queue()));
         }
 
         self.set_running_detail("running agent").await;
