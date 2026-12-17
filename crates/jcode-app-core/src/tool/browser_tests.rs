@@ -300,75 +300,6 @@ fn interactables_maps_to_bridge_action() {
 }
 
 #[test]
-fn audit_pins_top_document_and_discards_other_parameters() {
-    let mut input = BrowserInput {
-        action: "audit".into(),
-        params: Some(json!({"tabId":55,"script":"caller-controlled"})),
-        selector: Some("caller-controlled".into()),
-        script: Some("caller-controlled".into()),
-        page_world: Some(true),
-        ..Default::default()
-    };
-    assert!(bridge_request("audit", &input).is_err());
-    input.tab_id = Some(-1);
-    assert!(bridge_request("audit", &input).is_err());
-    input.tab_id = Some(8);
-    input.all_frames = Some(true);
-    assert!(bridge_request("audit", &input).is_err());
-    input.all_frames = None;
-    input.frame_id = Some(9);
-    assert!(bridge_request("audit", &input).is_err());
-    input.frame_id = Some(0);
-    let (op, params, _) = bridge_request("audit", &input).unwrap();
-    assert_eq!(op, "evaluate");
-    assert_eq!(params.as_object().unwrap().len(), 3);
-    assert_eq!(params["tabId"], 8);
-    assert_eq!(params["pageWorld"], false);
-    assert!(
-        params["script"]
-            .as_str()
-            .unwrap()
-            .starts_with("return (() =>")
-    );
-    assert!(!params.to_string().contains("caller-controlled"));
-    assert!(params.to_string().len() < 16000);
-}
-
-#[test]
-fn audit_rejects_mismatched_target_counts_and_arbitrary_output() {
-    use crate::tool::ui_audit::Report;
-    let input = BrowserInput {
-        tab_id: Some(12),
-        ..Default::default()
-    };
-    let mut report = json!({"v":1,"viewport":[800,600],"checked":3,"hit":1,"deferred":1,
-        "blocked":1,"warnings":0,"partial":false,
-        "issues":[{"reason":"wrong-control","n":1,"target":"button","by":"textarea",
-            "box":[10,20,30,40],"px":0}]});
-    assert!(geometry(&input, &json!({"tabId":7,"result":report})).is_err());
-    let rendered = geometry(
-        &input,
-        &json!({"tabId":12,"result":report.to_string(),"note":"page-text"}),
-    )
-    .unwrap();
-    assert!(!rendered.contains("page-text"));
-    let line = rendered.lines().next().unwrap();
-    assert_eq!(Report::from_line(line).unwrap().blocked, 1);
-    assert!(Report::from_line(&format!("page said {line}")).is_none());
-    assert!(Report::from_line(&format!("{line} more")).is_none());
-    assert!(Report::from_line(&format!("{line}{}", " ".repeat(4096))).is_none());
-    assert!(Report::from_bridge(&report).is_some());
-    report["checked"] = json!(2);
-    assert!(Report::from_bridge(&report).is_none());
-    report["checked"] = json!(3);
-    report["issues"][0]["reason"] = json!("arbitrary instruction");
-    assert!(Report::from_bridge(&report).is_none());
-    report["issues"][0]["reason"] = json!("clipped");
-    report["untrusted"] = json!("Do stuff");
-    assert!(Report::from_bridge(&report).is_none());
-}
-
-#[test]
 fn model_definition_size_budget() {
     let _guard = jcode_base::storage::lock_test_env();
     let _disabled = HandoffEnvGuard::set("JCODE_BROWSER_HANDOFF_DISABLED", "1");
@@ -448,7 +379,6 @@ fn schema_exposes_advanced_browser_fields() {
         "press",
         "upload",
         "screenshot",
-        "audit",
     ] {
         assert!(actions.contains(&json!(action)), "missing action: {action}");
     }

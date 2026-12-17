@@ -40,9 +40,6 @@ impl Agent {
         // `jcode run` uses this path, so headless turns fire the same
         // lifecycle hooks as streaming turns (docs/HOOKS.md).
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
-        if result.is_ok() {
-            self.maybe_run_skill_review(start_message_index).await;
-        }
         result
     }
 
@@ -66,7 +63,7 @@ impl Agent {
         display_role: Option<crate::session::StoredDisplayRole>,
         status: Option<&crate::server::CaptureStatus>,
     ) -> Result<String> {
-        self.capture_with_attachments(user_message, Vec::new(), display_role, status, false)
+        self.capture_with_attachments(user_message, Vec::new(), display_role, status)
             .await
     }
 
@@ -75,16 +72,8 @@ impl Agent {
         user_message: &str,
         attachments: Vec<(String, String)>,
     ) -> Result<String> {
-        // Public one-shot JSON runs deserve the same verified review. Do
-        // not enroll internal captures (swarm workers and review forks).
-        let start = self.message_count();
-        let result = self
-            .capture_with_attachments(user_message, attachments, None, None, true)
-            .await;
-        if result.is_ok() && self.verified_turn.is_some() {
-            self.maybe_run_skill_review(start).await;
-        }
-        result
+        self.capture_with_attachments(user_message, attachments, None, None)
+            .await
     }
 
     async fn capture_with_attachments(
@@ -93,7 +82,6 @@ impl Agent {
         attachments: Vec<(String, String)>,
         display_role: Option<crate::session::StoredDisplayRole>,
         status: Option<&crate::server::CaptureStatus>,
-        public_run: bool,
     ) -> Result<String> {
         let lease = self.claim_server_turn()?;
         let _runtime_activity =
@@ -106,23 +94,10 @@ impl Agent {
             display_role,
             false,
         )?;
-        if !public_run {
-            self.verified_turn = None;
-            self.follow_through = None;
-            self.owner_workflow_enabled = false;
-            self._tool_policy_registration.set_local_names(None);
-        }
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
         }
-        // Workers and headless capture share the observer lifecycle. Keep the
-        // lease and the in-flight status sink until the result has been recorded.
-        let turn_started_at = Instant::now();
-        let start_message_index = self.message_count();
-        self.fire_turn_start_hook("capture");
-        let result = self.run_turn_observed(&lease, false, status).await;
-        self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
-        result
+        self.run_turn_observed(&lease, false, status).await
     }
 
     /// Run one conversation turn with streaming events via mpsc channel (per-client)
@@ -246,9 +221,6 @@ impl Agent {
         self.fire_turn_start_hook("chat");
         let result = self.run_reserved_turn_streaming_mpsc(lease, event_tx).await;
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
-        if result.is_ok() {
-            self.maybe_run_skill_review(start_message_index).await;
-        }
         result
     }
 
@@ -274,9 +246,6 @@ impl Agent {
         self.fire_turn_start_hook("failover");
         let result = self.run_reserved_turn_streaming_mpsc(lease, event_tx).await;
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
-        if result.is_ok() {
-            self.maybe_run_skill_review(start_message_index).await;
-        }
         result
     }
 
@@ -347,19 +316,6 @@ impl Agent {
         self.session.save()
     }
 
-    /// The interactive CLI uses set_canary("self-dev") for its normal
-    /// owner sessions, including sessions reattached after a reload.
-    /// Keep genuine test builds and internal workers out of both paths.
-    fn owner_session(&self) -> bool {
-        !self.suppress_skill_review
-            && !self.session.is_debug
-            && (!self.session.is_canary
-                || self.session.testing_build.as_deref() == Some("self-dev"))
-            && self.session.parent_id.is_none()
-            && self.session.system_prompt.is_none()
-            && !self.provider.owns_agent_loop()
-    }
-
     /// Append and persist a user message without starting a model turn.
     pub(crate) fn append_user_context_message(
         &mut self,
@@ -412,22 +368,6 @@ impl Agent {
         if starts_turn {
             self.begin_model_usage_turn(&input_id);
         }
-        self.verified_turn = None;
-        self.follow_through = None;
-        self.owner_workflow_enabled = false;
-        if starts_turn
-            && matches!(
-                display_role,
-                None | Some(crate::session::StoredDisplayRole::JarvisUser)
-            )
-            && !user_message.trim_start().starts_with("[auto]")
-            && self.owner_session()
-        {
-            self.begin_verified_turn(user_message, &input_id);
-            self.start_follow_through(user_message, &input_id);
-            self._tool_policy_registration
-                .set_local_names(self.owner_workflow_enabled.then_some(user_message));
-        }
         self.session.save()
     }
 
@@ -453,9 +393,9 @@ impl Agent {
 
     /// Fire the `turn_end` observer hook with turn outcome metadata.
     /// No-op (without building the payload) when the hook is not configured.
-    fn fire_turn_end_hook<T>(
+    fn fire_turn_end_hook(
         &self,
-        result: &Result<T>,
+        result: &Result<()>,
         started_at: Instant,
         start_message_index: usize,
     ) {

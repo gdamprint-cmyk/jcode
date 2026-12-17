@@ -38,51 +38,6 @@ fn publish_side_panel_snapshot(session_id: &str, snapshot: &crate::side_panel::S
     }));
 }
 
-// Persist the first concrete task independently of UI display. A session may
-// also create a backlog or checkpoint a secondary task. Neither may replace
-// an existing selection. An explicit show/focus can always change it.
-fn attach_if_unbound(ctx: &ToolContext, goal: &crate::goal::Goal) -> Result<()> {
-    let dir = ctx.working_dir.as_deref();
-    if goal.status.is_resumable()
-        && !crate::goal::load_attached_goal(&ctx.session_id, dir)?
-            .is_some_and(|current| current.status.is_resumable())
-    {
-        crate::goal::attach_goal_to_session(&ctx.session_id, goal, dir)?;
-    }
-    Ok(())
-}
-
-// The write has already succeeded. Reporting it as a failed create could
-// cause the caller to repeat a non-idempotent operation.
-fn binding_notice(ctx: &ToolContext, goal: &crate::goal::Goal) -> &'static str {
-    if attach_if_unbound(ctx, goal).is_err() {
-        "\nSaved, but session attachment failed. Use show with this ID before resuming."
-    } else {
-        ""
-    }
-}
-
-fn select_goal(
-    ctx: &ToolContext,
-    goal: &crate::goal::Goal,
-    display: crate::goal::GoalDisplayMode,
-    focus: bool,
-) -> Result<()> {
-    use crate::goal::GoalDisplayMode;
-    let dir = ctx.working_dir.as_deref();
-    if display == GoalDisplayMode::None {
-        return crate::goal::attach_goal_to_session(&ctx.session_id, goal, dir);
-    }
-    let mode = if focus || display == GoalDisplayMode::Focus {
-        GoalDisplayMode::Focus
-    } else {
-        GoalDisplayMode::Auto
-    };
-    let snapshot = crate::goal::write_goal_page(&ctx.session_id, dir, goal, mode)?;
-    publish_side_panel_snapshot(&ctx.session_id, &snapshot);
-    Ok(())
-}
-
 fn maybe_publish_goals_overview_refresh(
     session_id: &str,
     working_dir: Option<&std::path::Path>,
@@ -95,8 +50,8 @@ fn maybe_publish_goals_overview_refresh(
     Ok(())
 }
 
-fn goal_page_is_open(session_id: &str, goal: &crate::goal::Goal) -> Result<bool> {
-    let page_id = crate::goal::scoped_goal_page_id(goal);
+fn goal_page_is_open(session_id: &str, goal_id: &str) -> Result<bool> {
+    let page_id = crate::goal::goal_page_id(goal_id);
     let snapshot = crate::side_panel::snapshot_for_session(session_id)?;
     Ok(snapshot.pages.iter().any(|page| page.id == page_id))
 }
@@ -139,38 +94,6 @@ struct GoalInput {
     ///   option failed and the evidence that would justify reconsideration").
     #[serde(default)]
     review_condition: Option<GoalReviewConditionInput>,
-}
-
-impl GoalInput {
-    fn checked_scope(
-        &self,
-        dir: Option<&std::path::Path>,
-    ) -> Result<Option<crate::goal::GoalScope>> {
-        use crate::goal::GoalScope;
-        if matches!(self.action.as_str(), "list" | "review") {
-            return Ok(None);
-        }
-        if let Some(value) = self.scope.as_deref() {
-            return GoalScope::parse(value)
-                .map(Some)
-                .ok_or_else(|| anyhow::anyhow!("scope must be global or project"));
-        }
-        // The same slug is valid in both stores. Unqualified commands must
-        // never silently inspect or change the project copy instead of the
-        // global initiative. Explicit scopes take the single-read path.
-        if matches!(
-            self.action.as_str(),
-            "show" | "focus" | "update" | "checkpoint" | "resume"
-        ) && let Some(id) = self.id.as_deref()
-            && crate::goal::load_goal(id, Some(GoalScope::Global), dir)?.is_some()
-        {
-            if crate::goal::load_goal(id, Some(GoalScope::Project), dir)?.is_some() {
-                anyhow::bail!("Ambiguous initiative ID. Specify scope as global or project.");
-            }
-            return Ok(Some(GoalScope::Global));
-        }
-        Ok(None)
-    }
 }
 
 /// The condition that makes a deferred goal worth reconsidering.
@@ -259,11 +182,11 @@ impl Tool for InitiativeTool {
                 "action": {
                     "type": "string",
                     "enum": ["create", "list", "show", "resume", "update", "checkpoint", "focus", "review"],
-                    "description": "Create or checkpoint binds a free session. Use show with an ID to switch initiatives."
+                    "description": "Action."
                 },
                 "id": {"type": "string"},
                 "title": {"type": "string"},
-                "scope": {"type": "string", "description": "global or project. Required for duplicate IDs."},
+                "scope": {"type": "string"},
                 "status": {"type": "string"},
                 "description": {"type": "string"},
                 "why": {"type": "string"},
@@ -294,7 +217,6 @@ impl Tool for InitiativeTool {
         let action_label = params.action.clone();
         let goal_id_label = params.id.clone().unwrap_or_else(|| "<none>".to_string());
         let working_dir = ctx.working_dir.as_deref();
-        let scope = params.checked_scope(working_dir)?;
         let display = params
             .display
             .as_deref()
@@ -322,7 +244,11 @@ impl Tool for InitiativeTool {
                     .title
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("title is required for create"))?;
-                let scope = scope.unwrap_or(crate::goal::GoalScope::Project);
+                let scope = params
+                    .scope
+                    .as_deref()
+                    .and_then(crate::goal::GoalScope::parse)
+                    .unwrap_or(crate::goal::GoalScope::Project);
                 let goal = crate::goal::create_goal(
                     crate::goal::GoalCreateInput {
                         id: params.id.clone(),
@@ -345,8 +271,7 @@ impl Tool for InitiativeTool {
                 )?;
                 let metadata = serde_json::to_value(&goal)?;
                 let output = if display == crate::goal::GoalDisplayMode::None {
-                    let notice = binding_notice(&ctx, &goal);
-                    ToolOutput::new(format!("Created initiative `{}` ({}){notice}", goal.id, goal.title))
+                    ToolOutput::new(format!("Created initiative `{}` ({})", goal.id, goal.title))
                 } else {
                     let snapshot =
                         crate::goal::write_goal_page(&ctx.session_id, working_dir, &goal, display)?;
@@ -366,42 +291,52 @@ impl Tool for InitiativeTool {
                     .id
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("id is required for show/focus"))?;
-                let Some(goal) = crate::goal::load_goal(id, scope, working_dir)? else {
-                    anyhow::bail!("initiative not found: {}", id);
-                };
-                select_goal(&ctx, &goal, display, params.action == "focus")?;
-                Ok(ToolOutput::new(crate::goal::render_goal_detail(&goal))
-                    .with_title(goal.title.clone())
-                    .with_metadata(serde_json::to_value(&goal)?))
+                if display == crate::goal::GoalDisplayMode::None {
+                    let Some(goal) = crate::goal::load_goal(id, None, working_dir)? else {
+                        anyhow::bail!("initiative not found: {}", id);
+                    };
+                    crate::goal::attach_goal_to_session(&ctx.session_id, &goal, working_dir)?;
+                    Ok(ToolOutput::new(crate::goal::render_goal_detail(&goal))
+                        .with_title(goal.title.clone())
+                        .with_metadata(serde_json::to_value(&goal)?))
+                } else {
+                    let Some(result) = crate::goal::open_goal_for_session(
+                        &ctx.session_id,
+                        working_dir,
+                        id,
+                        params.action == "focus" || display == crate::goal::GoalDisplayMode::Focus,
+                    )?
+                    else {
+                        anyhow::bail!("initiative not found: {}", id);
+                    };
+                    publish_side_panel_snapshot(&ctx.session_id, &result.snapshot);
+                    Ok(
+                        ToolOutput::new(crate::goal::render_goal_detail(&result.goal))
+                            .with_title(result.goal.title.clone())
+                            .with_metadata(serde_json::to_value(&result.goal)?),
+                    )
+                }
             }
             "resume" => {
-                // A tool call has no human choosing from the overview. A
-                // more recent write in another session is not a selection.
-                let eligible = |g: &crate::goal::Goal| {
-                    g.status.is_resumable() && scope.is_none_or(|s| s == g.scope)
-                };
-                let goal = if let Some(id) = params.id.as_deref() {
-                    crate::goal::load_goal(id, scope, working_dir)?.filter(eligible)
-                        .ok_or_else(|| anyhow::anyhow!("No resumable initiative with the requested ID and scope"))?
-                } else if let Some(selected) = crate::goal::load_attached_goal(
-                    &ctx.session_id, working_dir,
-                )?.filter(eligible) {
-                    selected
-                } else {
-                    let mut choices = crate::goal::list_relevant_goals(working_dir)?
-                        .into_iter().filter(eligible);
-                    let Some(only) = choices.next() else {
+                let goal = if display == crate::goal::GoalDisplayMode::None {
+                    let Some(goal) = crate::goal::resume_goal(&ctx.session_id, working_dir)? else {
                         return Ok(ToolOutput::new("No resumable goals found."));
                     };
-                    if choices.next().is_some() {
-                        return Ok(ToolOutput::new(
-                            "Multiple resumable initiatives, none selected. Use list, then show with the intended ID."
-                        ));
-                    }
-                    only
+                    crate::goal::attach_goal_to_session(&ctx.session_id, &goal, working_dir)?;
+                    goal
+                } else {
+                    let Some(result) = crate::goal::resume_goal_for_session(
+                        &ctx.session_id,
+                        working_dir,
+                        display == crate::goal::GoalDisplayMode::Focus,
+                    )?
+                    else {
+                        return Ok(ToolOutput::new("No resumable goals found."));
+                    };
+                    publish_side_panel_snapshot(&ctx.session_id, &result.snapshot);
+                    result.goal
                 };
-                select_goal(&ctx, &goal, display, false)?;
-                let mut output = format!("Resumed initiative `{}` ({}, {})", goal.id, goal.title, goal.scope.as_str());
+                let mut output = format!("Resumed initiative `{}` ({})", goal.id, goal.title);
                 if let Some(progress) = goal.progress_percent {
                     output.push_str(&format!(" — {}%", progress));
                 }
@@ -427,7 +362,10 @@ impl Tool for InitiativeTool {
                     .transpose()?;
                 let goal = crate::goal::update_goal(
                     id,
-                    scope,
+                    params
+                        .scope
+                        .as_deref()
+                        .and_then(crate::goal::GoalScope::parse),
                     working_dir,
                     crate::goal::GoalUpdateInput {
                         title: params.title.clone(),
@@ -463,16 +401,11 @@ impl Tool for InitiativeTool {
                     },
                 )?
                 .ok_or_else(|| anyhow::anyhow!("initiative not found: {}", id))?;
-                let notice = if params.action == "checkpoint" {
-                    binding_notice(&ctx, &goal)
-                } else {
-                    ""
-                };
                 if display != crate::goal::GoalDisplayMode::None {
                     let should_write_goal_page = match display {
                         crate::goal::GoalDisplayMode::None => false,
                         crate::goal::GoalDisplayMode::UpdateOnly => {
-                            goal_page_is_open(&ctx.session_id, &goal)?
+                            goal_page_is_open(&ctx.session_id, &goal.id)?
                         }
                         crate::goal::GoalDisplayMode::Auto
                         | crate::goal::GoalDisplayMode::Focus => true,
@@ -489,7 +422,7 @@ impl Tool for InitiativeTool {
                     maybe_publish_goals_overview_refresh(&ctx.session_id, working_dir)?;
                 }
                 Ok(
-                    ToolOutput::new(format!("Updated initiative `{}` ({}){notice}", goal.id, goal.title))
+                    ToolOutput::new(format!("Updated initiative `{}` ({})", goal.id, goal.title))
                         .with_title(goal.title.clone())
                         .with_metadata(serde_json::to_value(&goal)?),
                 )

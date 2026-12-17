@@ -1066,11 +1066,6 @@ pub struct SkillReviewConfig {
     pub interval_turns: u32,
     /// Optional model override for the review fork.
     pub model: Option<String>,
-    /// Optional absolute isolated Python interpreter for verified reviews.
-    /// With this key present, only the fixed local evaluator is eligible.
-    /// Missing/misconfigured evaluators never fall back to a writing agent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verified_python: Option<String>,
 }
 
 impl Default for SkillReviewConfig {
@@ -1079,7 +1074,6 @@ impl Default for SkillReviewConfig {
             enabled: false,
             interval_turns: 15,
             model: None,
-            verified_python: None,
         }
     }
 }

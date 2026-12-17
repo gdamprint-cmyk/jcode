@@ -89,6 +89,127 @@ fn load_history(ctx: &TenantContext, session_id: &str) -> Result<Conversation> {
     Ok(conversation)
 }
 
+// Local timestamps and tool durations can differ between the relay and gateway.
+fn same_message(a: &Message, b: &Message) -> Result<bool> {
+    Ok(a.role == b.role && serde_json::to_value(&a.content)? == serde_json::to_value(&b.content)?)
+}
+
+fn starts_with(messages: &[Message], prefix: &[Message]) -> Result<bool> {
+    if messages.len() < prefix.len() {
+        return Ok(false);
+    }
+    for (message, prior) in messages.iter().zip(prefix) {
+        if !same_message(message, prior)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// take_relayed_round can split a native assistant message containing several
+// calls into one assistant/user pair per receipt. Only the first gets the text.
+fn split_receipts_len(reply: &[Message], rounds: &[Message]) -> Result<Option<usize>> {
+    let mut native = rounds.iter();
+    // An odd trailing message is not a receipt pair and stays in the new input.
+    let (pairs, _) = reply.as_chunks::<2>();
+    let mut echoed = pairs.iter();
+    let mut consumed = 0;
+    while let Some(assistant) = native.next() {
+        let blocks = assistant.content.as_slice();
+        let first = usize::from(matches!(blocks.first(), Some(ContentBlock::Text { .. })));
+        if assistant.role != Role::Assistant || first == blocks.len() {
+            return Ok(None);
+        }
+        for (index, block) in blocks[first..].iter().enumerate() {
+            let (ContentBlock::ToolUse { id, .. }, Some(result), Some([call, receipt])) =
+                (block, native.next(), echoed.next())
+            else {
+                return Ok(None);
+            };
+            let expected = if index == 0 {
+                &blocks[..=first]
+            } else {
+                std::slice::from_ref(block)
+            };
+            if call.role != Role::Assistant
+                || serde_json::to_value(&call.content)? != serde_json::to_value(expected)?
+                || result.role != Role::User
+                || !matches!(result.content.as_slice(), [ContentBlock::ToolResult { tool_use_id, .. }] if tool_use_id == id)
+                || !same_message(receipt, result)?
+            {
+                return Ok(None);
+            }
+            consumed += 2;
+        }
+    }
+    Ok(Some(consumed))
+}
+
+/// Number of submitted messages already represented by the native checkpoint.
+fn relay_prefix_len(
+    submitted: &[Message],
+    baseline: &[Message],
+    native: &[Message],
+) -> Result<Option<usize>> {
+    let Some((answer, input)) = baseline.split_last() else {
+        return Ok(None);
+    };
+    // Always verify the entire prior request, including the part that the
+    // gateway summarized. A matching prompt alone is not continuity evidence.
+    if submitted.len() < baseline.len() || !starts_with(submitted, input)? {
+        return Ok(None);
+    }
+    let reply = &submitted[input.len()..];
+    if same_message(answer, &reply[0])? {
+        return Ok(Some(baseline.len())); // Text-only relay.
+    }
+
+    // Streaming relays also record the tool rounds before the final text.
+    // Anchor those rounds to the native turn, not an arbitrary occurrence of
+    // the answer. Missing, edited or truncated receipts must not restore it.
+    let Some(prompt) = input.last() else {
+        return Ok(None);
+    };
+    if reply[0].role != Role::Assistant
+        || !reply[0]
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+    {
+        return Ok(None);
+    }
+    let Some(start) = native.iter().rposition(|m| {
+        m.role == Role::User
+            && !m
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+    }) else {
+        return Ok(None);
+    };
+    let [native_prompt, rounds @ .., native_answer] = &native[start..] else {
+        return Ok(None);
+    };
+    if rounds.last().is_none_or(|m| m.role != Role::User)
+        || answer.role != Role::Assistant
+        || !same_message(prompt, native_prompt)?
+        || !same_message(answer, native_answer)?
+    {
+        return Ok(None);
+    }
+    let echoed = if starts_with(reply, rounds)? {
+        rounds.len()
+    } else if let Some(count) = split_receipts_len(reply, rounds)? {
+        count
+    } else {
+        return Ok(None);
+    };
+    let Some(final_message) = reply.get(echoed) else {
+        return Ok(None);
+    };
+    Ok(same_message(answer, final_message)?.then_some(baseline.len() + echoed))
+}
+
 pub(super) fn restore(
     ctx: &TenantContext,
     session_id: &str,
@@ -105,27 +226,12 @@ pub(super) fn restore(
             .context("decode native conversation history")?;
         if !messages.is_empty() {
             let durable = load_history(ctx, session_id)?;
-            if let Some(baseline) = durable.relay_history {
-                let mut matches = !baseline.is_empty() && messages.len() >= baseline.len();
-                if matches {
-                    for (submitted, prior) in messages.iter().zip(&baseline) {
-                        if submitted.role != prior.role
-                            || serde_json::to_value(&submitted.content)?
-                                != serde_json::to_value(&prior.content)?
-                        {
-                            matches = false;
-                            break;
-                        }
-                    }
-                }
-                if matches {
-                    // The relay only saw the final text, not gateway tool
-                    // rounds. Retain those native rounds and append only new
-                    // relay-side context. Changed/truncated histories reset.
-                    let suffix = messages.split_off(baseline.len());
-                    messages = durable.messages;
-                    messages.extend(suffix);
-                }
+            if let Some(baseline) = &durable.relay_history
+                && let Some(consumed) = relay_prefix_len(&messages, baseline, &durable.messages)?
+            {
+                let suffix = messages.split_off(consumed);
+                messages = durable.messages;
+                messages.extend(suffix);
             }
         }
         let current: Message = match &context.current_message {
@@ -233,6 +339,7 @@ pub(super) async fn execute(
     let report = jcode_serverless::gateway::live_event_reporter();
     let preview = jcode_serverless::gateway::live_video_preview_reporter();
     let report_workers = jcode_serverless::gateway::live_worker_reporter();
+    let report_execution = jcode_serverless::gateway::live_execution_reporter();
     let session_id = agent.session_id().to_owned();
     let mut changes = crate::bus::Bus::global().subscribe();
     let mut drain = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -262,6 +369,18 @@ pub(super) async fn execute(
             }
             sample_workers()
         };
+        // The submitting device is not necessarily the selected executor.
+        // Follow env switches/reconnections, including during long tools.
+        let sample_execution = || async {
+            if let Some(report) = &report_execution {
+                report(
+                    super::remote_exec::selected_worker_usage(&session_id, None)
+                        .await
+                        .0,
+                );
+            }
+        };
+        sample_execution().await;
         let mut active = refresh();
         // Worker counters replace the previous sample. Only card and tool
         // changes append a Todos event, as required by older clients.
@@ -270,7 +389,10 @@ pub(super) async fn execute(
         tick.reset();
         loop {
             tokio::select! {
-                _ = tick.tick(), if active => active = sample_workers(),
+                _ = tick.tick() => {
+                    if active { active = sample_workers(); }
+                    sample_execution().await;
+                }
                 event = rx.recv() => {
                     let Some(event) = event else { break };
                     if let crate::protocol::ServerEvent::StatusDetail { detail } = &event
@@ -294,20 +416,19 @@ pub(super) async fn execute(
             }
         }
         refresh();
+        sample_execution().await;
     }));
     // Move interleaves the client posts mid-turn into the agent's soft
     // interrupt queue so they land at the next safe point, as in a local turn.
     // A cancelled gateway future drops its join handles without stopping
     // their tasks. Keep the pump scoped to the turn instead of detaching it.
     let mut pumps = tokio::task::JoinSet::new();
-    if let Some(take) = jcode_serverless::gateway::live_interleave_taker() {
+    if let Some(mut inbox) = jcode_serverless::gateway::live_interleave_receiver() {
         let queue = agent.soft_interrupt_queue();
         let session_id = agent.session_id().to_owned();
         pumps.spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
             loop {
-                tick.tick().await;
-                enqueue_interleaves(&session_id, &queue, take());
+                enqueue_interleaves(&session_id, &queue, inbox.recv().await);
             }
         });
     }
@@ -398,6 +519,10 @@ fn enqueue_interleaves(
     drop(queue);
     crate::wait_registry::notify_user_input(session_id);
 }
+
+#[cfg(test)]
+#[path = "conversation/checkpoint_tests.rs"]
+mod checkpoint_tests;
 
 #[cfg(test)]
 mod tests {

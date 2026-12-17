@@ -55,10 +55,13 @@ fn stream_event_is_replay_visible(event: &StreamEvent) -> bool {
         | StreamEvent::ThinkingDone { .. }
         | StreamEvent::RetryRollback { .. }
         | StreamEvent::TokenUsage { .. }
+        | StreamEvent::CacheObservation(_)
         | StreamEvent::ConnectionType { .. }
         | StreamEvent::ConnectionPhase { .. }
         | StreamEvent::StatusDetail { .. }
         | StreamEvent::ServiceTier { .. }
+        | StreamEvent::ServingAccount { .. }
+        | StreamEvent::ServingRoute { .. }
         | StreamEvent::Error { .. }
         | StreamEvent::SessionId(_)
         | StreamEvent::UpstreamProvider { .. } => false,

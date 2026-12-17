@@ -1,16 +1,91 @@
-use super::tool_output_looks_failed;
+use super::{ToolCall, tool_failure_reason};
 
-/// Parse batch result content to determine per-sub-call success/error.
-/// Returns a Vec<bool> where `true` means that sub-call errored.
-/// The batch output format is:
-///   --- [1] tool_name ---
-///   <output or Error: ...>
-///   --- [2] tool_name ---
-///   ...
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BatchSubResult {
-    pub errored: bool,
-    pub content: String,
+/// Keep the child diagnostics separate. Treating the entire batch as one
+/// command lets a printed log in one section create a false copy badge, or
+/// a later successful shell footer erase an earlier failure.
+#[derive(Default)]
+pub(crate) struct ToolStatus<'a> {
+    pub failure: Option<String>,
+    pub counts: Option<BatchCompletionCounts>,
+    pub children: Vec<ChildStatus<'a>>,
+}
+
+pub(crate) struct ChildStatus<'a> {
+    pub name: &'a str,
+    pub input: &'a serde_json::Value,
+    pub output: Option<&'a str>,
+    pub failure: Option<String>,
+}
+
+impl<'a> ToolStatus<'a> {
+    pub fn new(tool: Option<&'a ToolCall>, content: &'a str) -> Self {
+        let Some(batch) = tool.filter(|tc| tc.name == "batch") else {
+            return Self {
+                failure: tool_failure_reason(tool, content),
+                ..Self::default()
+            };
+        };
+        let mut counts = parse_batch_completion_counts(content);
+        let outputs = parse_batch_sub_outputs_by_index(content);
+        let calls = batch
+            .input
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .map_or(&[][..], Vec::as_slice);
+        let children: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                let name = input
+                    .get("tool")
+                    .or_else(|| input.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let params = input.get("parameters").unwrap_or(input);
+                let output = outputs.get(&(i + 1)).copied();
+                let failure = output.and_then(|raw| {
+                    jcode_tui_tool_display::failure_reason_for_call(name, params, raw)
+                });
+                ChildStatus {
+                    name,
+                    input,
+                    output,
+                    failure,
+                }
+            })
+            .collect();
+        // The runner counts successful tool invocations, so even a nonzero
+        // shell exit can be in the footer's success count. Never subtract
+        // failures twice, or discard a failure whose section was clipped.
+        if let Some(tally) = &mut counts
+            && tally.total() == children.len()
+        {
+            let diagnosed = children
+                .iter()
+                .filter(|child| child.failure.is_some())
+                .count();
+            if diagnosed > tally.failed {
+                tally.failed = diagnosed;
+                tally.succeeded = children.len() - diagnosed;
+            }
+        }
+        let failure = if counts.is_none() && outputs.is_empty() {
+            tool_failure_reason(tool, content)
+        } else {
+            None
+        };
+        Self {
+            failure,
+            counts,
+            children,
+        }
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failure.is_some()
+            || self.counts.is_some_and(|c| c.failed > 0)
+            || self.children.iter().any(|child| child.failure.is_some())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,31 +156,32 @@ pub(crate) fn parse_batch_completion_counts(content: &str) -> Option<BatchComple
     None
 }
 
-pub(crate) fn finalize_batch_section(raw: &str) -> BatchSubResult {
-    let mut content = raw.trim_end_matches(['\n', '\r']).to_string();
-    if let Some((body, footer)) = content.rsplit_once("\n\n") {
-        if is_batch_footer_line(footer.trim()) {
-            content = body.trim_end_matches(['\n', '\r']).to_string();
-        }
-    } else if is_batch_footer_line(content.trim()) {
-        content.clear();
+fn finalize_batch_section(raw: &str) -> &str {
+    let content = raw.trim_end_matches(['\n', '\r']);
+    if let Some((body, footer)) = content.rsplit_once("\n\n")
+        && is_batch_footer_line(footer.trim())
+    {
+        return body.trim_end_matches(['\n', '\r']);
     }
-
-    let errored = tool_output_looks_failed(&content);
-
-    BatchSubResult { errored, content }
+    if is_batch_footer_line(content.trim()) {
+        ""
+    } else {
+        content
+    }
 }
 
 #[cfg(test)]
-pub(crate) fn parse_batch_sub_outputs(content: &str) -> Vec<BatchSubResult> {
+pub(crate) fn parse_batch_sub_outputs(content: &str) -> Vec<&str> {
     parse_batch_sub_outputs_by_index(content)
         .into_values()
         .collect()
 }
 
+/// Split only. ToolStatus classifies each borrowed section with the
+/// corresponding call, since a command's arguments can explain its status.
 pub(crate) fn parse_batch_sub_outputs_by_index(
     content: &str,
-) -> std::collections::BTreeMap<usize, BatchSubResult> {
+) -> std::collections::BTreeMap<usize, &str> {
     let mut results = std::collections::BTreeMap::new();
     let mut current_index: Option<usize> = None;
     let mut current_content_start: Option<usize> = None;
@@ -188,14 +264,8 @@ mod tests {
         let parsed = parse_batch_sub_outputs_by_index(content);
 
         assert_eq!(parsed.len(), 2);
-        assert_eq!(
-            parsed.get(&1).map(|result| result.content.as_str()),
-            Some("first output")
-        );
-        assert_eq!(
-            parsed.get(&2).map(|result| result.content.as_str()),
-            Some("second output")
-        );
+        assert_eq!(parsed.get(&1).copied(), Some("first output"));
+        assert_eq!(parsed.get(&2).copied(), Some("second output"));
     }
 
     #[test]

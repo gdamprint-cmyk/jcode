@@ -59,8 +59,6 @@ mod lifecycle;
 mod live_status;
 pub(crate) use live_status::CaptureStatus;
 mod live_turn;
-#[cfg(windows)]
-mod desktop_dragon;
 mod mobile_local;
 mod provider_control;
 mod reload;
@@ -460,7 +458,11 @@ use self::reload_state::{
     clear_reload_marker_if_stale_for_pid, publish_reload_socket_ready, reload_marker_policy,
 };
 
-pub use self::lifecycle::configure_temporary_server;
+pub(crate) use self::lifecycle::reserve_per_run_delivery;
+pub use self::lifecycle::{
+    configure_temporary_server, per_run_server_owner, restore_legacy_server_lifetime,
+    use_per_run_socket,
+};
 #[cfg(unix)]
 pub use self::socket::spawn_server_notify;
 #[cfg(unix)]
@@ -1027,7 +1029,7 @@ impl Server {
         crate::mobile_runner::spawn_cloud_runner();
         // On the user's own computer, take messages the phone sends to
         // sessions running here (only while mobile sync is enabled).
-        let local_sessions = mobile_local::DaemonSessions {
+        mobile_local::spawn(mobile_local::DaemonSessions {
             sessions: Arc::clone(&self.sessions),
             soft_interrupt_queues: Arc::clone(&self.soft_interrupt_queues),
             swarm: live_turn::LiveTurnSwarmContext::new(
@@ -1037,12 +1039,7 @@ impl Server {
                 &self.event_counter,
                 &self.swarm_event_tx,
             ),
-        };
-        #[cfg(windows)]
-        if temporary_server_policy.is_none() {
-            desktop_dragon::spawn(local_sessions.clone());
-        }
-        mobile_local::spawn(local_sessions);
+        });
         Self::spawn_cloud_activity_keepalive(Arc::clone(&self.swarm_state.members));
 
         // Initialize the memory agent early so it's ready for all sessions
@@ -2136,10 +2133,6 @@ impl Server {
         // daemon whose identity is already published: the landing can then
         // prove what runs, instead of trusting a reload command's exit code.
         landing_identity::publish_identity_and_recover();
-        #[cfg(windows)]
-        if is_shared_socket(&self.socket_path) {
-            landing_identity::await_client_activation().await;
-        }
 
         crate::logging::info(&format!("Server listening on {:?}", self.socket_path));
         crate::logging::info(&format!("Debug socket on {:?}", self.debug_socket_path));

@@ -44,6 +44,7 @@ impl Agent {
         );
         let mut final_text = String::new();
         let mut receipts = super::streaming::ToolReceipts::default();
+        let mut executed_native_tool = false;
         let mut preview_shown = false;
         let trace = trace_enabled();
         let mut context_limit_retries = 0u32;
@@ -306,26 +307,15 @@ impl Agent {
 
             let mut retry_after_compaction = false;
             let mut retry_after_stream_error = false;
-            let mut executed_native_tool = false;
-            while let Some(event) = tokio::select! {
-                biased;
-                _ = self.graceful_shutdown.notified() => None,
-                event = stream.next() => event,
-            } {
-                let event = match self.prepare_stream_item(
-                    event,
-                    executed_native_tool || saw_message_end,
-                    &mut text_content,
-                    &mut tool_calls,
-                    &mut sdk_tool_results,
-                ) {
+            while let Some(event) = stream.next().await {
+                let event = match event {
                     Ok(event) => event,
                     Err(e) if self.provider.owns_agent_loop() => {
                         self.checkpoint_relay_error(&crate::util::format_error_chain(&e));
                         return Err(e);
                     }
                     Err(e) => {
-                        let err_str = crate::util::format_error_chain(&e);
+                        let err_str = e.to_string();
                         self.record_failed_account_route(&err_str);
                         usage_recorder.finish();
                         if self.try_auto_compact_after_context_limit(&err_str) {
@@ -347,11 +337,10 @@ impl Agent {
                             retry_after_compaction = true;
                             break;
                         }
-                        // Never retry a committed attempt or a draft without
-                        // ownership. Retain bounded recovery for a safe transport failure.
-                        if !executed_native_tool && !saw_message_end
-                            && !self.provider.handles_tools_internally()
-                            && super::response_recovery::is_transient_stream_error(&err_str)
+                        // A transport-level failure is transient by
+                        // definition: the request never produced an answer.
+                        // Re-issue it, bounded, instead of ending the turn.
+                        if super::response_recovery::is_transient_stream_error(&err_str)
                             && stream_error_retries
                                 < super::response_recovery::MAX_STREAM_ERROR_RETRIES
                         {
@@ -689,6 +678,11 @@ impl Agent {
                         }
                         self.last_status_detail = Some(detail);
                     }
+                    // The provider already applied the serving identity. The
+                    // non-interactive loop has no attached header to refresh.
+                    StreamEvent::CacheObservation(_)
+                    | StreamEvent::ServingAccount { .. }
+                    | StreamEvent::ServingRoute { .. } => {}
                     StreamEvent::ServiceTier { tier, .. } => {
                         if trace {
                             eprintln!("[trace] provider_service_tier={tier}");
@@ -818,20 +812,110 @@ impl Agent {
                         tool_name,
                         input,
                     } => {
-                        anyhow::ensure!(
-                            !streaming_tools.contains_key(&request_id)
-                                && !tool_calls.iter().any(|tc| tc.id == request_id),
-                            "{}: native call duplicates a drafted tool",
-                            crate::network_retry::INFERENCE_NO_REPLAY
-                        );
-                        self.run_native_callback(&mut receipts, request_id, tool_name, input)
-                            .await?;
+                        // Execute native tool and send result back to SDK bridge
+                        if trace {
+                            eprintln!(
+                                "[trace] native_tool_call request_id={} tool={}",
+                                request_id, tool_name
+                            );
+                        }
+                        let ctx = ToolContext {
+                            session_id: self.session.id.clone(),
+                            message_id: self.session.id.clone(),
+                            tool_call_id: request_id.clone(),
+                            working_dir: self.working_dir().map(PathBuf::from),
+                            stdin_request_tx: self.stdin_request_tx.clone(),
+                            graceful_shutdown_signal: Some(self.graceful_shutdown.clone()),
+                            execution_mode: ToolExecutionMode::AgentTurn,
+                        };
+                        crate::telemetry::record_tool_call();
+                        let tool_result = super::turn_streaming_mpsc::execute_with_background(
+                            self.registry.clone(),
+                            tool_name.clone(),
+                            ToolCall::normalize_input_to_object(input),
+                            ctx,
+                            self.soft_interrupt_queue(),
+                        )
+                        .await;
+                        if tool_result.is_err() {
+                            crate::telemetry::record_tool_failure();
+                        }
+                        let native_result = match tool_result {
+                            Ok(output) => NativeToolResult::success(request_id, output.output),
+                            Err(e) => NativeToolResult::error(request_id, e.to_string()),
+                        };
+                        // Send result back to SDK bridge
+                        if let Some(sender) = self.provider.native_result_sender() {
+                            let _ = sender.send(native_result).await;
+                        }
                     }
                     // prepare_stream_item normalizes both error representations.
                     StreamEvent::Error {
                         message,
                         retry_after_secs,
                     } => {
+                        if trace {
+                            eprintln!("[trace] stream_error {}", message);
+                        }
+                        usage_recorder.finish();
+                        self.checkpoint_relay_error(&message);
+                        if self.try_auto_compact_after_context_limit(&message) {
+                            log_agent_provider_stream_lifecycle(
+                                logging::LogLevel::Warn,
+                                self,
+                                "stream_event_retry_after_compaction",
+                                api_start,
+                                vec![
+                                    ("mode", "blocking".to_string()),
+                                    ("error", message.clone()),
+                                    (
+                                        "context_limit_retries",
+                                        (context_limit_retries + 1).to_string(),
+                                    ),
+                                ],
+                            );
+                            Self::count_compaction_retry(&mut context_limit_retries)?;
+                            retry_after_compaction = true;
+                            break;
+                        }
+                        // A transient stream error must not kill the turn: the
+                        // provider failed mid-stream, so the request never
+                        // produced an answer. Re-issue it, bounded.
+                        if super::response_recovery::is_transient_stream_error(&message)
+                            && stream_error_retries
+                                < super::response_recovery::MAX_STREAM_ERROR_RETRIES
+                        {
+                            stream_error_retries += 1;
+                            retry_after_stream_error = true;
+                            log_agent_provider_stream_lifecycle(
+                                logging::LogLevel::Warn,
+                                self,
+                                "stream_error_retry",
+                                api_start,
+                                vec![
+                                    ("mode", "blocking".to_string()),
+                                    ("error", message.clone()),
+                                    ("stream_error_retries", stream_error_retries.to_string()),
+                                ],
+                            );
+                            break;
+                        }
+                        log_agent_provider_stream_lifecycle(
+                            logging::LogLevel::Error,
+                            self,
+                            "stream_event_error",
+                            api_start,
+                            vec![
+                                ("mode", "blocking".to_string()),
+                                ("error", message.clone()),
+                                (
+                                    "retry_after_secs",
+                                    retry_after_secs
+                                        .map(|seconds| seconds.to_string())
+                                        .unwrap_or_else(|| "none".to_string()),
+                                ),
+                            ],
+                        );
                         return Err(StreamError::new(message, retry_after_secs).into());
                     }
                 }
@@ -844,6 +928,9 @@ impl Agent {
                 // transcript.
                 continue;
             }
+            // The request completed normally: the budget is refreshed so a
+            // later request in the same turn gets its own retries.
+            stream_error_retries = 0;
             if retry_after_compaction {
                 log_agent_provider_stream_lifecycle(
                     logging::LogLevel::Info,
@@ -854,22 +941,6 @@ impl Agent {
                 );
                 continue;
             }
-
-            self.checkpoint_receipts(&mut text_content, &mut tool_calls, &mut sdk_tool_results)?;
-            if self.is_graceful_shutdown() {
-                break 'turn_loop;
-            }
-            receipts.finish_attempt(
-                self.provider.as_ref(),
-                &mut tool_calls,
-                saw_message_end,
-                !streaming_tools.is_empty() || !sdk_tool_results.is_empty(),
-                stop_reason.as_deref(),
-            )?;
-            // Opening a stream is not success: the provider can reject the
-            // context in a later SSE error or terminate the body early.
-            context_limit_retries = 0;
-            stream_error_retries = 0;
 
             let api_elapsed = api_start.elapsed();
             logging::info(&format!(
@@ -1052,9 +1123,6 @@ impl Agent {
                     stop_reason.as_deref(),
                     &mut incomplete_continuations,
                 )? {
-                    continue;
-                }
-                if !visible_text_is_empty && self.maybe_follow_through(stop_reason.as_deref()) {
                     continue;
                 }
                 // Surface silent guardrail/refusal stops instead of returning
@@ -1332,7 +1400,6 @@ impl Agent {
             }
 
             // Check for soft interrupts (e.g. Telegram messages) and inject them for the next turn
-            self.notice_repeated_result();
             self.maybe_queue_swarm_nudge(&lease.swarm_nudge, &tools);
             let injected = self.inject_soft_interrupts();
             if print_output {

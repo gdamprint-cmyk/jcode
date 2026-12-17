@@ -417,7 +417,7 @@ impl MemoryAgent {
             //   later cancellation.").
 
             let recall = match crate::memory_hindsight::recall_configured() {
-                Ok(config) => crate::memory_hindsight::recall_async(&config, query.as_str()).await,
+                Ok(config) => crate::memory_hindsight::recall(&config, query.as_str()),
                 Err(error) => {
                     crate::memory_log::log_pending_discarded(
                         session_id,

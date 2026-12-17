@@ -246,7 +246,15 @@ provider route, runs with a restricted tool set, and consumes the same tenant's
 session-hour allowance. At most eight workers per tenant per gateway run at once.
 Only the coordinator can spawn, stop and wait. List, status and direct messages
 are room-local. Cross-room targeting, model overrides and nested spawn are not
-supported. Todo lanes use the normal worker link and mirror.
+supported. A hosted spawn also inherits the attached workspace. Omit `model`
+and `working_dir` and give the worker explicit paths in its instructions when
+working in a subdirectory or separate worktree. The gateway rejects overrides
+before creating a todo lane. Todo lanes use the normal worker link and mirror.
+
+If `Promise.all` rejects in `codemode`, already dispatched calls can still
+finish. The sandbox waits for their receipts within the original script
+deadline. Check their effects before retrying a failed group. A genuinely
+missing receipt still stops the turn rather than replaying the work.
 
 While a coordinator turn is attached, the gateway checks `owner: "worker"`
 lanes on attachment, todo updates (including `codemode` and worker mirrors)
@@ -278,6 +286,41 @@ workspace operations. Active agents receive queue notifications. An offline
 coordinator receives queued notices on its next turn, not an unsolicited billable
 model call. Stopping a worker cancels its agent future, not already dispatched
 external side effects.
+
+### Reconnecting before the first submission
+
+If a native client's worker attachment, health check, or read-only grant
+renewal hits a transient connection failure, the client keeps the original
+turn locally for up to five minutes. A link or route change (`ip monitor` on
+Linux, `route -n monitor` on macOS) wakes the client to check the configured
+gateway's `/health` and required capabilities immediately. An event is a
+hint, not proof of recovery. Bursts are coalesced, and the next fallback
+starts at two seconds in case DNS is still settling.
+
+The gateway can recover without a local network change. If no event arrives,
+or the monitor is unavailable, the client checks after 2, 4, 8, then 16 seconds,
+capping subsequent delays at 20 seconds. A successful probe permits worker attachment
+for the same session and workspace. Stop interrupts the wait. A rejected
+login or incompatible gateway does not trigger this reconnect loop.
+
+If the wait expires, the TUI restores the unsent draft and attachments without
+offering a model switch. This loop never retries a turn POST. After submission,
+the separate turn-result and handoff protocols below apply.
+
+### Live turn notifications
+
+Clients that see `turns.stream.v1` use the response event stream without
+opening a second `/progress` connection. Legacy gateways retain the snapshot
+fallback. The gateway wakes the stream writer when the turn sequence changes.
+It sends the first update immediately, batches bursts at 30 ms intervals and
+flushes once more before the terminal frame. An idle stream sends only its
+15-second heartbeat. A disconnected stream does not cancel the running turn.
+
+Mid-turn user input wakes the submitting session's forwarder and then the
+specific gateway turn's inbox. Each drains queued messages on wake, including
+input queued before it started waiting. Confirmation and restoration of unsent
+input are unchanged. Superseding a stale turn waits for its registration to
+close, not just for a Stop notification, with the existing 15-second limit.
 
 ### Native inference retries
 
@@ -383,7 +426,10 @@ provider usage across legs. Each generation meters its own session hours.
 
 This requires shared storage supporting exclusive file locks and atomic rename.
 Older clients and servers drain naturally. A model stream or tool in progress
-is not interrupted. A switched workspace, active swarm, pending wait, live
+is not interrupted. Only turns admitted before the drain can yield. If a
+fallback route sends a new turn or resume to an already draining gateway,
+that leg finishes there instead of handing itself back after each tool round.
+A switched workspace, active swarm, pending wait, live
 background task or queued interrupt defers migration. A turn also stays on its
 current generation if the client grant no longer covers the two-minute
 reconnection window, even if the gateway can still run inference. If the client
@@ -411,6 +457,13 @@ when the session and turn IDs match. A missing or superseded result, an
 expired grant, or an unsupported gateway leaves the outcome unknown. This
 lookup never resubmits the prompt or authorizes handoff.
 
+When the executing gateway sees a failed stream write or a matching result
+lookup before the tool boundary, it finishes that leg in place. Otherwise the
+one-use receipt would have to travel over the lost stream. Ordinary progress
+polls and lookups for other turns do not suppress handoff. A disconnect after
+the gateway has already yielded can still leave an unclaimed receipt until
+expiry.
+
 ## Rolling a production gateway
 
 Use `scripts/serverless/jcode-serverless-roll`, not a restart or an in-place
@@ -423,6 +476,11 @@ review these root-owned templates before first use. The tool clones them with
 a new generation ID, port and versioned release path. Keep credentials in the
 shared environment file, not inline. Only a revision `version.conf` drop-in
 is supported. Upgrade the auth proxy first if required by the release.
+
+Generated switch units require `/usr/bin/curl` with `--retry-connrefused`.
+On automatic restarts, systemd can start the switch before the gateway binds.
+The switch waits for its own private health endpoint with bounded retries,
+then runs the original generation checks before changing the route.
 
 Install once as root on the gateway, from the repository root. Replace
 `GATEWAY_GROUP` with a dedicated group of the gateway service. The gateway
@@ -469,12 +527,12 @@ process environment and never logs headers or tenant status bodies.
 
 The candidate starts with `JCODE_SERVERLESS_RECOVER_INFLIGHT=off` to prevent
 duplicate turns. Checks cover the loopback listener and PID, recovery setting,
-zero resumed turns, retained capabilities plus `handoff.v1` and
-`handoff.guarded.v1`, anonymous admin denial and authenticated revision.
+zero resumed turns, retained capabilities plus `handoff.v1`, `handoff.guarded.v1`
+and `handoff.delivery.v1`, anonymous admin denial and authenticated revision.
 Only **new TCP connections** switch. Install the updated roll tool before the
 first guarded upgrade. After verifying the active redirect, the tool sends an
 authenticated empty `POST /v1/admin/drain` only if the old gateway also
-advertises both capabilities. Older gateways finish their existing turns in
+advertises all three capabilities. Older gateways finish their existing turns in
 place. The tool rechecks the route and never restarts the old gateway. Install the
 updated retirement script alongside it so the retirement timer shares the
 cutover lock and skips a rollout in progress.
@@ -491,3 +549,37 @@ until its connections and turns have finished.
 
 Offline test: `python3 -B scripts/serverless/test_roll.py` uses temporary
 units and simulated processes, HTTP responses, systemd and firewall rules.
+
+### Small gateway host headroom
+
+For a 2 GiB Ubuntu gateway with modular zram, zstd support and **no other
+zram manager**, `scripts/serverless/jcode-serverless-zram.service` enables
+1 GiB of compressed swap at boot without a swap file. This is a burst buffer,
+not extra physical RAM. Check `free -m`, `zramctl`, `/proc/pressure/memory`
+and `df -h /` before a roll. Defer the roll if the host is already thrashing.
+Never reset an existing device or force `swapoff` under pressure.
+
+```sh
+cd scripts/serverless
+install -m 0644 jcode-serverless-zram.service /etc/systemd/system/
+systemctl enable --now jcode-serverless-zram.service
+systemctl is-enabled jcode-serverless-zram.service
+swapon --show
+```
+
+For daily log compression, check the user and log path in the cron file first.
+The log owner must be able to see gateway file descriptors with `fuser`.
+Requires Bash, psmisc, util-linux, zstd and GNU coreutils. No gateway restart
+is needed. Never compress tenant sessions or the durable telemetry outbox.
+
+```sh
+install -m 0755 jcode-serverless-compact-logs /usr/local/libexec/
+install -m 0644 jcode-serverless-compact-logs.cron /etc/cron.d/jcode-serverless-compact-logs
+```
+
+The job skips today's file, open or recently written files and files up to
+1 MiB. It compares decompressed bytes before replacing a closed log and keeps
+its modification time. `jcode-YYYY-MM-DD.zst.log` keeps the normal `jcode-*.log`
+seven-day expiry rule. Use `zstd -dc` for these archives, not a plain text reader.
+Remove the cron file to suspend compaction. To disable zram for the **next**
+boot, run `systemctl disable jcode-serverless-zram.service` without `--now`.

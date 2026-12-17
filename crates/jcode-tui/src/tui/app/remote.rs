@@ -25,6 +25,10 @@ use crossterm::event::{
 use ratatui::{DefaultTerminal, Terminal, backend::Backend};
 use std::time::{Duration, Instant};
 
+mod held_network;
+#[cfg(test)]
+pub(super) use held_network::wait_for_held_network_with;
+pub(super) use held_network::{sync_held_network_wait, wait_for_held_network};
 mod input_dispatch;
 mod key_handling;
 mod latency;
@@ -125,20 +129,19 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     needs_redraw |= app.poll_jarvis_speech_error();
     needs_redraw |= app.poll_jarvis_listening(remote).await;
     needs_redraw |= app.poll_pending_startup_transcript();
+    if app.is_remote_client()
+        && !app.is_replay
+        && crate::tui::ui::header::poll_openai_key_budget(app)
+    {
+        crate::tui::ui::prepare::invalidate_header_prep_cache();
+        needs_redraw = true;
+    }
     if remote.has_loaded_history()
         && let Err(error) = remote
             .poll_account_usage_for_focus(app.client_focused())
             .await
     {
         crate::logging::warn(&format!("Failed to request daemon account usage: {error}"));
-    }
-    if app.model_catalog_after_history && remote.has_loaded_history() {
-        app.model_catalog_after_history = false;
-        if let Err(error) = remote.request_model_catalog().await {
-            crate::logging::warn(&format!(
-                "Failed to hydrate model routes after History: {error}"
-            ));
-        }
     }
     needs_redraw |= app.retire_expired_status_notice();
     needs_redraw |= app.poll_usage_reset();
@@ -191,14 +194,28 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     app.maybe_release_idle_heap();
     needs_redraw |= app.poll_idle_hibernation();
     if std::mem::take(&mut app.idle_hibernation.history_reload_needed) {
-        // Transcript-mode hibernation released the transcript; refetch it.
-        match remote.request_history().await {
-            Ok(_) => app.set_status_notice("Reloading transcript after hibernation…"),
-            Err(err) => {
-                crate::logging::warn(&format!("hibernation wake: history request failed: {err}"))
+        // A discarded transcript or unusable delta needs a full replay. The
+        // ordinary request leaves history loaded, so the reply gets discarded.
+        match remote.refresh_ssh_history().await {
+            Ok(_) => {
+                app.begin_remote_history_wait();
+                app.set_status_notice("Reloading transcript…");
             }
+            Err(err) => crate::logging::warn(&format!("Transcript reload failed: {err}")),
         }
         needs_redraw = true;
+    } else {
+        // Run before any queue/turn gate can return on missing history.
+        needs_redraw |= recover_stuck_remote_history(app, remote).await;
+    }
+    // Catalog replies also use History. Never queue one ahead of a replay.
+    if app.model_catalog_after_history && remote.has_loaded_history() {
+        app.model_catalog_after_history = false;
+        if let Err(error) = remote.request_model_catalog().await {
+            crate::logging::warn(&format!(
+                "Failed to hydrate model routes after History: {error}"
+            ));
+        }
     }
     // Surface the cold-cache transcript warning the moment the TTL expires
     // while idle, not only when the next request starts.
@@ -238,7 +255,8 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
         needs_redraw |= app.handle_server_event(event, remote);
     }
 
-    if app.remote_todos_refresh_due()
+    if remote.has_loaded_history()
+        && app.remote_todos_refresh_due()
         && let Err(error) = remote.request_todos().await
     {
         crate::logging::warn(&format!("Remote todo refresh failed: {error}"));
@@ -455,6 +473,8 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 app.queued_messages.insert(0, combined);
                 app.queued_images = images;
             }
+        } else {
+            app.start_queued_turn_timing(&messages);
         }
         needs_redraw = true;
     }
@@ -494,7 +514,6 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     }
 
     detect_and_cancel_stall(app, remote).await;
-    needs_redraw |= recover_stuck_remote_history(app, remote).await;
     needs_redraw |= detect_starved_queued_followup(app);
     needs_redraw |= app.maybe_finish_background_client_reload();
     needs_redraw |= app.maybe_hot_reload_onto_new_binary();
@@ -507,9 +526,11 @@ pub(super) async fn dispatch_due_remote_retry(
     app: &mut App,
     remote: &mut RemoteConnection,
 ) -> bool {
+    // The remote loop probes on both hints and timeout, alongside input.
     if !app
         .rate_limit_reset
         .is_some_and(|deadline| Instant::now() >= deadline)
+        || app.held_network_deadline().is_some()
     {
         return false;
     }
@@ -962,79 +983,9 @@ pub(super) async fn handle_bus_event(
     }
 }
 
-/// Resolve the canonical auth provider id the server uses to attribute an
-/// auth-change refresh for a completed login.
-///
-/// `LoginCompleted.provider` is the login descriptor's display label (e.g.
-/// "Anthropic API"), id, or alias - not the canonical server provider id. This
-/// used to only map Azure and OpenAI-compatible logins, so direct logins
-/// (Claude OAuth/API key, OpenAI, OpenRouter, Bedrock, ...) sent no hint. With
-/// no hint the server fell back to the session's currently active provider,
-/// mislabeling the catalog-refresh message ("OpenAI credentials are active"
-/// after an Anthropic API-key login) and skipping the post-login model switch.
-fn auth_provider_hint_for_login_provider(provider: &str) -> Option<&'static str> {
-    let provider = provider.trim();
-    // Azure's runtime id ("azure-openai") differs from its login descriptor id
-    // ("azure"); keep the dedicated mapping used across the auth lifecycle.
-    if provider.eq_ignore_ascii_case("azure")
-        || provider.eq_ignore_ascii_case("azure-openai")
-        || provider.eq_ignore_ascii_case("azure openai")
-    {
-        return Some("azure-openai");
-    }
-
-    use crate::provider_catalog::LoginProviderTarget;
-    let descriptor = crate::provider_catalog::resolve_login_provider_loose(provider)?;
-    match descriptor.target {
-        LoginProviderTarget::Azure => Some("azure-openai"),
-        // OpenAI-compatible profiles carry their own catalog namespace id.
-        LoginProviderTarget::OpenAiCompatible(profile) => Some(profile.id),
-        // Auto-import has no single runtime to attribute the refresh to.
-        LoginProviderTarget::AutoImport => None,
-        _ => Some(descriptor.id),
-    }
-}
-
-fn auth_changed_event_for_login_provider(provider: &str) -> Option<crate::protocol::AuthChanged> {
-    use crate::provider_catalog::LoginProviderTarget;
-    let provider_id = auth_provider_hint_for_login_provider(provider)?;
-    let mut auth = crate::protocol::AuthChanged::new(provider_id);
-    // These fields are informational; the server routes off `provider` and the
-    // `expected_*` hints. Reflect the descriptor's auth kind so OAuth logins are
-    // not recorded as API-key pastes.
-    let descriptor = crate::provider_catalog::resolve_login_provider_loose(provider);
-    let api_key_login = descriptor
-        .map(|descriptor| {
-            use crate::provider_catalog::LoginProviderAuthKind;
-            matches!(
-                descriptor.auth_kind,
-                LoginProviderAuthKind::ApiKey | LoginProviderAuthKind::Hybrid
-            )
-        })
-        .unwrap_or(true);
-    if api_key_login {
-        auth.auth_method = Some(crate::protocol::AuthMethod::RemoteTuiPasteApiKey);
-        auth.credential_source = Some(crate::protocol::AuthCredentialSource::ApiKeyFile);
-    }
-    // Only logins whose descriptor actually targets the OpenAI-compatible
-    // runtime claim its namespace. Do not key this off
-    // `openai_compatible_profile_by_id`: native providers (`anthropic-api`,
-    // `openai-api`) alias doctor-probe compat profiles with the same id, but
-    // their auth activation deliberately routes through the native runtime.
-    if provider_id == "azure-openai" {
-        auth.expected_runtime = Some(crate::protocol::RuntimeProviderKey::new("azure-openai"));
-        auth.expected_catalog_namespace =
-            Some(crate::protocol::CatalogNamespace::new("azure-openai"));
-    } else if descriptor
-        .is_some_and(|d| matches!(d.target, LoginProviderTarget::OpenAiCompatible(_)))
-    {
-        auth.expected_runtime = Some(crate::protocol::RuntimeProviderKey::new(
-            "openai-compatible",
-        ));
-        auth.expected_catalog_namespace = Some(crate::protocol::CatalogNamespace::new(provider_id));
-    }
-    Some(auth)
-}
+#[path = "remote/auth_events.rs"]
+mod auth_events;
+use auth_events::{auth_changed_event_for_login_provider, auth_provider_hint_for_login_provider};
 
 pub(super) async fn check_debug_command(
     app: &mut App,
@@ -1402,19 +1353,9 @@ const REMOTE_HISTORY_RECOVERY_MAX_ATTEMPTS: u32 = 4;
 
 /// Watchdog for the "stuck on loading session…" bug.
 ///
-/// Every remote prompt path is gated behind `RemoteConnection::has_loaded_history()`:
-/// `submit_prepared_remote_input` parks prompts in `pending_prompt_before_history`,
-/// and `process_remote_followups` returns early at the `!has_loaded_history()`
-/// gate. That gate only clears when the server delivers a `History` event. If
-/// that event never arrives after a (re)connect or reload handoff (dropped
-/// event, momentarily busy agent, or a path that returned without history), the
-/// client is stuck forever showing "loading session…" and the only escape is a
-/// manual `/restart`.
-///
-/// This watchdog detects a connection that has been waiting too long for the
-/// bootstrap history and re-requests it a bounded number of times. If history
-/// still never loads, it surfaces an actionable message instead of leaving the
-/// user staring at a frozen header.
+/// Remote prompt submission and follow-ups are gated on `has_loaded_history`.
+/// Re-request a lost bootstrap a bounded number of times, then surface an
+/// actionable message rather than leaving every prompt parked indefinitely.
 async fn recover_stuck_remote_history(app: &mut App, remote: &mut RemoteConnection) -> bool {
     // Once history has loaded the watchdog has nothing to do; make sure its
     // budget is cleared so a later rewind-triggered reload starts fresh.

@@ -12,11 +12,23 @@ pub(super) struct ResponseOutput {
     has_text: bool,
     has_tools: bool,
     ended_normally: bool,
+    /// Only model output since the last usage report. Never persisted or
+    /// included in provider counters, cache diagnostics, or the spend ledger.
+    pub(super) unreported_bytes: usize,
+    pub(super) output_price: Option<f32>,
+    /// Inline usage preview. Remote snapshots live in `CostState` instead.
+    pub(super) pending_cost: f32,
 }
 
 impl ResponseOutput {
     pub(super) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub(super) fn estimated_output_cost(&self) -> f32 {
+        let tokens = self.unreported_bytes / crate::util::APPROX_CHARS_PER_TOKEN;
+        self.output_price
+            .map_or(0.0, |price| tokens as f32 * price / 1_000_000.0)
     }
 
     pub(super) fn text(&mut self, text: &str) {

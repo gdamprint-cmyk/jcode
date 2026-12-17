@@ -97,10 +97,32 @@ async fn wait_for_reloading_server() -> bool {
     }
 }
 
-/// A fresh self-dev launch or an explicit build requires a checkout.
-/// A reload handoff already runs the selected client. Restoring its
-/// existing session must not clone a repository, run Git or require HEAD.
-fn prepare_selfdev_binary(repo_dir: PathBuf, should_build: bool, is_resume: bool) -> Result<()> {
+pub async fn run_self_dev(should_build: bool, resume_session: Option<String>) -> Result<()> {
+    startup_profile::mark("run_self_dev_enter");
+    crate::env::set_var(CLIENT_SELFDEV_ENV, "1");
+
+    let repo_dir = resolve_or_clone_repo_dir()?;
+    crate::env::set_var("JCODE_REPO_DIR", &repo_dir);
+
+    startup_profile::mark("selfdev_session_create");
+    let is_resume = resume_session.is_some();
+    let session_id = if let Some(id) = resume_session {
+        if let Ok(mut session) = session::Session::load(&id)
+            && !session.is_canary
+        {
+            session.set_canary("self-dev");
+            let _ = session.save();
+        }
+        id
+    } else {
+        let mut session =
+            session::Session::create(None, Some("Self-development session".to_string()));
+        session.set_canary("self-dev");
+        session.id.clone()
+    };
+
+    crate::process_title::set_client_session_title(&session_id, true);
+
     if should_build {
         let source = build::current_source_state(&repo_dir)?;
         let prerelease = build::linux_prerelease_candidate(&repo_dir, &source);
@@ -143,45 +165,6 @@ fn prepare_selfdev_binary(repo_dir: PathBuf, should_build: bool, is_resume: bool
         output::stderr_info(format!("Starting self-dev session with {}...", hash));
     } else {
         logging::info(&format!("Resuming self-dev session with {}...", hash));
-    }
-    Ok(())
-}
-
-pub async fn run_self_dev(should_build: bool, resume_session: Option<String>) -> Result<()> {
-    startup_profile::mark("run_self_dev_enter");
-    crate::env::set_var(CLIENT_SELFDEV_ENV, "1");
-
-    let is_resume = resume_session.is_some();
-    let repo_dir = if is_resume && !should_build {
-        None
-    } else {
-        let path = resolve_or_clone_repo_dir()?;
-        crate::env::set_var("JCODE_REPO_DIR", &path);
-        Some(path)
-    };
-
-    startup_profile::mark("selfdev_session_create");
-    let session_id = if let Some(id) = resume_session {
-        if let Ok(mut session) = session::Session::load(&id)
-            && !session.is_canary
-        {
-            session.set_canary("self-dev");
-            let _ = session.save();
-        }
-        id
-    } else {
-        let mut session =
-            session::Session::create(None, Some("Self-development session".to_string()));
-        session.set_canary("self-dev");
-        session.id.clone()
-    };
-
-    crate::process_title::set_client_session_title(&session_id, true);
-
-    if let Some(repo_dir) = repo_dir {
-        prepare_selfdev_binary(repo_dir, should_build, is_resume)?;
-    } else {
-        logging::info("Resuming self-dev session with the running client");
     }
 
     if is_resume {

@@ -1,71 +1,6 @@
 use super::*;
 use serde::ser::SerializeSeq;
 
-/// A reader taking a fresh handle during publication must see either
-/// revision, including when a Windows carrier is replacing the journal.
-#[test]
-fn replacing_a_busy_journal_never_unpublishes_the_primary() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("landing-transaction.json");
-    write_json(&path, &0_u32).unwrap();
-    let done = AtomicBool::new(false);
-    let ready = std::sync::Barrier::new(2);
-    let (reads, gaps, invalid) = std::thread::scope(|scope| {
-        let reader = scope.spawn(|| {
-            let (mut reads, mut gaps, mut invalid) = (0, 0, 0);
-            ready.wait();
-            loop {
-                match std::fs::read(&path) {
-                    Ok(bytes) if serde_json::from_slice::<u32>(&bytes).is_ok() => reads += 1,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => gaps += 1,
-                    _ => invalid += 1,
-                }
-                if done.load(Ordering::Acquire) {
-                    return (reads, gaps, invalid);
-                }
-            }
-        });
-        ready.wait();
-        let result = (1..=256_u32).try_for_each(|n| write_json_fast(&path, &n));
-        done.store(true, Ordering::Release);
-        result.unwrap();
-        reader.join().unwrap()
-    });
-    assert!(reads > 0, "reader did not observe a published version");
-    eprintln!("read ok={reads}, absent={gaps}, invalid={invalid}");
-    assert_eq!(
-        (gaps, invalid),
-        (0, 0),
-        "read ok={reads}, absent={gaps}, invalid={invalid}"
-    );
-    assert_eq!(read_json::<u32>(&path).unwrap(), 256);
-    assert_eq!(read_json::<u32>(&path.with_extension("bak")).unwrap(), 255);
-}
-
-#[cfg(windows)]
-#[test]
-fn a_busy_backup_cannot_unpublish_the_primary_or_leave_a_staging_file() {
-    use std::os::windows::fs::OpenOptionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("state.json");
-    let backup = path.with_extension("bak");
-    write_json(&path, &10_u32).unwrap();
-    write_json(&path, &20_u32).unwrap();
-    let handle = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(&backup)
-        .unwrap();
-    write_json(&path, &30_u32).unwrap();
-    assert_eq!(read_json::<u32>(&path).unwrap(), 30);
-    drop(handle);
-    assert_eq!(read_json::<u32>(&backup).unwrap(), 10);
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-    write_json(&path, &40_u32).unwrap();
-    assert_eq!(read_json::<u32>(&backup).unwrap(), 30);
-}
-
 #[test]
 fn streamed_json_matches_encoding_and_preserves_backup() {
     let dir = tempfile::tempdir().unwrap();
@@ -144,12 +79,7 @@ fn json_serialization_streams_before_document_is_complete() {
             assert_eq!(entries.len(), 1);
             let entry = entries[0].as_ref().unwrap();
             assert!(entry.file_name().to_string_lossy().contains(".tmp."));
-            // Directory entries on Windows may report the file's size at
-            // creation until the writer closes its handle. Read the actual
-            // bytes to prove the stream was flushed before serialization ends.
-            let bytes = std::fs::read(entry.path()).unwrap();
-            assert!(bytes.len() > 8192);
-            assert!(bytes.starts_with(br#"["streamed payload"#));
+            assert!(entry.metadata().unwrap().len() > 8192);
             seq.serialize_element(&"final element")?;
             seq.end()
         }

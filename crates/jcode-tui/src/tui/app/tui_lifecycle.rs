@@ -28,14 +28,6 @@ impl App {
         remote::begin_remote_send(self, remote, content, images, is_system, None, false, 0).await
     }
 
-    pub(super) fn schedule_pending_remote_retry(&mut self, reason: &str) -> bool {
-        self.schedule_pending_remote_retry_with_limit(reason, Self::AUTO_RETRY_MAX_ATTEMPTS)
-    }
-
-    pub(super) fn schedule_pending_remote_network_wait(&mut self, reason: &str) -> bool {
-        self.schedule_pending_remote_network_wait_with_force(reason, false)
-    }
-
     /// Hold the in-flight remote turn until the network recovers, then resume it.
     ///
     /// Connectivity failures (DNS, connection reset, no route, transient TLS,
@@ -358,6 +350,7 @@ impl App {
             batch_progress: None,
             processing_started: None,
             visible_turn_started: None,
+            poke_timing: Default::default(),
             last_api_completed: None,
             last_api_completed_provider: None,
             last_api_completed_model: None,
@@ -454,6 +447,8 @@ impl App {
             replay_facts: None,
             remote_model_catalog_generation: 0,
             remote_resolved_credential: None,
+            remote_serverless_account_confirmed: false,
+            serving_route: None,
             remote_provider_oauth_email: None,
             remote_provider_oauth_account_label: None,
             oauth_notice_displayed_at: None,
@@ -507,6 +502,7 @@ impl App {
             tool_result_ids: HashSet::new(),
             tool_output_scan_index: 0,
             remote_session_id: None,
+            accept_startup_pastes: true,
             cloud_environment: Default::default(),
             jarvis_speech: None,
             jarvis_listener: Default::default(),
@@ -899,6 +895,7 @@ impl App {
             batch_progress: None,
             processing_started: None,
             visible_turn_started: None,
+            poke_timing: Default::default(),
             last_api_completed: None,
             last_api_completed_provider: None,
             last_api_completed_model: None,
@@ -995,6 +992,8 @@ impl App {
             replay_facts: None,
             remote_model_catalog_generation: 0,
             remote_resolved_credential: None,
+            remote_serverless_account_confirmed: false,
+            serving_route: None,
             remote_provider_oauth_email: None,
             remote_provider_oauth_account_label: None,
             oauth_notice_displayed_at: None,
@@ -1048,6 +1047,7 @@ impl App {
             tool_result_ids: HashSet::new(),
             tool_output_scan_index: 0,
             remote_session_id: None,
+            accept_startup_pastes: true,
             cloud_environment: Default::default(),
             jarvis_speech: None,
             jarvis_listener: Default::default(),
@@ -1452,8 +1452,7 @@ impl App {
         }
     }
 
-    /// Mark that a server was just spawned - run_remote will retry initial connection
-    /// instead of failing fatally, allowing the TUI to show while the server starts.
+    /// Keep the TUI interactive and retry the connection while the spawned server starts.
     pub fn set_server_spawning(&mut self) {
         self.server_spawning = true;
         self.remote_startup_phase = Some(super::RemoteStartupPhase::StartingServer);

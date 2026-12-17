@@ -1,6 +1,14 @@
 #![deny(unsafe_code)]
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+pub use jcode_tool_types::failure::{
+    ToolFailureSummary, parse_known_tool_failure, parse_tool_failure,
+};
+mod shell;
+
+#[cfg(test)]
+mod diagnostic_tests;
+
 /// Map provider-side tool names to internal display names.
 /// Mirrors Registry::resolve_tool_name so TUI surfaces show friendly names.
 pub fn resolve_display_tool_name(name: &str) -> &str {
@@ -58,70 +66,6 @@ pub fn edit_render_name<'a>(name: &'a str, input: &serde_json::Value) -> &'a str
     }
 }
 
-/// A compact diagnostic, independent of transport wrappers and UI truncation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolFailureSummary {
-    pub reason: String,
-    pub exit_code: Option<i32>,
-}
-
-fn exit_code(line: &str) -> Option<i32> {
-    let lower = line.to_ascii_lowercase();
-    let rest = [
-        "exit status:",
-        "exit code:",
-        "exit code ",
-        "exited with code ",
-        "exited code ",
-        "exited code",
-    ]
-    .iter()
-    .find_map(|marker| lower.find(marker).map(|at| &line[at + marker.len()..]))?;
-    let number = rest
-        .trim_start()
-        .split(|c: char| !c.is_ascii_digit() && c != '-')
-        .next()?;
-    match number.parse() {
-        Ok(code) => Some(code),
-        Err(error) => {
-            jcode_logging::debug(&format!("Ignoring malformed tool exit status: {error}"));
-            None
-        }
-    }
-}
-
-fn strip_wrappers(mut line: &str) -> (&str, u8) {
-    let mut severity = 0;
-    loop {
-        line = line.trim();
-        let lower = line.to_ascii_lowercase();
-        if let Some(prefix) = ["error:", "failed:", "fatal:"]
-            .iter()
-            .find(|prefix| lower.starts_with(**prefix))
-        {
-            line = &line[prefix.len()..];
-            severity = severity.max(if *prefix == "fatal:" { 65 } else { 50 });
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('✗') {
-            line = rest;
-            severity = severity.max(50);
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('[')
-            && let Some((tag, tail)) = rest.split_once(']')
-            && !tag.is_empty()
-            && tag.chars().all(|c| c.is_ascii_alphanumeric() || "_-./".contains(c))
-            // Uppercase errno and compiler codes are content, not transport labels.
-            && !tag.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        {
-            line = tail;
-            continue;
-        }
-        return (line.trim(), severity);
-    }
-}
-
 fn display_prefix_by_width(s: &str, max_width: usize) -> &str {
     if max_width == 0 {
         return "";
@@ -176,158 +120,112 @@ pub fn truncate_middle_display(s: &str, max_width: usize) -> String {
     )
 }
 
-/// Remove terminal control sequences for classification and compact display only.
-/// The caller's original tool output remains untouched.
-fn without_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\u{1b}' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('[') => {
-                for ch in chars.by_ref() {
-                    if ('@'..='~').contains(&ch) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                while let Some(ch) = chars.next() {
-                    if ch == '\u{7}' || (ch == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Extract the strongest diagnostic across the entire output, without modifying
-/// raw output or applying display-width limits. Wrappers and exit summaries are
-/// weaker evidence than diagnostics and explicit cause chains.
-pub fn parse_tool_failure(content: &str) -> Option<ToolFailureSummary> {
-    let mut best: Option<(u8, String)> = None;
-    let mut code = None;
-    let mut cause_chain = false;
-    let mut panic_location: Option<String> = None;
-    let normalized = without_ansi(content);
-    for raw in normalized.lines() {
-        let raw = raw.trim_end();
-        // Only a standalone timing record is metadata. A diagnostic may
-        // legitimately contain the same text and must not be truncated.
-        if raw.trim_start().starts_with("[tool timing:") && raw.ends_with(']') {
-            continue;
-        }
-        let (mut line, marked) = strip_wrappers(raw);
-        if line.is_empty() {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        let is_exit = lower.starts_with("exit code:")
-            || lower.starts_with("--- command finished with exit code:")
-            || lower.starts_with("command exited")
-            || lower.starts_with("process exited")
-            || lower.starts_with("process didn't exit successfully");
-        if is_exit
-            && let Some(value) = exit_code(line)
-            && value != 0
-        {
-            code = Some(value);
-        }
-        let mut score = marked;
-        if let Some((tag, _)) = line.strip_prefix('[').and_then(|rest| rest.split_once(']'))
-            && tag.starts_with('E')
-            && tag.len() > 1
-            && tag
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        {
-            score = 80;
-        }
-        if lower.starts_with("error[e") && line.contains("]:") {
-            line = &line[5..];
-            score = 80;
-        }
-        if lower.starts_with("caused by:") {
-            cause_chain = true;
-            line = line[10..].trim();
-            score = 70;
-        } else if cause_chain && raw.starts_with(char::is_whitespace) {
-            if let Some((index, rest)) = line.split_once(':')
-                && index.chars().all(|c| c.is_ascii_digit())
-            {
-                line = rest.trim();
-            }
-            score = 70;
-        } else {
-            cause_chain = false;
-        }
-        let mut panic_reason = None;
-        if lower.starts_with("thread '") && lower.contains("panicked at") {
-            panic_location = line
-                .split_once("panicked at ")
-                .and_then(|(_, location)| location.strip_suffix(':').map(str::to_string));
-            score = 60;
-        } else if let Some(location) = panic_location.take()
-            && !lower.starts_with("note:")
-            && !lower.starts_with("stack backtrace:")
-            && !lower.starts_with("backtrace:")
-            && !line.starts_with(|c: char| c.is_ascii_digit())
-        {
-            panic_reason = Some(format!("{location}: {line}"));
-            score = 85;
-        }
-        if let Some((kind, _)) = line.split_once(':')
-            && (kind.ends_with("Error") || kind.ends_with("Exception"))
-            && kind
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
-        {
-            score = 80;
-        }
-        if lower.contains("compile terminated by signal") {
-            score = 60;
-        }
-        if lower == "status: failed" || lower == "failed to start" || lower == "terminated" {
-            score = 20;
-        }
-        if is_exit
-            || lower.starts_with("could not compile ")
-            || lower.starts_with("aborting due to ")
-        {
-            score = if marked > 0 && !(is_exit && code.is_some()) {
-                10
-            } else {
-                0
-            };
-        }
-        let (reason, _) = strip_wrappers(line);
-        if score > 0
-            && !reason.is_empty()
-            && best.as_ref().is_none_or(|(previous, _)| {
-                score > *previous || (cause_chain && score == *previous)
-            })
-        {
-            best = Some((score, panic_reason.unwrap_or_else(|| reason.to_string())));
-        }
-    }
-    let reason = best
-        .filter(|(score, _)| *score > 10 || code.is_none())
-        .map(|(_, reason)| reason)
-        .or_else(|| code.map(|code| format!("exit {code}")))?;
-    Some(ToolFailureSummary {
-        reason,
-        exit_code: code,
-    })
-}
-
 pub fn concise_tool_error_summary(content: &str) -> Option<String> {
     parse_tool_failure(content).map(|failure| failure.reason)
+}
+
+fn is_null(value: &serde_json::Value, key: &str) -> bool {
+    value.get(key).is_some_and(serde_json::Value::is_null)
+}
+
+fn null_edit(input: &serde_json::Value) -> Option<(usize, usize)> {
+    let edits = input.get("edits")?.as_array()?;
+    let index = edits.iter().position(|edit| is_null(edit, "replace_all"))?;
+    Some((index, edits.len()))
+}
+
+/// Completed rows discard tool payloads. Preserve just the evidence needed to
+/// diagnose an explicit null, including the original edit position and count.
+pub fn retain_null_argument_context(
+    name: &str,
+    input: &serde_json::Value,
+    compact: &mut serde_json::Value,
+) {
+    let Some(fields) = compact.as_object_mut() else {
+        return;
+    };
+    let key = match jcode_tool_types::resolve_tool_name(name) {
+        "edit" => {
+            if let Some((index, count)) = null_edit(input) {
+                let mut edits = vec![serde_json::Value::Null; count];
+                edits[index] = serde_json::json!({"replace_all": null});
+                fields.insert("edits".into(), edits.into());
+            }
+            "replace_all"
+        }
+        "schedule" => "relevant_files",
+        _ => return,
+    };
+    if is_null(input, key) {
+        fields.insert(key.into(), serde_json::Value::Null);
+    }
+}
+
+/// Serde's type error doesn't carry a field path. Name the field only when
+/// both the receipt and the actual call agree. Missing keys are not nulls.
+fn null_argument_reason(name: &str, input: &serde_json::Value, reason: &str) -> Option<String> {
+    match (name, reason) {
+        ("edit", "invalid type: null, expected a boolean") => {
+            let hint = "replace_all must be true or false, not null";
+            if let Some((index, _)) = null_edit(input) {
+                return Some(format!("Edit {}: {hint}", index + 1));
+            }
+            is_null(input, "replace_all").then(|| hint.to_string())
+        }
+        ("schedule", "invalid type: null, expected a sequence")
+            if is_null(input, "relevant_files") =>
+        {
+            Some("relevant_files must be a list, not null (use [] for none)".into())
+        }
+        _ => None,
+    }
+}
+
+/// The runner reports tool errors explicitly and appends a nonzero exit to
+/// failed commands. Without either, inspection tools can quote diagnostics
+/// verbatim without failing themselves. Keep input values out of the reason.
+pub fn failure_reason_for_call(
+    name: &str,
+    input: &serde_json::Value,
+    content: &str,
+) -> Option<String> {
+    let failure = parse_tool_failure(content)?;
+    let name = jcode_tool_types::resolve_tool_name(name);
+    if let Some(reason) = null_argument_reason(name, input, &failure.reason) {
+        return Some(reason);
+    }
+    let command = input.get("command").and_then(|v| v.as_str());
+    if name == "bash"
+        && let Some(code) = failure.exit_code
+        && failure.is_exit_only()
+        && let Some(hint) = command.and_then(|cmd| shell::shell_exit_hint(cmd, code))
+    {
+        return Some(format!("{hint} · exit {code}"));
+    }
+    if failure.exit_code.is_none() {
+        let text = jcode_tool_types::failure::without_timing(content);
+        let explicit = [
+            "Error:",
+            "[Error]",
+            "Failed:",
+            "[Skipped",
+            "[Tool '",
+            "Tool output missing",
+            "[stderr]",
+            "✗",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix));
+        if !explicit
+            && (matches!(
+                name,
+                "read" | "agentgrep" | "session_search" | "conversation_search"
+            ) || name == "bash" && command.is_some_and(shell::prints_data))
+        {
+            return None;
+        }
+    }
+    Some(failure.reason)
 }
 
 pub fn tool_output_looks_failed(content: &str) -> bool {
@@ -343,6 +241,21 @@ mod tests {
         assert_eq!(canonical_tool_name("ApplyPatch"), "apply_patch");
         assert!(is_edit_tool_name("MultiEdit"));
         assert!(!is_edit_tool_name("read"));
+    }
+
+    #[test]
+    fn diagnostics_after_long_plain_output_keep_case_and_unicode() {
+        let mut output = "\toutput: File✓  Error✓  failed to open a demo\n".repeat(512);
+        assert_eq!(parse_tool_failure(&output), None);
+        output.push_str("  [stderr] fAiLeD:  [read]  FaTaL:  accès refusé 界  \n");
+        output.push_str("error: weaker trailing error\nExit code: 128\n");
+        assert_eq!(
+            parse_tool_failure(&output),
+            Some(ToolFailureSummary {
+                reason: "accès refusé 界".into(),
+                exit_code: Some(128),
+            })
+        );
     }
 
     #[test]

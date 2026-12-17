@@ -564,10 +564,10 @@ pub fn build_gate_digest(
     for (kind, group, count, cleared) in &points {
         let detail = match (kind, cleared) {
             (GateObservationKind::IntentUnderstanding, false) => {
-                "check what the user actually wants against the working result. Follow through on the implied outcome within scope. For a reported malfunction, reproduce it, repair a confirmed cause within existing authority and verify the affected workflow. Switch methods when a check fails. Respect explicit limits.".to_string()
+                "your understanding of what the user actually wants never became solid. Re-read the request, confirm the work you did matches it, and state any interpretation you had to guess at.".to_string()
             }
             (GateObservationKind::IntentUnderstanding, true) => {
-                "if you started this work without understanding what the user actually wants, use what you learned later to re-check the earlier work. Verify the target and actual outcome, correct discrepancies within scope, and test again. Respect explicit limits.".to_string()
+                "you started this work without understanding what the user actually wants, and only settled it later. Re-check the work you did before it settled against the request you now understand, and state any interpretation you had to guess at.".to_string()
             }
             (GateObservationKind::ClosedFeedbackLoop, false) => {
                 let label = group

@@ -4,13 +4,19 @@ use crate::message::{ContentBlock, Message, Role};
 use anyhow::{Result, ensure};
 use jcode_serverless::gateway::TurnContext;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProgressMode {
+    Stream,
+    LegacyPoll,
+}
+
 /// Old gateways accept unknown JSON fields and would silently drop history.
 /// Check on every native turn, including after a runtime downgrade/reconnect.
 pub(super) async fn require_context_support(
     gateway_url: &str,
     context: Option<&TurnContext>,
     worker_inference: bool,
-) -> Result<()> {
+) -> Result<ProgressMode> {
     let url = format!("{}/health", gateway_url.trim_end_matches('/'));
     let response = super::build_http_client(gateway_url)?
         .get(&url)
@@ -19,7 +25,17 @@ pub(super) async fn require_context_support(
         .await?
         .error_for_status()?;
     let health: serde_json::Value = response.json().await?;
-    check_context_support(&health, context, worker_inference)
+    check_context_support(&health, context, worker_inference)?;
+    Ok(
+        if health["capabilities"].as_array().is_some_and(|caps| {
+            caps.iter()
+                .any(|cap| cap == jcode_serverless::gateway::CAP_TURN_STREAM_V1)
+        }) {
+            ProgressMode::Stream
+        } else {
+            ProgressMode::LegacyPoll
+        },
+    )
 }
 
 fn check_context_support(
@@ -293,7 +309,8 @@ mod tests {
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["prompt"], "second prompt");
             assert_eq!(request["context"], expected);
-            let body = r#"{"response":"native response"}"#;
+            let body =
+                r#"{"response":"native response","served_model":"claude-opus-5-5-20990101"}"#;
             turn.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             let mut line = String::new();
             assert_eq!(worker.read_line(&mut line).await.unwrap(), 0);
@@ -306,7 +323,7 @@ mod tests {
             selection: std::sync::Mutex::new(super::super::exact_route::Selection::new(
                 "anthropic".into(),
             )),
-            served_account: Default::default(),
+            serving: Default::default(),
             interrupts: Default::default(),
             execution: super::super::exec_worker::ExecutionWorker::new(
                 std::env::current_dir().unwrap(),
@@ -327,6 +344,13 @@ mod tests {
             .complete(&messages, &[], "native system", None)
             .await
             .unwrap();
+        assert!(matches!(stream.next().await.unwrap().unwrap(),
+            crate::message::StreamEvent::ResolvedModel { model } if model == "claude-opus-5-5-20990101"));
+        assert_eq!(provider.model(), "claude-opus-5-5");
+        assert_eq!(
+            provider.serving_model().as_deref(),
+            Some("claude-opus-5-5-20990101")
+        );
         assert!(
             matches!(stream.next().await.unwrap().unwrap(), crate::message::StreamEvent::TextDelta(text) if text == "native response")
         );

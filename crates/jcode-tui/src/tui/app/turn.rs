@@ -48,6 +48,9 @@ impl App {
         let mut network_recovery = NetworkRecoveryTracker::new();
         let mut native_requests = NativeToolRequests::default();
         let mut executed = HashSet::new();
+        let mut serving_account = self.serving_account();
+        self.serving_route = None;
+        self.upstream_provider = None;
 
         'turn_loop: loop {
             if self.cancel_requested {
@@ -205,6 +208,7 @@ impl App {
             let mut call_output_tokens_seen: u64 = 0;
             // Latest provider-reported usage for this API call, for usage_report.
             let mut call_usage = jcode_provider_core::SimpleCompletionUsage::default();
+            let mut serving_auth = None;
             let model_at_request_start = provider.model();
             let mut sdk_tool_results = receipts::Receipts::new();
             let provider_name = provider.name().to_string();
@@ -304,6 +308,7 @@ impl App {
                         self.last_stream_activity = Some(Instant::now());
                         match event {
                             StreamEvent::TextDelta(text) => {
+                                self.note_output_for_cost(&text);
                                 self.streaming.response_output.text(&text);
                                 if !text.is_empty() {
                                     self.usage_reset.openai_quota_rejected = false;
@@ -393,12 +398,14 @@ impl App {
                                 }
                             }
                             StreamEvent::ToolInputDelta(delta) => {
+                                self.note_output_for_cost(&delta);
                                 self.broadcast_debug(crate::tui::backend::DebugEvent::ToolInput {
                                     delta: delta.clone()
                                 });
                                 pending_tools.input(None, &delta);
                             }
                             StreamEvent::ToolInputDeltaFor { id, delta } => {
+                                self.note_output_for_cost(&delta);
                                 self.broadcast_debug(crate::tui::backend::DebugEvent::ToolInput {
                                     delta: delta.clone()
                                 });
@@ -477,19 +484,23 @@ impl App {
                                 cache_read_input_tokens,
                                 cache_creation_input_tokens,
                             } => {
-                                call_usage.observe(
+                                if !misc_ui::observe_call_usage(
+                                    &mut call_usage,
                                     input_tokens,
                                     output_tokens,
                                     cache_read_input_tokens,
                                     cache_creation_input_tokens,
-                                );
+                                ) {
+                                    continue;
+                                }
+                                self.preview_local_usage(&call_usage);
                                 let mut usage_changed = self
                                     .apply_stream_usage_input_report(
-                                        input_tokens,
-                                        cache_read_input_tokens,
-                                        cache_creation_input_tokens,
+                                        call_usage.input_tokens,
+                                        call_usage.cache_read_input_tokens,
+                                        call_usage.cache_creation_input_tokens,
                                     );
-                                if let Some(output) = output_tokens {
+                                if let Some(output) = output_tokens.and(call_usage.output_tokens) {
                                     self.streaming.streaming_output_tokens = output;
                                     self.accumulate_streaming_output_tokens(
                                         output,
@@ -511,9 +522,24 @@ impl App {
                                         .streaming.streaming_cache_creation_tokens,
                                 });
                             }
+                            StreamEvent::CacheObservation(observation) => {
+                                if let Some(request) = &mut self.kv_cache.pending_kv_cache_request
+                                    && let Some(signature) = &mut request.signature
+                                {
+                                    let previous = request.baseline.as_ref().and_then(|b| b.signature.as_ref());
+                                    signature.wire.observe(observation, previous.map(|s| &s.wire));
+                                }
+                            }
                             StreamEvent::ConnectionType { connection } => {
+                                self.note_cache_connection(&connection, None);
                                 self.connection_type = Some(connection);
                                 self.update_terminal_title();
+                            }
+                            StreamEvent::ServingAccount { .. } => {
+                                // The provider records the serving identity before yielding this event.
+                                self.refresh_serverless_identity(serving_account.as_ref());
+                                serving_account = self.serving_account();
+                                view.draw(self)?;
                             }
                             StreamEvent::SoftInterruptRelayed { .. } => {}
                             StreamEvent::ConnectionPhase { phase } => {
@@ -557,10 +583,23 @@ impl App {
                                     view.draw(self)?;
                                 }
                             }
-                            StreamEvent::ResolvedModel { model } => {
-                                call_usage.resolved_model = jcode_provider_core::nonempty_response_model(Some(&model)).map(str::to_string);
+                            StreamEvent::ServingRoute { ref model, .. } | StreamEvent::ResolvedModel { ref model } => {
+                                if let StreamEvent::ServingRoute { auth_method, .. } = event {
+                                    serving_auth = Some(auth_method);
+                                }
+                                let family = self.provider.serving_provider().unwrap_or_else(|| self.provider.display_name());
+                                if self.observe_serving_route(family, model, serving_auth) {
+                                    view.draw(self)?;
+                                }
+                                if matches!(event, StreamEvent::ResolvedModel { .. }) {
+                                    call_usage.resolved_model = jcode_provider_core::nonempty_response_model(Some(model)).map(str::to_string);
+                                }
                             }
                             StreamEvent::RetryRollback { attempt, max } => {
+                                self.settle_local_call(&call_usage);
+                                serving_auth = None;
+                                self.serving_route = None;
+                                self.upstream_provider = None;
                                 // Account for any observed failed-attempt usage, then
                                 // clear its response model before the next attempt.
                                 crate::telemetry::record_simple_completion_usage(
@@ -627,6 +666,7 @@ impl App {
                                 }
                             }
                             StreamEvent::ThinkingDelta(thinking_text) => {
+                                self.note_output_for_cost(&thinking_text);
                                 self.resume_streaming_tps();
                                 // Reflect active reasoning in the status line even when the
                                 // provider streams reasoning deltas without an explicit
@@ -885,6 +925,7 @@ impl App {
 
             // Record before the interleave early-continue: an interrupted call
             // still consumed whatever the provider reported.
+            self.settle_local_call(&call_usage);
             crate::telemetry::record_simple_completion_usage(
                 Some(&self.session.id),
                 &provider_name,

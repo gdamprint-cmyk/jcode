@@ -15,7 +15,7 @@ pub(super) fn automatic_handoff_reason(budget: Duration) -> String {
 pub(super) fn requires_receipt(session: &str, name: &str) -> bool {
     let name = Registry::resolve_tool_name_for_session(session, name);
     matches!(name, "batch" | "codemode")
-        || is_sdk_callback(session, name)
+        || crate::tool::sdk::custom(session, name)
         || crate::tool::remote_exec::routes(name, session)
 }
 
@@ -109,6 +109,8 @@ async fn execute_with_background_budget(
     queue: SoftInterruptQueue,
     budget: Duration,
 ) -> Result<crate::tool::ToolOutput> {
+    let auto_background =
+        auto_background_allowed(&name, &input) && !is_sdk_callback(&ctx.session_id, &name);
     let session_id = ctx.session_id.clone();
     let foreground = requires_receipt(&session_id, &name);
     let auto_background = !foreground && auto_background_allowed(&name, &input);

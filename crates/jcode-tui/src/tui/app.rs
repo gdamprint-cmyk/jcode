@@ -113,6 +113,7 @@ mod remote;
 mod remote_header_hint;
 mod remote_notifications;
 mod replay;
+mod serverless_serving;
 mod timed_loop;
 pub use replay::ReplayFacts;
 mod replay_export;
@@ -154,6 +155,7 @@ mod tui_state;
 mod turn;
 mod turn_memory;
 mod turn_notify;
+mod turn_timing;
 mod ui_prefs;
 
 pub(crate) use self::state_ui_storage::compact_display_messages_for_storage;
@@ -225,6 +227,7 @@ struct PendingRemoteRewindNotice {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui::app) struct KvCacheRequestSignature {
+    wire: crate::kv_cache_monitor::RequestWire,
     pub(in crate::tui::app) system_static_hash: u64,
     pub(in crate::tui::app) tools_hash: u64,
     pub(in crate::tui::app) messages_hash: u64,
@@ -928,15 +931,32 @@ struct StreamingProgress {
     streaming_tps_observed_elapsed: Duration,
 }
 
+/// A provider request can outlive both the render buffer and the KV cache
+/// baseline. Only a real request boundary resets these cumulative counters.
+#[derive(Debug, Default)]
+struct RemoteCallCost {
+    usage: jcode_provider_core::SimpleCompletionUsage,
+    /// Fixed before the first priced report, so even very small increments
+    /// are rounded once, not on every update to a large session total.
+    prior_total: Option<f32>,
+    /// Already included in `total_cost`, but still subject to correction.
+    amount: f32,
+    /// Captured at pricing time. Hosted, OAuth and replay never have a key.
+    spend_key: Option<String>,
+    closed: bool,
+}
+
 /// Accumulated session cost and cached per-model pricing.
 ///
 /// Grouped out of [`App`]. `total_cost` accrues across the session; the cached
 /// price fields memoize the active model's pricing so they are re-resolved only
 /// when `cached_price_model` no longer matches the current model.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct CostState {
     // Total cost in USD (for API-key providers)
     total_cost: f32,
+    remote_call: RemoteCallCost,
+    spend_writes: Vec<std::thread::JoinHandle<()>>,
     // Cached pricing (input $/1M tokens, output $/1M tokens)
     cached_prompt_price: Option<f32>,
     cached_completion_price: Option<f32>,
@@ -1016,6 +1036,8 @@ pub struct App {
     hidden_queued_system_messages: Vec<String>,
     // Upstream provider (e.g., which provider OpenRouter routed to)
     upstream_provider: Option<String>,
+    // Display-only inference facts. Never write these back to the selection.
+    serving_route: Option<serverless_serving::ServingRoute>,
     // Active stream connection type (websocket/https/etc.)
     connection_type: Option<String>,
     // Provider-supplied human-readable transport detail for the current stream
@@ -1080,9 +1102,9 @@ pub struct App {
     // Batch progress (shown during batch tool execution)
     batch_progress: Option<crate::bus::BatchProgress>,
     processing_started: Option<Instant>,
-    // User-visible turn timer. Preserved across synthetic auto-poke follow-ups so elapsed time
-    // reflects the original user turn rather than only the latest poke resend.
+    // Start of the current live segment, retained across transport recovery.
     visible_turn_started: Option<Instant>,
+    poke_timing: turn_timing::PokeTiming,
     // When the last API response completed (for cache TTL tracking)
     last_api_completed: Option<Instant>,
     // Provider/model that produced the last completed API response. A warm cache is only
@@ -1356,6 +1378,8 @@ pub struct App {
     /// subscription vs cost-based usage display for remote sessions without
     /// re-deriving it from the provider name.
     remote_resolved_credential: Option<jcode_provider_core::ResolvedCredential>,
+    /// A hosted inference confirmed this identity, not just a route preference.
+    remote_serverless_account_confirmed: bool,
     remote_provider_oauth_email: Option<crate::protocol::ProviderOAuthEmail>,
     /// Daemon-selected saved account identity, independent of telemetry/email sharing.
     remote_provider_oauth_account_label: Option<String>,
@@ -1473,8 +1497,8 @@ pub struct App {
     tool_result_ids: HashSet<String>,
     // Number of provider messages already indexed for missing tool-output repair
     tool_output_scan_index: usize,
-    // Current session ID (from server in remote mode)
     remote_session_id: Option<String>,
+    accept_startup_pastes: bool,
     cloud_environment: cloud_environment::CloudEnvironment,
     jarvis_speech: Option<jcode_voice::speech::SpeechPlayer>,
     jarvis_listener: jarvis_listen::AlwaysListening,
@@ -1968,54 +1992,8 @@ pub struct App {
     persisted_prompt_history: Option<Vec<String>>,
 }
 
-/// Inert provider used by runtime modes whose output is supplied by another source.
-///
-/// Remote clients render server events. Replay renders recorded events. Neither mode may call a
-/// live provider from the TUI process.
-struct InertRuntimeProvider {
-    runtime_mode: AppRuntimeMode,
-}
-
-impl InertRuntimeProvider {
-    fn new(runtime_mode: AppRuntimeMode) -> Self {
-        Self { runtime_mode }
-    }
-
-    fn provider_label(&self) -> &'static str {
-        match self.runtime_mode {
-            AppRuntimeMode::RemoteClient => "remote",
-            AppRuntimeMode::Replay => "replay",
-            AppRuntimeMode::TestHarness => "test-harness",
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Provider for InertRuntimeProvider {
-    fn name(&self) -> &str {
-        self.provider_label()
-    }
-    fn model(&self) -> String {
-        "unknown".to_string()
-    }
-
-    async fn complete(
-        &self,
-        _messages: &[Message],
-        _tools: &[crate::message::ToolDefinition],
-        _system: &str,
-        _session_id: Option<&str>,
-    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<StreamEvent>> + Send>>> {
-        Err(anyhow::anyhow!(
-            "{} runtime does not allow live provider completion from the TUI",
-            self.provider_label()
-        ))
-    }
-
-    fn fork(&self) -> Arc<dyn Provider> {
-        Arc::new(InertRuntimeProvider::new(self.runtime_mode))
-    }
-}
+mod inert_provider;
+use inert_provider::InertRuntimeProvider;
 
 impl App {
     const AUTO_RETRY_BASE_DELAY_SECS: u64 = 2;
@@ -2091,7 +2069,6 @@ impl App {
             baseline.as_ref(),
         );
         self.pause_streaming_tps(false);
-        self.kv_cache.current_api_usage_recorded = false;
         self.mark_stream_usage_call_boundary();
         self.kv_cache.pending_kv_cache_request = Some(PendingKvCacheRequest {
             started_at: Some(Instant::now()),
@@ -2515,20 +2492,16 @@ impl App {
             return;
         }
 
-        let prefix_tag = if matches!(
+        let agent_matched = matches!(
             reason,
             KvCacheMissReason::LowRead | KvCacheMissReason::ZeroRead
-        ) && Self::kv_cache_checked_prefix_unchanged(request)
-        {
-            " [prefix unchanged]"
-        } else {
-            ""
-        };
+        ) && Self::kv_cache_checked_prefix_unchanged(request);
+        let tags = request.wire().tags(agent_matched);
         self.push_kv_cache_notice(format!(
             "{} KV cache miss [{}]{} {}: ~{} tokens resent ({}). See KV_CACHE_USAGE in logs.",
             if harness_change { "⚠️" } else { "ℹ️" },
             reason.label(),
-            prefix_tag,
+            tags,
             usage,
             token_label,
             detail,
@@ -2565,6 +2538,9 @@ impl App {
             KvCacheMissReason::ZeroRead => M::ZeroRead,
             KvCacheMissReason::LowRead => M::LowRead,
         };
+        if let Some(detail) = request.wire().change_detail(shared) {
+            return detail.into();
+        }
         let baseline = request.baseline.as_ref();
         let first_changed_message = baseline
             .and_then(|baseline| baseline.signature.as_ref())
@@ -2652,6 +2628,13 @@ impl App {
             }
         }
 
+        use crate::kv_cache_monitor::MissReason;
+        match request.wire().changed() {
+            Some(MissReason::SystemChanged) => return KvCacheMissReason::HarnessSystemChanged,
+            Some(MissReason::ToolsChanged) => return KvCacheMissReason::HarnessToolsChanged,
+            Some(MissReason::PrefixChanged) => return KvCacheMissReason::HarnessPrefixChanged,
+            _ => {}
+        }
         if request.baseline_messages_prefix_matches == Some(false) {
             return KvCacheMissReason::HarnessPrefixChanged;
         }
@@ -2714,6 +2697,9 @@ impl App {
     /// OAuth account serving requests, so an account failover (e.g. after a
     /// 429) is attributed instead of looking like an unexplained eviction.
     fn kv_cache_account(&self) -> Option<String> {
+        if self.is_serverless_session() {
+            return crate::tui::TuiState::startup_oauth_account_label(self);
+        }
         if self.is_remote
             && let Some(label) = self.remote_provider_oauth_account_label.as_deref()
             && !label.is_empty()

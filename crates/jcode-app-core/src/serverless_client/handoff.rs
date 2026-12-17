@@ -1,27 +1,29 @@
 //! A completed handoff, never a transport failure, authorizes continuation.
 use super::*;
-use jcode_serverless::gateway::{LiveTurnProgress, TurnRequest};
+use futures::TryStreamExt;
+use jcode_serverless::gateway::{LiveTurnProgress, SERVING_MODEL_HEADER, TurnRequest};
 use reqwest::StatusCode;
 
 #[path = "receipt.rs"]
 mod receipt;
 
-pub(super) enum Progress {
-    Snapshot(LiveTurnProgress),
-    Connection(crate::message::ConnectionPhase, &'static str),
-    Handoff,
-}
-pub(super) type ProgressSender = tokio::sync::mpsc::UnboundedSender<Progress>;
-
 pub(super) struct NativeTurn<'a> {
     pub execution: &'a exec_worker::ExecutionWorker,
     pub generation: u64,
+    pub grant_lifecycle: Option<&'a credential_lifecycle::GrantLifecycle>,
     pub progress: &'a ProgressSender,
     pub interleaves: Option<&'a InterleaveForwarder>,
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct FinishedTurn {
+    pub response: String,
+    pub served_account: Option<String>,
+    pub served_model: Option<String>,
+}
+
 pub(super) enum TurnOutcome {
-    Finished(String, Option<String>),
+    Finished(FinishedTurn),
     Handoff(String),
 }
 
@@ -31,11 +33,6 @@ impl TurnOutcome {
         #[serde(deny_unknown_fields)]
         struct Handoff {
             handoff: String,
-        }
-        #[derive(serde::Deserialize)]
-        struct Finished {
-            response: String,
-            served_account: Option<String>,
         }
         anyhow::ensure!(
             status == StatusCode::OK,
@@ -58,12 +55,9 @@ impl TurnOutcome {
             );
             return Ok(Self::Handoff(handoff));
         }
-        let Finished {
-            response,
-            served_account,
-        } = serde_json::from_str(body)
-            .context("hosted turn outcome unknown: unreadable turn response")?;
-        Ok(Self::Finished(response, served_account))
+        serde_json::from_str(body)
+            .map(Self::Finished)
+            .context("hosted turn outcome unknown: unreadable turn response")
     }
 }
 
@@ -119,15 +113,27 @@ pub(super) async fn submit(
     grant: &str,
     request: TurnRequest,
     native: Option<&NativeTurn<'_>>,
-) -> Result<(String, Option<String>)> {
-    if let Some(context) = &request.context {
-        conversation::require_context_support(
-            gateway_url,
-            Some(context),
-            request.provider == "worker",
-        )
-        .await?;
-    }
+) -> Result<FinishedTurn> {
+    // Only initial setup is repeatable. Neither /turn nor a handoff /resume
+    // can be reached from the reconnect loop.
+    let prepared;
+    let (grant, progress_mode) = if let Some(native) = native {
+        prepared = native
+            .prepare(gateway_url, session_id, grant, &request)
+            .await?;
+        (prepared.0.as_str(), prepared.1)
+    } else {
+        if let Some(context) = &request.context {
+            conversation::require_context_support(
+                gateway_url,
+                Some(context),
+                request.provider == "worker",
+            )
+            .await?;
+        }
+        // Standalone turns have no live progress consumer.
+        (grant, conversation::ProgressMode::Stream)
+    };
     let turn_id = uuid::Uuid::new_v4().to_string();
     // Stop always targets the same turn, even while the worker is reattaching.
     // Keep its connection pool separate from the retiring gateway's sockets.
@@ -146,6 +152,7 @@ pub(super) async fn submit(
         turn_id: &turn_id,
         request,
         native,
+        progress_mode,
         cancel,
         vault_sync: Default::default(),
         supersede_stale,
@@ -162,7 +169,7 @@ pub(super) async fn submit(
             result?
         };
         match outcome {
-            TurnOutcome::Finished(reply, account) => return Ok((reply, account)),
+            TurnOutcome::Finished(result) => return Ok(result),
             TurnOutcome::Handoff(token) => {
                 let native = native.context("hosted turn outcome unknown: unsolicited handoff")?;
                 turn.check_cancelled()?;
@@ -170,7 +177,7 @@ pub(super) async fn submit(
                     tokens.insert(token.clone()),
                     "hosted turn outcome unknown: repeated handoff"
                 );
-                if native.progress.send(Progress::Handoff).is_err() {
+                if native.progress.send(Progress::Handoff).await.is_err() {
                     crate::logging::debug("Handoff progress receiver closed");
                 }
                 let worker = native.execution;
@@ -199,6 +206,7 @@ struct Submission<'a> {
     turn_id: &'a str,
     request: TurnRequest,
     native: Option<&'a NativeTurn<'a>>,
+    progress_mode: conversation::ProgressMode,
     cancel: cancellation::Registration,
     vault_sync: std::sync::OnceLock<()>,
     supersede_stale: bool,
@@ -232,6 +240,7 @@ impl Submission<'_> {
             .header("x-jcode-client-os", std::env::consts::OS)
             .header("x-jcode-client-version", client_version_header())
             .header(jcode_serverless::gateway::STREAM_TURN_HEADER, "1")
+            .header(SERVING_MODEL_HEADER, "1")
             .header(
                 jcode_serverless::gateway::CAPABILITIES_HEADER,
                 "turns.v1,turns.recovery.v1",
@@ -293,7 +302,11 @@ impl Submission<'_> {
         let mut observed = resumed;
         let send = post.json(&self.request).send();
         tokio::pin!(send);
-        let resp = if let Some(progress) = progress {
+        // Streaming gateways send headers before executing the turn. Don't
+        // open a competing connection just to abandon it as headers arrive.
+        let resp = if let Some(progress) = progress
+            && self.progress_mode == conversation::ProgressMode::LegacyPoll
+        {
             let poll = poll_turn_progress(
                 client,
                 self.gateway_url,
@@ -329,8 +342,12 @@ impl Submission<'_> {
                 .headers()
                 .get("x-jcode-turn-result")
                 .is_some_and(|v| v == "v1");
+            let body = resp
+                .bytes_stream()
+                .map_err(io::Error::other)
+                .into_async_read();
             match read_turn_events(
-                resp,
+                body,
                 progress,
                 &mut observed,
                 self.sync_missing_route(),

@@ -1,8 +1,8 @@
 use super::*;
 
 /// Bounded number of times a single turn may re-issue a provider request
-/// after a transient stream error. Reset after a fully validated response,
-/// so a provider that never completes a response cannot keep the turn alive.
+/// after a transient stream error. The budget is per turn, not per request,
+/// so a provider that fails every time cannot keep the turn alive forever.
 pub(crate) const MAX_STREAM_ERROR_RETRIES: u32 = 3;
 
 /// True when a provider stream error is transient and the turn can be
@@ -12,9 +12,6 @@ pub(crate) const MAX_STREAM_ERROR_RETRIES: u32 = 3;
 /// overflow) must NOT be retried: re-issuing them burns requests and hides
 /// the real cause behind a timeout.
 pub(crate) fn is_transient_stream_error(message: &str) -> bool {
-    if crate::network_retry::hosted_turn_stop(message).is_some() {
-        return false;
-    }
     let lower = message.to_ascii_lowercase();
     const FATAL: &[&str] = &[
         "401",
@@ -642,16 +639,6 @@ fn malformed_tool_schema_excerpt(schema: &serde_json::Value) -> String {
     } else {
         parts.join("; ")
     }
-}
-
-#[test]
-fn stream_recovery_respects_non_replayable_turns() {
-    use crate::network_retry::{HOSTED_NO_REPLAY, HOSTED_RETRIES_EXHAUSTED, INFERENCE_NO_REPLAY};
-    assert!(is_transient_stream_error("stream interrupted"));
-    for stop in [INFERENCE_NO_REPLAY, HOSTED_NO_REPLAY, HOSTED_RETRIES_EXHAUSTED] {
-        assert!(!is_transient_stream_error(&format!("stream interrupted: {stop}")));
-    }
-    assert!(!is_transient_stream_error("stream interrupted: invalid api key"));
 }
 
 #[cfg(test)]

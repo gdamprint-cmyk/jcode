@@ -38,6 +38,17 @@ static BACKGROUND_TOOL_SIGNALS: LazyLock<StdMutex<HashMap<String, InterruptSigna
 static SESSION_PROVIDERS: LazyLock<StdMutex<HashMap<String, Weak<dyn Provider>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
+pub(super) fn provider_for_session(session_id: &str) -> Option<Arc<dyn Provider>> {
+    SESSION_PROVIDERS
+        .lock()
+        .unwrap_or_else(|poisoned| {
+            crate::logging::warn("Recovering poisoned session provider registry");
+            poisoned.into_inner()
+        })
+        .get(session_id)?
+        .upgrade()
+}
+
 /// Register (or replace) the background-tool signal for a session.
 pub(crate) fn register_background_tool_signal(session_id: &str, signal: InterruptSignal) {
     if let Ok(mut map) = BACKGROUND_TOOL_SIGNALS.lock() {
@@ -718,17 +729,8 @@ impl Drop for TurnEventChannel {
     }
 }
 
-pub(super) fn enqueue_soft_interrupt(
-    queue: &SoftInterruptQueue,
-    content: String,
-    images: Vec<(String, String)>,
-    urgent: bool,
-    source: SoftInterruptSource,
-) -> bool {
-    enqueue_soft_interrupt_with_id(queue, content, images, urgent, source, None)
-}
-
-pub(super) fn enqueue_soft_interrupt_with_id(
+fn enqueue_soft_interrupt(
+    session_id: &str,
     queue: &SoftInterruptQueue,
     content: String,
     images: Vec<(String, String)>,
@@ -756,6 +758,13 @@ pub(super) fn enqueue_soft_interrupt_with_id(
             pending_before,
             pending.len()
         ));
+        drop(pending);
+        if matches!(
+            source,
+            SoftInterruptSource::User | SoftInterruptSource::JarvisUser
+        ) {
+            crate::wait_registry::notify_user_input(session_id);
+        }
         true
     } else {
         crate::logging::warn(&format!(
@@ -792,14 +801,7 @@ impl SessionControlHandle {
     }
 
     pub fn provider_handle(&self) -> Option<Arc<dyn Provider>> {
-        SESSION_PROVIDERS
-            .lock()
-            .unwrap_or_else(|poisoned| {
-                crate::logging::warn("Recovering poisoned session provider registry");
-                poisoned.into_inner()
-            })
-            .get(&self.session_id)?
-            .upgrade()
+        provider_for_session(&self.session_id)
     }
 
     pub fn new(
@@ -842,7 +844,7 @@ impl SessionControlHandle {
         urgent: bool,
         source: SoftInterruptSource,
     ) -> bool {
-        enqueue_soft_interrupt(&self.soft_interrupt_queue, content, images, urgent, source)
+        self.queue_soft_interrupt_with_id(content, images, urgent, source, None)
     }
 
     pub fn queue_soft_interrupt_with_id(
@@ -853,7 +855,8 @@ impl SessionControlHandle {
         source: SoftInterruptSource,
         client_id: Option<String>,
     ) -> bool {
-        enqueue_soft_interrupt_with_id(
+        enqueue_soft_interrupt(
+            &self.session_id,
             &self.soft_interrupt_queue,
             content,
             images,
@@ -1113,7 +1116,7 @@ pub(super) async fn queue_soft_interrupt_with_images_for_session(
     sessions: &super::SessionAgents,
 ) -> bool {
     if let Some(queue) = queues.read().await.get(session_id).cloned() {
-        return enqueue_soft_interrupt(&queue, content, images, urgent, source);
+        return enqueue_soft_interrupt(session_id, &queue, content, images, urgent, source, None);
     }
 
     let queue = {
@@ -1128,7 +1131,7 @@ pub(super) async fn queue_soft_interrupt_with_images_for_session(
 
     if let Some(queue) = queue {
         register_session_interrupt_queue(queues, session_id, queue.clone()).await;
-        enqueue_soft_interrupt(&queue, content, images, urgent, source)
+        enqueue_soft_interrupt(session_id, &queue, content, images, urgent, source, None)
     } else {
         let session_exists = {
             let guard = sessions.read().await;

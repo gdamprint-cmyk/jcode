@@ -16,6 +16,8 @@ pub(super) struct StoredTranscript {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_served_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_served_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) context: Option<TurnContext>,
     /// The client's view omits tool rounds executed inside the gateway. Match
     /// this baseline before extending authoritative native history next turn.
@@ -27,6 +29,12 @@ pub(super) struct StoredTranscript {
 pub(super) struct StoredTurn {
     pub(super) prompt: String,
     pub(super) response: String,
+}
+
+/// Worker inference uses a client-supplied model description, not a native
+/// serving receipt. Never treat a route, transcript prompt or usage cost as one.
+fn receipt_model<'a>(provider: &str, model: &'a str) -> Option<&'a str> {
+    (matches!(provider, "anthropic" | "openai") && valid_served_model(model)).then_some(model)
 }
 
 fn load_transcript(ctx: &TenantContext, session_id: &str) -> Result<StoredTranscript> {
@@ -52,6 +60,7 @@ pub(super) async fn handle_result(
     method: &str,
     session_id: &str,
     turn_id: &str,
+    include_served_model: bool,
     metrics: &Arc<StdMutex<GatewayMetrics>>,
 ) -> Result<()> {
     if method != "GET" {
@@ -71,26 +80,35 @@ pub(super) async fn handle_result(
         .unwrap_or_else(|e| e.into_inner())
         .cancellations
         .clone();
-    let (status, body) =
-        if let Some(progress) = registry.progress(ctx.tenant_id().as_key(), session_id, turn_id) {
-            ("202 Accepted", serde_json::to_vec(&progress)?)
-        } else {
-            let transcript = load_transcript(ctx, session_id)?;
-            let Some(last) = transcript
-                .turns
-                .last()
-                .filter(|_| transcript.last_turn_id.as_deref() == Some(turn_id))
-            else {
-                return respond(stream, "404 Not Found", "text/plain", b"no matching result").await;
-            };
-            (
-                "200 OK",
-                serde_json::to_vec(&serde_json::json!({
-                    "session_id": session_id, "turn_id": turn_id,
-                    "response": last.response, "served_account": transcript.last_served_account,
-                }))?,
-            )
+    let (status, body) = if let Some(mut progress) =
+        registry.result_progress(ctx.tenant_id().as_key(), session_id, turn_id)
+    {
+        if !include_served_model {
+            progress.served_model = None;
+        }
+        ("202 Accepted", serde_json::to_vec(&progress)?)
+    } else {
+        let transcript = load_transcript(ctx, session_id)?;
+        let Some(last) = transcript
+            .turns
+            .last()
+            .filter(|_| transcript.last_turn_id.as_deref() == Some(turn_id))
+        else {
+            return respond(stream, "404 Not Found", "text/plain", b"no matching result").await;
         };
+        let mut result = serde_json::json!({
+            "session_id": session_id, "turn_id": turn_id,
+            "response": last.response, "served_account": transcript.last_served_account,
+        });
+        if include_served_model
+            && let Some(model) = transcript
+                .last_served_model
+                .filter(|m| valid_served_model(m))
+        {
+            result["served_model"] = model.into();
+        }
+        ("200 OK", serde_json::to_vec(&result)?)
+    };
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -155,6 +173,11 @@ fn store_result(
     });
     transcript.last_turn_id = checkpoint.pending_turn_id.clone();
     transcript.last_served_account = result.served_account;
+    transcript.last_served_model = result
+        .usage
+        .as_ref()
+        .and_then(|usage| receipt_model(&checkpoint.provider, &usage.model))
+        .map(str::to_owned);
     transcript.context = result.context;
     transcript.turns.push(StoredTurn {
         prompt: checkpoint.prompt.clone(),
@@ -394,11 +417,7 @@ pub(super) async fn handle_live_turn(
                 .await;
         }
     };
-    active
-        .progress
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .recovery_events = recovery_events;
+    active.progress.snapshot().recovery_events = recovery_events;
     let lease = match handoff::Lease::acquire(ctx, session_id) {
         Ok(Some(lease)) => lease,
         // Same wire response as a local owner so pre-handoff clients also
@@ -430,19 +449,22 @@ pub(super) async fn handle_live_turn(
     };
     let outgoing = Arc::new(StdMutex::new(None));
     if resumed.is_some() {
-        active
-            .progress
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .committed = true;
+        active.progress.snapshot().committed = true;
     }
+    let drain = metrics
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .draining
+        .clone();
+    // Only migrate work that predates cutover. A fresh turn or resume that
+    // reached an already draining fallback could otherwise migrate to itself
+    // after every tool round, with no healthy successor to take over.
+    let can_migrate =
+        migration.enabled && !token.is_empty() && !drain.load(std::sync::atomic::Ordering::Acquire);
     let boundary = handoff::Boundary {
-        drain: metrics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .draining
-            .clone(),
-        grant_expires: (migration.enabled && !token.is_empty()).then_some(migration.grant_expires),
+        drain,
+        progress: Arc::clone(&active.progress),
+        grant_expires: can_migrate.then_some(migration.grant_expires),
         resumed: resumed.into(),
         outgoing: outgoing.clone(),
     };
@@ -540,7 +562,7 @@ pub(super) async fn handle_live_turn(
                     seal_dispatch(ctx, &checkpoint, false).map_err(|error| ("500 Internal Server Error", error))?;
                 }
                 result.map_err(|error| {
-                    let committed = active.progress.lock().unwrap_or_else(|e| e.into_inner()).observed_work();
+                    let committed = active.progress.snapshot().observed_work();
                     execution_failure(error, committed)
                 })?
             }
@@ -556,6 +578,11 @@ pub(super) async fn handle_live_turn(
                     .map_err(|e| ("500 Internal Server Error", e))?,
             );
             return Ok((String::new(), 0, None, None));
+        }
+        // A worker fork may have used a different account after the last
+        // coordinator inference. Keep the receipt consistent with live status.
+        if let Some(account) = &active.progress.snapshot().served_account {
+            result.served_account = Some(account.clone());
         }
         let response = result.response.clone();
         let served_account = result.served_account.clone();
@@ -677,15 +704,21 @@ pub(super) async fn handle_live_turn(
         );
     }
     match outcome {
-        Ok((response, turn_count, served_account, _)) => {
-            let out = serde_json::json!({
+        Ok((response, turn_count, served_account, usage)) => {
+            let mut out = serde_json::json!({
                 "served_account": served_account,
                 "session_id": session_id,
                 "tenant_id": ctx.tenant_id().as_key(),
                 "response": response,
                 "turn_count": turn_count,
-            })
-            .to_string();
+            });
+            if let Some(model) = usage
+                .as_ref()
+                .and_then(|(model, _)| receipt_model(&req.provider, model))
+            {
+                out["served_model"] = model.into();
+            }
+            let out = out.to_string();
             if let Some(emitter) = events.as_mut() {
                 return emitter.finish(stream, "200 OK", &out).await;
             }
