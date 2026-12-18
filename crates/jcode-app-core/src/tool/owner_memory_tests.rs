@@ -141,3 +141,75 @@ fn direct_quotes_update_one_native_entry_and_forget_removes_it() {
     replacement.set_profile_source(None);
     assert!(save("Я предпочитаю SVG").is_err());
 }
+
+#[test]
+fn automatic_preferences_are_narrow_and_scoped() {
+    for (text, key) in [
+        (
+            "Запомни, что мой основной браузер Comet.",
+            "default-browser",
+        ),
+        ("Мой основной браузер — Firefox", "default-browser"),
+        (
+            "Запомни, для схем по умолчанию используй SVG",
+            "diagram-format",
+        ),
+        ("Мне удобнее сначала видеть результат.", "answer-order"),
+        ("Всегда отвечай по-русски.", "answer-language"),
+    ] {
+        assert_eq!(automatic_key(text), Some(key), "{text}");
+    }
+    for text in [
+        "Для схем по умолчанию используй SVG только сегодня",
+        "Запомни пароль для Comet",
+        "Мой основной браузер Comet, а на другом ПК Firefox",
+        "На скриншоте мой основной браузер Comet",
+        "Сейчас всегда отвечай по-русски",
+        "Запомни, я разрешаю оплату",
+        "Запомни, про Karing можно забыть",
+        "Пример: всегда отвечай по-русски.",
+        "Мой основной браузер Comet и отправь файлы",
+        "Для схем по умолчанию используй SVG?",
+        "Не запоминай, мой основной браузер Comet",
+        "На этот раз выбери браузер Comet",
+        "Давай теперь всегда работай через другой прокси",
+    ] {
+        assert!(automatic_key(text).is_none(), "{text}")
+    }
+}
+
+#[test]
+fn explicit_change_reuses_a_single_profile_entry_and_respects_the_gate() {
+    use std::fs;
+    let _guard = crate::storage::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = jcode_env::EnvVarGuard::set("JCODE_HOME", dir.path());
+    let sign = dir.path().join("tools/jc-health/learn.enabled");
+    fs::create_dir_all(sign.parent().unwrap()).unwrap();
+    let config = dir.path().join("config.toml");
+    fs::write(&config, "[agents]\nmemory_write_gate=\"off\"\n").unwrap();
+    crate::config::invalidate_config_cache();
+    let id = "session_automatic_owner";
+    let policy = register_session_tool_policy(id.into(), None, Default::default());
+    let first = "Мой основной браузер Comet";
+    let second = "Запомни, мой основной браузер Firefox.";
+    policy.set_profile_source(Some(first));
+    assert!(auto_learn(id, first).is_none());
+    fs::write(&sign, b"1").unwrap();
+    assert!(auto_learn(id, second).is_none());
+    assert_eq!(auto_learn(id, first), Some("default-browser"));
+    assert_eq!(auto_learn(id, first), Some("default-browser"));
+    policy.set_profile_source(Some(second));
+    assert_eq!(auto_learn(id, second), Some("default-browser"));
+    let manager = MemoryManager::new();
+    let saved = pinned(&manager).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].content, second);
+    let limited =
+        register_session_tool_policy(id.into(), Some(Default::default()), Default::default());
+    limited.set_profile_source(Some(first));
+    assert!(auto_learn(id, first).is_none());
+    assert_eq!(pinned(&manager).unwrap()[0].content, second);
+    drop(_home);
+    crate::config::invalidate_config_cache();
+}

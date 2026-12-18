@@ -29,7 +29,13 @@ impl Agent {
             crate::runtime_activity::global().try_enter_session(&self.session.id)?;
         self.announce_late_mcp_tools().await;
         self.announce_late_skills();
-        self.append_user_context_message_with_display_role(user_message, attachments, None, false)?;
+        self.append_user_context_message_with_display_role(
+            user_message,
+            attachments,
+            None,
+            false,
+            true,
+        )?;
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
         }
@@ -105,15 +111,8 @@ impl Agent {
             attachments,
             display_role,
             false,
+            public_run,
         )?;
-        if !public_run {
-            self.verified_turn = None;
-            self.follow_through = None;
-            self.owner_workflow_enabled = false;
-            self._tool_policy_registration.set_local_names(None);
-            self._tool_policy_registration.set_profile_source(None);
-            self.owner_context = None;
-        }
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
         }
@@ -224,6 +223,7 @@ impl Agent {
             images,
             display_role,
             continues_turn,
+            true,
         )?;
         // Jarvis input already has a user echo (or a turn-start pickup).
         if continues_turn
@@ -368,7 +368,7 @@ impl Agent {
         user_message: &str,
         images: Vec<(String, String)>,
     ) -> Result<()> {
-        self.append_user_context_message_with_display_role(user_message, images, None, false)
+        self.append_user_context_message_with_display_role(user_message, images, None, false, true)
     }
 
     fn append_user_context_message_with_display_role(
@@ -379,6 +379,9 @@ impl Agent {
         // A synthetic continuation (reload recovery) resumes the previous
         // turn, so it must not start a new model-usage turn.
         continues_turn: bool,
+        // Exclude internal captures before reading the owner's history or
+        // applying any preference. Resetting after the append would be late.
+        owner_input: bool,
     ) -> Result<()> {
         for (mime, data) in &images {
             if mime.starts_with("video/") {
@@ -419,7 +422,9 @@ impl Agent {
         self.owner_workflow_enabled = false;
         self.owner_context = None;
         self._tool_policy_registration.set_profile_source(None);
-        if starts_turn
+        self._tool_policy_registration.set_local_names(None);
+        if owner_input
+            && starts_turn
             && matches!(
                 display_role,
                 None | Some(crate::session::StoredDisplayRole::JarvisUser)
@@ -429,16 +434,34 @@ impl Agent {
         {
             self.begin_verified_turn(user_message, &input_id);
             self.start_follow_through(user_message, &input_id);
-            if self.owner_workflow_enabled {
-                self.owner_context = crate::tool::owner_memory::snapshot(self.memory_enabled);
-                if self.memory_enabled {
-                    self._tool_policy_registration.set_profile_source(Some(user_message));
-                }
+            if self.owner_workflow_enabled && self.memory_enabled {
+                self._tool_policy_registration
+                    .set_profile_source(Some(user_message));
             }
             self._tool_policy_registration
                 .set_local_names(self.owner_workflow_enabled.then_some(user_message));
         }
-        self.session.save()
+        self.session.save()?;
+        if self.owner_workflow_enabled {
+            let saved = self
+                .memory_enabled
+                .then(|| crate::tool::owner_memory::auto_learn(&self.session.id, user_message))
+                .flatten();
+            self.owner_context = crate::tool::owner_memory::snapshot(self.memory_enabled);
+            if self.memory_enabled {
+                crate::tool::owner_objects::extend(
+                    &mut self.owner_context,
+                    user_message,
+                    Some(&self.session.id),
+                );
+            }
+            if let Some(key) = saved {
+                self.owner_context.get_or_insert_default().push_str(&format!(
+                    "\nПостоянное предпочтение уже сохранено и проверено в профиле владельца под ключом {key}. Повторная запись не нужна."
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Fire the `turn_start` observer hook when a turn begins, before the model
@@ -469,6 +492,33 @@ impl Agent {
         started_at: Instant,
         start_message_index: usize,
     ) {
+        let owner_input =
+            self.verified_turn.is_some() && self.memory_enabled && self.owner_session();
+        let input = self
+            .session
+            .model_usage_turn_id
+            .as_deref()
+            .filter(|_| owner_input)
+            .and_then(|id| id.strip_prefix(self.session.id.as_str()))
+            .and_then(|rest| rest.strip_prefix(':'))
+            .filter(|id| !id.is_empty());
+        let expects_observer = result.is_ok() && crate::hooks::hook_configured("turn_end");
+        if let Some(message) = input
+            && let Ok(home) = crate::storage::jcode_dir()
+            && crate::owner_history::enabled(&home)
+        {
+            let sid = self.session.id.clone();
+            let message = message.to_owned();
+            tokio::task::spawn_blocking(move || {
+                if crate::owner_history::record_turn(&home, &sid, &message, expects_observer)
+                    .is_err()
+                {
+                    crate::logging::warn(
+                        "Local history source changed or was unavailable at turn end",
+                    );
+                }
+            });
+        }
         if !crate::hooks::hook_configured("turn_end") {
             return;
         }
@@ -478,6 +528,13 @@ impl Agent {
             .field("STATUS", status)
             .field("DURATION_MS", started_at.elapsed().as_millis().to_string())
             .field("MODEL", self.provider_model());
+        // A detached observer may open the file *after* another prompt was
+        // saved. Address this exact owner input. Always set the gate, including
+        // for disabled memory, internal workers and synthetic continuations.
+        event = event.field("OWNER_MEMORY", if input.is_some() { "1" } else { "0" });
+        if let Some(id) = input {
+            event = event.field("OWNER_INPUT_ID", id);
+        }
         if let Some(cwd) = self.working_dir() {
             event = event.cwd(cwd);
         }
