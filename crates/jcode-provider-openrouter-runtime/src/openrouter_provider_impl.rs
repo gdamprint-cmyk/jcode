@@ -555,6 +555,7 @@ impl Provider for OpenRouterProvider {
         if !self.supports_deepseek_reasoning_effort()
             && !self.supports_openai_reasoning_effort()
             && !Self::profile_supports_minimax_reasoning_effort(self.profile_id.as_deref())
+            && !Self::profile_speaks_openai_effort_vocabulary(self.profile_id.as_deref())
             && requested == "max"
         {
             accepted = true;
@@ -598,7 +599,9 @@ impl Provider for OpenRouterProvider {
             // vocabulary (measured 2026-12-01: 200 for none..max), so the dial
             // must offer every rung the DeepSeek ladder leaves out. Models
             // whose reasoning is mandatory keep `none` off the ladder.
-            if self.reasoning_effort_support == Some(false) {
+            if self.reasoning_effort_support == Some(false)
+                || self.model_reasoning_support() == Some(false)
+            {
                 vec!["swarm"]
             } else {
                 let mut ladder = jcode_provider_core::OPENAI_SELECTABLE_EFFORTS.to_vec();

@@ -258,7 +258,7 @@ fn owned_server_argv_requests_the_temporary_lifecycle() {
         .unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn spawn_lock_serializes_shared_server_bootstrap() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -281,6 +281,9 @@ fn spawn_lock_serializes_shared_server_bootstrap() {
         .expect("third lock should succeed after release");
     drop(third);
 
+    #[cfg(windows)]
+    assert_eq!(lock_path.metadata().unwrap().len(), 0);
+    #[cfg(unix)]
     assert!(
         !lock_path.exists(),
         "lock file should be cleaned up when the guard drops"
@@ -467,7 +470,7 @@ async fn server_is_running_at_treats_live_listener_as_running_without_pong() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn spawn_lock_creates_missing_runtime_directory() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -481,7 +484,10 @@ fn spawn_lock_creates_missing_runtime_directory() {
     assert!(try_acquire_spawn_lock(&path).unwrap().is_none());
 
     drop(guard);
+    #[cfg(unix)]
     assert!(!path.exists());
+    #[cfg(windows)]
+    assert!(try_acquire_spawn_lock(&path).unwrap().is_some());
     assert!(path.parent().unwrap().is_dir());
 }
 

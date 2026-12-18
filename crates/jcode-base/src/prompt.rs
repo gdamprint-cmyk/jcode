@@ -57,28 +57,35 @@ pub const MERMAID_PROMPT: &str = "# Mermaid\n\nRender fenced `mermaid` blocks in
 /// is a role instruction that belongs here rather than in every recall block;
 /// and the "correct the record" clause names a tool this client does not
 /// expose.
-pub const MEMORY_PROMPT: &str = "# Memory\n\n\
-     A fact stating an exact rule or literal values is to be applied AS GIVEN, \
-     verified against the current state first. When a fact informs part of your \
-     answer, attribute it visibly:\n\
+pub const MEMORY_PROMPT: &str = "# Recalled information\n\n\
+     Use a recalled rule or value AS GIVEN only after verifying it against current state. \
+     Cite live observations as live evidence. Do not label user input, general knowledge, \
+     tools or inference as recalled. Only if a specific fact from a supplied Memory block \
+     (Relevant facts or Synthesized context) actually informs your answer, attribute it:\n\
      > \u{1F9E0} **From memory** \u{2014} <the specific facts you drew on>";
 
 /// Harness capabilities that conditionally contribute prompt modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptCapabilities {
     pub mermaid: bool,
+    pub memory: bool,
 }
 
 impl Default for PromptCapabilities {
     fn default() -> Self {
-        Self { mermaid: true }
+        Self {
+            mermaid: true,
+            memory: true,
+        }
     }
 }
 
 impl PromptCapabilities {
-    fn current() -> Self {
+    pub fn current() -> Self {
+        let features = &crate::config::config().features;
         Self {
-            mermaid: crate::config::config().features.mermaid,
+            mermaid: features.mermaid,
+            memory: features.memory,
         }
     }
 }
@@ -94,7 +101,9 @@ fn base_system_prompt_parts(
     // How to use recalled memory belongs to the agent, not to each recall
     // payload. MEASURED 2026-11-10: the memory block used to carry this
     // instruction and it was re-sent with every injection.
-    parts.push(MEMORY_PROMPT.to_string());
+    if capabilities.memory {
+        parts.push(MEMORY_PROMPT.to_string());
+    }
     parts
 }
 
@@ -561,7 +570,9 @@ pub fn build_system_prompt_split_with_agents_md(
     )
 }
 
-fn build_system_prompt_split_with_capabilities_and_agents_md(
+/// Use the session's actual capabilities, including per-session memory opt-out.
+/// A recall arriving mid-turn must not rewrite the cached system prefix.
+pub fn build_system_prompt_split_with_capabilities_and_agents_md(
     skill_prompt: Option<&str>,
     available_skills: &[SkillInfo],
     is_selfdev: bool,

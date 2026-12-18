@@ -35,6 +35,9 @@ impl Server {
                     }
                     Err(error) => panic!("accept: {error}"),
                 };
+                // Winsock can inherit non-blocking mode from the listener.
+                // The test reads a complete HTTP body with a bounded timeout.
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
@@ -102,7 +105,7 @@ fn run_azure(base: String) -> Vec<Result<StreamEvent>> {
         tokio::time::timeout(
             Duration::from_secs(10),
             run_stream_with_retries(
-                reqwest::Client::new(),
+                reqwest::Client::builder().no_proxy().build().unwrap(),
                 base,
                 ProviderAuth::None {
                     label: "test".into(),

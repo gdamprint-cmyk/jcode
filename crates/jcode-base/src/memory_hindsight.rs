@@ -48,8 +48,8 @@ use std::time::Duration;
 /// imported (37,918 facts) and Hindsight consolidating in the background
 /// (pending_consolidation 1,947), a live recall took 25.1 s in the calm case
 /// and exceeded 45 s under load, failing with "error sending request for url".
-/// The recall runs on a dedicated thread inside the background memory agent,
-/// so a longer timeout delays a memory update, never the model's turn.
+/// Automatic recall awaits cancellable HTTP. A long request can delay a
+/// memory update without keeping a completed one-shot process alive.
 /// 120 s leaves room for a 4x slow-down and still bounds a hung server.
 // reference: https://hindsight.vectorize.io/0.10/developer/api/recall
 //   (RecallRequest.min_scores, budget levels, tags_match) and
@@ -387,15 +387,44 @@ fn recall_tag_groups() -> serde_json::Value {
     }])
 }
 
-/// Recall facts for `query` from the configured bank.
-///
-/// Fails soft by returning an empty result on any transport or parse error:
-/// a memory system that can break a turn is worse than no memory system.
+/// Synchronous API for existing callers. The memory agent uses `recall_async`
+/// directly so its pending request can be cancelled during runtime shutdown.
+/// Transport and parse errors are returned to the caller.
 // reference: https://hindsight.vectorize.io/0.10/developer/api/recall
 //   (RecallRequest fields: query, budget, max_tokens, prefer_observations) and
 //   https://hindsight.vectorize.io/0.10/developer/api/mental-models
 //   (GET .../mental-models?detail=content&limit=N).
 pub fn recall(config: &HindsightConfig, query: &str) -> Result<HindsightRecall> {
+    // A synchronous caller may itself be on a Tokio worker. Create the
+    // short-lived runtime on a separate thread, never inside another runtime.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(recall_async(config, query))
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("Hindsight recall worker thread panicked"))?
+    })
+}
+
+// Use the original success contract, including non-followed redirects.
+// Do not copy a memory response body into the failure log.
+async fn recall_text(request: reqwest::RequestBuilder, operation: &str) -> Result<String> {
+    let response = request.send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        anyhow::bail!("Hindsight {operation} failed ({status})");
+    }
+    Ok(response.text().await?)
+}
+
+// reference: https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#shutdown
+// Dropping the CLI runtime waits for synchronous work, including spawn_blocking.
+// Keep both reads in the memory task so shutdown can drop the in-flight request.
+pub(crate) async fn recall_async(config: &HindsightConfig, query: &str) -> Result<HindsightRecall> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(HindsightRecall {
@@ -434,7 +463,8 @@ pub fn recall(config: &HindsightConfig, query: &str) -> Result<HindsightRecall> 
         "tag_groups": recall_tag_groups(),
     });
 
-    let text = post_json(&url, &body)?;
+    let client = reqwest::Client::builder().timeout(RECALL_TIMEOUT).build()?;
+    let text = recall_text(client.post(&url).json(&body), "recall").await?;
 
     let parsed: RecallResponse = serde_json::from_str(&text)
         .with_context(|| format!("parse Hindsight recall response from {url}"))?;
@@ -475,7 +505,7 @@ pub fn recall(config: &HindsightConfig, query: &str) -> Result<HindsightRecall> 
         }
     }
 
-    let models = match fetch_models(config, &query) {
+    let models = match fetch_models(&client, config, &query).await {
         Ok(models) => models,
         // A model fetch failure must not lose the facts: the facts are the
         // primary payload, the models are an enrichment.
@@ -561,12 +591,16 @@ fn fact_date(
 /// carries no topic signal and must not decide the ranking.
 ///
 /// Stale models are NOT dropped (see [`MentalModelItem::is_stale`]).
-fn fetch_models(config: &HindsightConfig, query: &str) -> Result<Vec<HindsightModel>> {
+async fn fetch_models(
+    client: &reqwest::Client,
+    config: &HindsightConfig,
+    query: &str,
+) -> Result<Vec<HindsightModel>> {
     let url = format!(
         "{}/v1/default/banks/{}/mental-models?detail=content&limit=100",
         config.base_url, config.bank
     );
-    let text = get_json(&url)?;
+    let text = recall_text(client.get(&url), "mental models").await?;
     let parsed: MentalModelsResponse = serde_json::from_str(&text)
         .with_context(|| format!("parse Hindsight mental models response from {url}"))?;
 
@@ -1431,6 +1465,145 @@ fn string_list(value: &serde_json::Value, key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // reference: crates/jcode-base/src/auth/oauth_tests/openai_refresh_deadline.rs
+    // Exercise both halves against a local endpoint. Never depend on a real bank.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 2048];
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0 && bytes.len() < 32 * 1024, "incomplete HTTP request");
+            bytes.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&bytes[..pos]).to_ascii_lowercase();
+                let len = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map(|s| s.trim().parse::<usize>().unwrap())
+                    .unwrap_or(0);
+                if bytes.len() >= pos + 4 + len {
+                    return String::from_utf8(bytes).unwrap();
+                }
+            }
+        }
+    }
+
+    async fn reply(socket: &mut tokio::net::TcpStream, status: &str, body: &str) {
+        use tokio::io::AsyncWriteExt;
+        let response = format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_recall_preserves_scope_and_facts_if_models_fail() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = HindsightConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            bank: "fixture".into(),
+            ..Default::default()
+        };
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            assert!(request.starts_with("POST /v1/default/banks/fixture/memories/recall "));
+            let body: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["query"], "sample");
+            assert_eq!(body["budget"], "low");
+            assert_eq!(body["tag_groups"], recall_tag_groups());
+            reply(
+                &mut socket,
+                "200 OK",
+                r#"{"results":[{"id":"local","text":" The  answer "}]}"#,
+            )
+            .await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(read_request(&mut socket).await.starts_with(
+                "GET /v1/default/banks/fixture/mental-models?detail=content&limit=100 "
+            ));
+            reply(&mut socket, "503 Unavailable", "{}").await;
+        };
+        let (found, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(recall_async(&config, " sample "), server)
+        })
+        .await
+        .expect("loopback recall deadline");
+        let found = found.expect("facts survive unavailable mental models");
+        assert_eq!(found.facts.len(), 1);
+        assert_eq!(found.facts[0].text, "The answer");
+        assert!(found.models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recall_rejects_bad_http_and_invalid_json_without_echoing_bodies() {
+        for (status, data) in [
+            ("503 Unavailable", "private response"),
+            ("302 Found", r#"{"results":[]}"#),
+            ("200 OK", "private response"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = HindsightConfig {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                ..Default::default()
+            };
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request(&mut socket).await;
+                reply(&mut socket, status, data).await;
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(recall_async(&config, "query"), server)
+            })
+            .await
+            .unwrap();
+            let err = result.expect_err("bad response was accepted");
+            assert!(!format!("{err:#}").contains("private response"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unanswered_recall_does_not_hold_the_runtime_open() {
+        // Withhold the HTTP response until *after* the test runtime shuts
+        // down. Closing the socket on failure also releases a regressed
+        // blocking call, so the test cannot hang for the full HTTP timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = HindsightConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let (quit, quit_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stopped, done) = tokio::sync::oneshot::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.spawn(async move { recall_async(&config, "shutdown test").await });
+            let _ = rt.block_on(quit_rx);
+            drop(rt);
+            let _ = stopped.send(());
+        });
+        let socket = tokio::time::timeout(Duration::from_secs(8), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(read_request(&mut socket).await.starts_with("POST "));
+            socket
+        })
+        .await
+        .expect("recall did not start");
+        quit.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), done).await;
+        drop(socket);
+        worker.join().unwrap();
+        result
+            .expect("shutdown waited for an outstanding HTTP response")
+            .unwrap();
+    }
 
     #[test]
     fn recall_scope_admits_the_workspace_and_the_global_untagged_scope() {

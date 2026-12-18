@@ -48,11 +48,29 @@ impl Provider for SystemPromptCaptureProvider {
 #[tokio::test]
 async fn turn_system_reminder_does_not_change_the_system_prompt() {
     let _guard = crate::storage::lock_test_env();
+    check_reminder_prefix(false).await;
+}
+
+#[tokio::test]
+async fn owner_guidance_survives_reminders_without_rewriting_cached_messages() {
+    let _guard = crate::storage::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = jcode_env::EnvVarGuard::set("JCODE_HOME", dir.path());
+    let health = dir.path().join("tools/jc-health");
+    std::fs::create_dir_all(&health).unwrap();
+    std::fs::write(health.join("finish.enabled"), "fixture").unwrap();
+    check_reminder_prefix(true).await;
+}
+
+async fn check_reminder_prefix(owner: bool) {
     let capture = SystemPromptCaptureProvider::default();
     let requests = capture.requests.clone();
     let provider: Arc<dyn Provider> = Arc::new(capture);
     let registry = Registry::new(provider.clone()).await;
     let mut agent = Agent::new(provider, registry);
+    if owner {
+        agent.session.is_debug = false;
+    }
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     agent
@@ -96,6 +114,14 @@ async fn turn_system_reminder_does_not_change_the_system_prompt() {
         "the system prompt must be identical across reminder and plain turns"
     );
     assert!(!requests[1].0.contains("direct swarm message"));
+    if owner {
+        assert_eq!(requests[0].0.matches("[owner workflow]").count(), 1);
+        assert!(requests.iter().all(|(_, history)| {
+            history
+                .iter()
+                .all(|m| !message_text(m).contains("[owner workflow]"))
+        }));
+    }
 
     let reminder_turn = &requests[1].1;
     let last = reminder_turn.last().map(message_text).unwrap_or_default();
@@ -107,6 +133,18 @@ async fn turn_system_reminder_does_not_change_the_system_prompt() {
     assert!(follow_up.len() > reminder_turn.len());
     for (before, after) in reminder_turn.iter().zip(follow_up.iter()) {
         assert_eq!(message_text(before), message_text(after));
+    }
+}
+
+#[tokio::test]
+async fn session_memory_switch_controls_attribution_even_with_a_frozen_prompt() {
+    let _guard = crate::storage::lock_test_env();
+    let provider: Arc<dyn Provider> = Arc::new(SystemPromptCaptureProvider::default());
+    let mut agent = Agent::new(provider, Registry::empty());
+    for enabled in [true, false, true] {
+        agent.set_memory_enabled(enabled);
+        let prompt = agent.build_system_prompt_split(None);
+        assert_eq!(prompt.static_part.contains("**From memory**"), enabled);
     }
 }
 

@@ -1017,10 +1017,9 @@ impl AmbientRunnerHandle {
 
         let active_sessions = *self.inner.active_user_sessions.read().await;
 
-        // Harbor's deterministic landing pass runs before the prompt is built so its
-        // result is visible to the agent this cycle. Safe: it never builds, never
-        // reloads, and its own acceptance checker gates it.
-        let harbor = ambient::harbor_run_pass();
+        // The observer may need minutes to reconcile history. Neither a
+        // long subprocess nor delivery may block the server's event loop.
+        let harbor = ambient::harbor_run_pass().await;
 
         let mut system_prompt = ambient::build_ambient_system_prompt(
             &state,

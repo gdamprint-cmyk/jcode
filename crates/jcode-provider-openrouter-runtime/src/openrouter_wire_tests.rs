@@ -96,6 +96,10 @@ fn captured_request_for_host(host: &str, conversation_id: &str) -> String {
     rt.block_on(async {
         let (addr, rx) = spawn_header_capturing_server();
         let client = reqwest::Client::builder()
+            // This test must contact only the loopback fixture. The ambient
+            // HTTP proxy otherwise wins over the DNS override.
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
             .resolve(host, addr)
             .build()
             .expect("client");
@@ -263,6 +267,21 @@ fn configured_swarm_root_effort_covers_all_wire_formats() {
 /// to the real request path so a future clamp cannot come back unnoticed.
 #[test]
 fn nous_and_opencode_profiles_forward_the_selected_rung_end_to_end() {
+    // The OAuth profile checks its local state before reaching the mock
+    // transport. Exercise that branch with a disposable fixture, independent
+    // of any interactive login and without refreshing a real profile.
+    let _lock = ENV_LOCK.lock();
+    let home = TempDir::new().unwrap();
+    let _dirs = isolate_profile_dirs(&home);
+    let _root = EnvVarGuard::set("JCODE_HOME", home.path());
+    let path = jcode_base::auth::nous::credentials_path().unwrap();
+    assert_eq!(path.parent(), Some(home.path()));
+    let fixture = serde_json::json!({
+        "access_token": "fixture-only",
+        "refresh_token": "fixture-only",
+        "expires_at_ms": 4102444800000_i64
+    });
+    std::fs::write(path, fixture.to_string()).unwrap();
     for profile in ["nous-free", "nous-paid", "nous-oauth", "opencode-go"] {
         for selected in ["minimal", "xhigh", "max"] {
             let (api_base, captured) = spawn_single_response_chat_server();

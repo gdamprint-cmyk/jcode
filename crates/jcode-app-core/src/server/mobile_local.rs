@@ -29,6 +29,7 @@ mod context;
 const IDLE_START_WAIT: Duration = Duration::from_secs(4);
 const IDLE_START_RETRY: Duration = Duration::from_millis(100);
 
+#[derive(Clone)]
 pub(super) struct DaemonSessions {
     pub sessions: SessionAgents,
     pub soft_interrupt_queues: SessionInterruptQueues,

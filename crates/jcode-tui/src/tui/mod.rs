@@ -120,11 +120,11 @@ pub(crate) fn scheduled_notification_text(
     }
     let next = info.next_reminder_wake.as_deref()?;
     let suffix = if info.reminder_count > 1 {
-        format!(" В· {} queued", info.reminder_count)
+        format!(" · {} queued", info.reminder_count)
     } else {
         String::new()
     };
-    Some(format!("вЏ° next scheduled task {}{}", next, suffix))
+    Some(format!("⏰ next scheduled task {}{}", next, suffix))
 }
 
 pub(crate) use self::core::DisplayMessageRoleExt;
@@ -147,7 +147,7 @@ fn keyboard_enhancement_flags() -> crossterm::event::KeyboardEnhancementFlags {
 /// only in the Unix implementation (`event/sys/unix/parse.rs`), while the
 /// Windows backend reads Win32 console key records. A terminal that reports
 /// keys in that encoding therefore delivers the sequences to the application
-/// as literal text вЂ” the tail of a released key arrives as `[101;1:3u`.
+/// as literal text — the tail of a released key arrives as `[101;1:3u`.
 ///
 /// Windows Terminal translates those sequences for native console
 /// applications, so the protocol appears to work there. A multiplexer such as
@@ -669,7 +669,7 @@ mod terminal_mode_tests {
         reset_keyboard_enhancement_ownership_for_test();
 
         // Greptile #4228894613: after an exec handoff the entry is already on
-        // the stack, so adopting must only record ownership вЂ” no push bytes вЂ”
+        // the stack, so adopting must only record ownership — no push bytes —
         // and the pop must then balance the inherited entry.
         super::adopt_keyboard_enhancement_ownership();
         assert!(kitty_keyboard_push_active().load(std::sync::atomic::Ordering::Acquire));
@@ -1238,7 +1238,7 @@ pub trait TuiState {
     fn session_display_name(&self) -> Option<String>;
     /// Server display name (modifier like "running" or "blazing") - only set in remote mode
     fn server_display_name(&self) -> Option<String>;
-    /// Server icon (e.g., "рџ”Ґ", "рџЊ«пёЏ") - only set in remote mode
+    /// Server icon (e.g., "🔥", "🌫️") - only set in remote mode
     fn server_display_icon(&self) -> Option<String>;
     /// Server binary version (e.g., "v0.25.19-dev (abc1234)") - remote mode only
     fn server_display_version(&self) -> Option<String> {
@@ -1277,8 +1277,8 @@ pub trait TuiState {
     fn learn_hint(&self) -> Option<String> {
         None
     }
-    /// Inline hotkey feedback: "you just pressed X в†’ does Y" for rarely-used
-    /// known chords, or "X isn't bound В· nearest ..." for unknown chords.
+    /// Inline hotkey feedback: "you just pressed X → does Y" for rarely-used
+    /// known chords, or "X isn't bound · nearest ..." for unknown chords.
     fn hotkey_feedback(&self) -> Option<String> {
         None
     }
@@ -1633,12 +1633,12 @@ pub fn debug_copy_selection_text_for_bench(range: CopySelectionRange) -> Option<
 pub(crate) fn connection_type_icon(connection_type: Option<&str>) -> Option<&'static str> {
     let normalized = connection_type?.trim().to_ascii_lowercase();
     if normalized.contains("websocket") || normalized == "ws" || normalized == "wss" {
-        // рџ”Њ is a single emoji-default codepoint. The previous рџ•ёпёЏ (U+1F578 +
+        // 🔌 is a single emoji-default codepoint. The previous 🕸️ (U+1F578 +
         // VS16) is text-default and rendered as a monochrome outline/tofu in
         // macOS window titles (Ghostty/Terminal ignore the VS16 selector there).
-        Some("рџ”Њ")
+        Some("🔌")
     } else if normalized.contains("http") {
-        Some("рџЊђ")
+        Some("🌐")
     } else {
         None
     }
@@ -1690,7 +1690,7 @@ pub(crate) fn format_compact_age(secs: u64) -> String {
 }
 
 impl CacheTtlInfo {
-    /// How long before expiry the `вЏі cache ...` countdown should appear.
+    /// How long before expiry the `⏳ cache ...` countdown should appear.
     ///
     /// A fixed 60s window is fine for a 5-minute TTL but far too easy to miss
     /// on a 1-hour (or 24-hour) TTL where stepping away is exactly the failure
@@ -1765,7 +1765,7 @@ pub struct VoiceComposerPreview {
     /// Recent RMS levels, oldest first.
     pub levels: Vec<f32>,
     pub live: String,
-    /// Trailing key hint, e.g. `Ctrl+Space send В· Esc cancel`.
+    /// Trailing key hint, e.g. `Ctrl+Space send · Esc cancel`.
     pub hint: String,
 }
 
@@ -2003,8 +2003,8 @@ impl PickerKind {
                 secondary_label: "PROVIDER",
                 secondary_preview_label: "PROVIDER",
                 tertiary_label: "METHOD",
-                preview_submit_hint: "  в†µ open",
-                active_submit_hint: "  в†‘в†“ в†ђв†’ в†µ Esc",
+                preview_submit_hint: "  ↵ open",
+                active_submit_hint: "  ↑↓ ←→ ↵ Esc",
                 shows_default_shortcut_hint: true,
                 preview_activation_column: 2,
             },
@@ -2014,8 +2014,8 @@ impl PickerKind {
                 secondary_label: "STATE",
                 secondary_preview_label: "STATE",
                 tertiary_label: "",
-                preview_submit_hint: "  в†µ select",
-                active_submit_hint: "  в†‘в†“/jk в†µ Esc",
+                preview_submit_hint: "  ↵ select",
+                active_submit_hint: "  ↑↓/jk ↵ Esc",
                 shows_default_shortcut_hint: false,
                 preview_activation_column: 0,
             },
@@ -2025,8 +2025,8 @@ impl PickerKind {
                 secondary_label: "PROVIDER",
                 secondary_preview_label: "PROVIDER",
                 tertiary_label: "ACTION",
-                preview_submit_hint: "  в†µ open",
-                active_submit_hint: "  в†‘в†“ в†ђв†’ в†µ Esc",
+                preview_submit_hint: "  ↵ open",
+                active_submit_hint: "  ↑↓ ←→ ↵ Esc",
                 shows_default_shortcut_hint: true,
                 preview_activation_column: 2,
             },
@@ -2036,8 +2036,8 @@ impl PickerKind {
                 secondary_label: "STATUS",
                 secondary_preview_label: "ITEM",
                 tertiary_label: "WINDOW",
-                preview_submit_hint: "  в†µ inspect",
-                active_submit_hint: "  в†‘в†“ в†ђв†’ в†µ Esc",
+                preview_submit_hint: "  ↵ inspect",
+                active_submit_hint: "  ↑↓ ←→ ↵ Esc",
                 shows_default_shortcut_hint: false,
                 preview_activation_column: 2,
             },
@@ -2145,8 +2145,8 @@ impl InlineInteractiveState {
                 secondary_label: "MODEL",
                 secondary_preview_label: "MODEL",
                 tertiary_label: "CONFIG",
-                preview_submit_hint: "  в†µ open",
-                active_submit_hint: "  в†‘в†“ в†ђв†’ в†µ Esc",
+                preview_submit_hint: "  ↵ open",
+                active_submit_hint: "  ↑↓ ←→ ↵ Esc",
                 shows_default_shortcut_hint: false,
                 preview_activation_column: 2,
             }
@@ -2367,7 +2367,7 @@ pub(crate) fn serverless_runtime_label() -> Option<String> {
             return Some(if trimmed.to_ascii_lowercase().contains("serverless") {
                 trimmed.to_string()
             } else {
-                format!("serverless В· {trimmed}")
+                format!("serverless · {trimmed}")
             });
         }
     }
@@ -2386,7 +2386,7 @@ pub(crate) fn serverless_runtime_label() -> Option<String> {
         if let Some(rest) = lower.split("jcode-runtime-").nth(1) {
             let name = rest.trim_end_matches(".sock").trim();
             if !name.is_empty() {
-                return Some(format!("serverless В· runtime-{name}"));
+                return Some(format!("serverless · runtime-{name}"));
             }
             return Some("serverless".to_string());
         }

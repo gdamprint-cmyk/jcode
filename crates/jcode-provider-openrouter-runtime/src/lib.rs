@@ -859,7 +859,17 @@ impl OpenRouterProvider {
             {
                 return false;
             }
-            request["reasoning_effort"] = serde_json::json!(effort);
+            // HY4's direct mode is named no_think, not the OpenAI spelling.
+            // Reference: https://github.com/Tencent-Hunyuan/Hy4-flash/blob/main/README.md
+            let wire = if effort == "none"
+                && self.profile_id.as_deref() == Some("opencode-go")
+                && self.model_snapshot() == "hy4-flash"
+            {
+                "no_think"
+            } else {
+                effort
+            };
+            request["reasoning_effort"] = serde_json::json!(wire);
         } else if self.supports_deepseek_reasoning_effort() {
             let effort = match effort {
                 "minimal" => "low",
@@ -1103,6 +1113,11 @@ impl OpenRouterProvider {
     pub(crate) fn supports_any_reasoning_effort(&self) -> bool {
         self.supports_deepseek_reasoning_effort()
             || self.supports_openai_reasoning_effort()
+            // These gateways have their own effort ladder and wire branch.
+            // Keep the setter/getter consistent even for non-DeepSeek models
+            // such as hy4-flash. An opt-out still offers only the local swarm
+            // mode via available_efforts. Do not select any new default.
+            || Self::profile_speaks_openai_effort_vocabulary(self.profile_id.as_deref())
             || (!self.minimax_reasoning_disabled_by_profile()
                 && Self::profile_supports_minimax_reasoning_effort(self.profile_id.as_deref()))
             || Self::profile_supports_unified_reasoning(
@@ -1152,27 +1167,47 @@ impl OpenRouterProvider {
         reasoning_effort_support: Option<bool>,
         profile_id: Option<&str>,
     ) -> Option<String> {
+        Self::initial_effort_from(
+            reasoning_effort_support,
+            profile_id,
+            jcode_base::config::config()
+                .provider
+                .openai_reasoning_effort
+                .as_deref(),
+        )
+    }
+
+    fn initial_effort_from(
+        reasoning_effort_support: Option<bool>,
+        profile_id: Option<&str>,
+        configured: Option<&str>,
+    ) -> Option<String> {
+        if reasoning_effort_support == Some(false) {
+            return None;
+        }
+        // Use the profile's actual vocabulary at construction too. Leave
+        // an unset gateway effort unset and preserve the operator's knob.
+        if Self::profile_speaks_openai_effort_vocabulary(profile_id) {
+            return configured.and_then(Self::normalize_openai_reasoning_effort);
+        }
+        if Self::profile_supports_openai_reasoning_effort(profile_id) {
+            // Same fallback as configured_effort_for_model on a model switch.
+            return Self::normalize_openai_reasoning_effort(configured.unwrap_or("low"));
+        }
         let supported = reasoning_effort_support.unwrap_or(
             Self::profile_supports_reasoning_effort(profile_id)
-                || Self::profile_supports_openai_reasoning_effort(profile_id)
                 || Self::profile_supports_minimax_reasoning_effort(profile_id),
         );
         if !supported {
             return None;
         }
-        jcode_base::config::config()
-            .provider
-            .openai_reasoning_effort
-            .as_deref()
-            .and_then(|effort| {
-                if Self::profile_supports_openai_reasoning_effort(profile_id) {
-                    Self::normalize_openai_reasoning_effort(effort)
-                } else if Self::profile_supports_minimax_reasoning_effort(profile_id) {
-                    Self::normalize_minimax_reasoning_effort(effort)
-                } else {
-                    Self::normalize_reasoning_effort(effort)
-                }
-            })
+        configured.and_then(|effort| {
+            if Self::profile_supports_minimax_reasoning_effort(profile_id) {
+                Self::normalize_minimax_reasoning_effort(effort)
+            } else {
+                Self::normalize_reasoning_effort(effort)
+            }
+        })
     }
 
     fn profile_rejects_image_input(profile_id: Option<&str>) -> bool {

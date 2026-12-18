@@ -254,6 +254,9 @@ impl Agent {
                 crate::logging::warn(&format!(
                     "[skill_review] could not switch the review to {model}: {error}"
                 ));
+                worker.mark_closed();
+                crate::session_env::remove_session_env(&child_env_id);
+                return;
             }
             match worker.run_once_capture(&prompt).await {
                 Ok(output) => {
@@ -348,6 +351,7 @@ pub fn review_due(
             enabled,
             interval_turns,
             model: None,
+            verified_python: None,
         },
         turns_since_last,
         tool_calls,
@@ -385,6 +389,15 @@ impl Agent {
             return;
         }
         let config = crate::config::config().skill_review.clone();
+        if let Some(python) = config.verified_python.as_deref() {
+            self.finish_verified_turn(start_message_index, python, &config);
+            return;
+        }
+        // A live config change mid-turn must not convert a verified review
+        // into a legacy fork with permission to edit skills.
+        if self.verified_turn.take().is_some() {
+            return;
+        }
         let enabled = self.skill_review_enabled.unwrap_or(config.enabled);
         self.skill_review_turns_since_last = self.skill_review_turns_since_last.saturating_add(1);
         if !enabled {
@@ -507,6 +520,7 @@ mod tests {
             enabled: true,
             interval_turns: 15,
             model: None,
+            verified_python: None,
         };
         assert!(!should_review(&config, 14, 10));
         assert!(should_review(&config, 15, 10));
@@ -524,6 +538,7 @@ mod tests {
             enabled: true,
             interval_turns: 3,
             model: None,
+            verified_python: None,
         };
         // Turn 1 and 2: not yet due. Turn 3: due.
         assert!(!should_review(&config, 1, 1));
@@ -537,6 +552,7 @@ mod tests {
             enabled: true,
             interval_turns: 1,
             model: None,
+            verified_python: None,
         };
         assert!(!should_review(&config, 5, 0));
         assert!(should_review(&config, 5, 1));

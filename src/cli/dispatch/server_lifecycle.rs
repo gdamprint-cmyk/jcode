@@ -117,14 +117,17 @@ pub(super) async fn server_is_running_at(path: &std::path::Path) -> bool {
     server::has_live_listener(path).await || server::is_server_ready(path).await
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn spawn_lock_path(socket_path: &std::path::Path) -> std::path::PathBuf {
-    std::path::PathBuf::from(format!("{}.spawning", socket_path.display()))
+    let mut name = socket_path.as_os_str().to_owned();
+    name.push(".spawning");
+    name.into()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) struct SpawnLockGuard {
     _file: std::fs::File,
+    #[cfg(unix)]
     path: std::path::PathBuf,
 }
 
@@ -142,11 +145,8 @@ impl Drop for SpawnLockGuard {
     }
 }
 
-#[cfg(unix)]
-pub(super) fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuard>> {
-    use std::fs::OpenOptions;
-    use std::os::fd::AsRawFd;
-
+#[cfg(any(unix, windows))]
+fn prepare_spawn_lock(path: &std::path::Path) -> Result<()> {
     // The client acquires this lock before the daemon creates its socket directory.
     if let Some(parent) = path
         .parent()
@@ -159,6 +159,42 @@ pub(super) fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<Sp
             )
         })?;
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuard>> {
+    use std::fs::{OpenOptions, TryLockError};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // Several restored terminals and the logon task may all start at once.
+    // The existence of this file says nothing about ownership. Windows drops
+    // the kernel lock on process exit, even after a crash. Do not unlink the
+    // file while a waiter may hold a handle to it (share read + write only).
+    prepare_spawn_lock(path)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .share_mode(1 | 2)
+        .open(path)
+        .with_context(|| format!("Failed to open spawn lock {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(SpawnLockGuard { _file: file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("Failed to lock {}", path.display()))
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuard>> {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+
+    prepare_spawn_lock(path)?;
     let file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -178,13 +214,14 @@ pub(super) fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<Sp
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) async fn acquire_spawn_lock_or_wait(
     socket_path: &std::path::Path,
 ) -> Result<Option<SpawnLockGuard>> {
     let lock_path = spawn_lock_path(socket_path);
     let wait_start = std::time::Instant::now();
-    let wait_timeout = std::time::Duration::from_secs(10);
+    // The Windows client holding the lock allows 120s for a cold start.
+    let wait_timeout = std::time::Duration::from_secs(if cfg!(windows) { 125 } else { 10 });
     let mut announced_wait = false;
 
     loop {
@@ -429,6 +466,51 @@ pub(super) fn serve_subcommand_args(lifetime: ServerLifetime) -> Vec<String> {
     args
 }
 
+/// Windows passes *all* inheritable handles to a child, including the
+/// original console or capture pipes when Command redirects the child's
+/// standard streams. In that case the terminal waits for the server's exit
+/// before seeing EOF from an already finished `jcode server start`.
+#[cfg(windows)]
+fn spawn_without_launcher_stdio(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    let mut restore = Vec::with_capacity(3);
+    for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: borrow only our own current standard handles. We never
+        // close these handles and only modify their inheritance bit across
+        // the synchronous spawn. Some console hosts provide no valid handle.
+        unsafe {
+            let handle = GetStdHandle(stream);
+            let mut flags = 0;
+            if !handle.is_null()
+                && handle != INVALID_HANDLE_VALUE
+                && GetHandleInformation(handle, &mut flags) != 0
+                && flags & HANDLE_FLAG_INHERIT != 0
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0
+            {
+                restore.push((stream, handle));
+            }
+        }
+    }
+    let result = cmd.spawn();
+    for (stream, handle) in restore {
+        // SAFETY: restore the same bit only if this is still that standard handle.
+        unsafe {
+            if GetStdHandle(stream) == handle {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            }
+        }
+    }
+    result
+}
+
 pub(super) async fn spawn_server_with_lifetime(
     provider_choice: &ProviderChoice,
     model: Option<&str>,
@@ -458,8 +540,18 @@ pub(super) async fn spawn_server_with_lifetime(
         return Ok(());
     }
 
-    #[cfg(unix)]
-    let _spawn_lock = acquire_spawn_lock_or_wait(&socket_path).await?;
+    // Process-owned Windows servers have unique per-owner sockets and do
+    // not need a persistent lock file. Keep the shared lock until bind.
+    #[cfg(any(unix, windows))]
+    let _spawn_lock = if cfg!(unix) || lifetime == ServerLifetime::Shared {
+        let Some(guard) = acquire_spawn_lock_or_wait(&socket_path).await? else {
+            startup_profile::mark("server_ready");
+            return Ok(());
+        };
+        Some(guard)
+    } else {
+        None
+    };
 
     if server_is_running_at(&socket_path).await {
         startup_profile::mark("server_ready");
@@ -546,6 +638,9 @@ pub(super) async fn spawn_server_with_lifetime(
     {
         use std::io::Read;
 
+        #[cfg(windows)]
+        let mut child = spawn_without_launcher_stdio(&mut cmd)?;
+        #[cfg(not(windows))]
         let mut child = cmd.spawn()?;
         let start = std::time::Instant::now();
         // Windows server bootstrap can legitimately take tens of seconds on

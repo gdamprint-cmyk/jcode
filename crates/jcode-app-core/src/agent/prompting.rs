@@ -183,12 +183,16 @@ impl Agent {
             .as_ref()
             .map(std::path::PathBuf::from);
 
-        let (mut split, _context_info) = crate::prompt::build_system_prompt_split_with_agents_md(
+        let (mut split, _context_info) = crate::prompt::build_system_prompt_split_with_capabilities_and_agents_md(
             skill_prompt.as_deref(),
             available_skills,
             self.session.is_canary,
             memory_prompt,
             working_dir.as_deref(),
+            crate::prompt::PromptCapabilities {
+                memory: self.memory_enabled(),
+                ..crate::prompt::PromptCapabilities::current()
+            },
             self.agents_md_snapshot.clone(),
         );
 
@@ -196,6 +200,16 @@ impl Agent {
         split
             .dynamic_part
             .push_str(&crate::screen_context::dynamic_prompt(self.session_id()));
+        if self.owner_workflow_enabled {
+            split.static_part.push_str("\n\n[owner workflow]\n");
+            split.static_part.push_str(super::follow_through::GUIDANCE);
+        }
+        // A verified lesson is a short, compiled-in advisory for this turn
+        // only, outside the static cache prefix and the persisted transcript.
+        if let Some(advice) = self.verified_turn.as_ref().and_then(|turn| turn.advice()) {
+            split.dynamic_part.push_str("\n\n[verified skill advice]\n");
+            split.dynamic_part.push_str(advice);
+        }
         split
     }
 
