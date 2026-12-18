@@ -19,8 +19,65 @@ pub(super) async fn run_memory_command_for_dir(
     };
 
     match cmd {
-        MemorySubcommand::Context => {
-            if let Some(snapshot) = crate::tool::owner_context_preview() {
+        MemorySubcommand::History {
+            query,
+            refresh,
+            since,
+            until,
+            session,
+            limit,
+            json,
+        } => {
+            use crate::owner_history as history;
+            anyhow::ensure!(
+                crate::config::config().features.memory,
+                "Memory is disabled"
+            );
+            let home = crate::storage::jcode_dir()?;
+            let stats = if refresh {
+                Some(history::refresh(&home)?)
+            } else {
+                None
+            };
+            if let Some(q) = query {
+                let hits = history::search(
+                    &home,
+                    &q,
+                    &history::Filter {
+                        since,
+                        until,
+                        session: session.as_deref(),
+                        exclude: None,
+                    },
+                    limit,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string(&hits)?);
+                } else {
+                    if hits.is_empty() {
+                        println!("Нет совпадений в доступных репликах владельца.");
+                    }
+                    for h in hits {
+                        println!("{}  {}  {}\n  {}", h.date, h.session, h.message, h.excerpt);
+                    }
+                }
+            } else {
+                let stats = match stats {
+                    Some(s) => s,
+                    None => history::counts(&home)?,
+                };
+                if json {
+                    println!("{}", serde_json::to_string(&stats)?);
+                } else {
+                    println!(
+                        "Сессий с репликами {} · реплик {} · без изменений {} · удалено {} · ошибок {}",
+                        stats.sessions, stats.indexed, stats.unchanged, stats.removed, stats.errors
+                    );
+                }
+            }
+        }
+        MemorySubcommand::Context { query } => {
+            if let Some(snapshot) = crate::tool::owner_context_for_query(query.as_deref()) {
                 println!("{}", snapshot.trim());
             } else {
                 println!("No local context enabled for direct owner turns.");
