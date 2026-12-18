@@ -153,6 +153,30 @@ static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
 ).expect("static privacy pattern")
 });
 
+/// A request may span natural paragraphs. Evaluate every line before joining
+/// whitespace, so a pasted role, quote or opt-out cannot turn into an instruction.
+pub fn direct_question(text: &str) -> Option<String> {
+    let q = text.trim();
+    if q.is_empty()
+        || q.len() > 2048
+        || q.chars().any(|c| c.is_control() && !c.is_whitespace())
+        || q.contains(['<', '>', '{', '}'])
+        || q.contains("```")
+        || q.lines().count() > 24
+        || q.lines().any(|line| {
+            let t = line.trim();
+            PRIVATE.is_match(t)
+                || t.starts_with(['«', '“', '"', '|', '$'])
+                || t.contains("://")
+                || t.starts_with("PS ")
+        })
+    {
+        return None;
+    }
+    let flat = q.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!PRIVATE.is_match(&flat)).then_some(flat)
+}
+
 fn read_message(raw: &str) -> Option<(String, String, NaiveDate, i64)> {
     if raw.len() > MAX_INPUT {
         return None;
