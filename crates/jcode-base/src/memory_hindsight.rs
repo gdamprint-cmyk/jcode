@@ -741,22 +741,15 @@ fn intersect(left: &HashSet<String>, right: &HashSet<String>) -> HashSet<String>
 /// The window ends at a sentence boundary when one is close enough, so the
 /// excerpt does not stop mid-word; the hard cap still applies.
 fn body_window(body: &str, cap: usize) -> &str {
-    if body.chars().count() <= cap {
+    // The limit counts Unicode scalar values. rfind returns a byte index,
+    // and all four delimiters occupy a single byte.
+    let Some((end, _)) = body.char_indices().nth(cap) else {
         return body;
-    }
-    let head: String = body.chars().take(cap).collect();
-    // The last sentence end inside the window; if there is none, the hard cap
-    // is the boundary.
-    match head.rfind(|c| c == '.' || c == '\n' || c == ';' || c == '!') {
-        Some(index) => {
-            let cut = head
-                .char_indices()
-                .nth(index + 1)
-                .map(|(offset, _)| offset)
-                .unwrap_or(head.len());
-            &body[..cut]
-        }
-        None => &body[..cap],
+    };
+    let head = &body[..end];
+    match head.rfind(['.', '\n', ';', '!']) {
+        Some(byte) => &head[..byte + 1],
+        None => head,
     }
 }
 
@@ -2225,6 +2218,36 @@ mod tests {
         };
         let result = recall(&config, "anything");
         assert!(result.is_err(), "an unreachable server is an error");
+    }
+
+    #[test]
+    fn memory_window_no_partial_character_at_real_budget() {
+        let source = format!("A{}", "я".repeat(800));
+        assert_eq!(body_window(&source, 600), format!("A{}", "я".repeat(599)));
+    }
+
+    #[test]
+    fn memory_window_cuts_at_the_actual_sentence_boundary() {
+        assert_eq!(body_window("Готово. Следующая строка", 12), "Готово.");
+        assert_eq!(body_window("Ок! Дальше", 6), "Ок!");
+    }
+
+    #[test]
+    fn memory_window_honors_character_cap() {
+        let input = "Заказ⚙🔧. Другая строка!";
+        for cap in 0..=input.chars().count()+2 {
+            let span = body_window(input,cap);
+            assert!(input.starts_with(span));
+            assert!(span.chars().count()<=cap);
+        }
+    }
+
+    #[test]
+    fn memory_window_preserves_short_text_and_ascii_contract() {
+        assert_eq!(body_window("ab.cdef", 4), "ab.");
+        assert_eq!(body_window("ab.cdef", 7), "ab.cdef");
+        assert_eq!(body_window("ab.cdef", 20), "ab.cdef");
+        assert_eq!(body_window("Я", 0), "");
     }
 
     /// A model whose first page is a disclaimer must deliver the part that
