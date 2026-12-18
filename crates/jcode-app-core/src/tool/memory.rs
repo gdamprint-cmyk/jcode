@@ -99,7 +99,7 @@ impl Tool for MemoryTool {
     }
 
     fn description(&self) -> &str {
-        "Manage memory. Use history for original messages when the owner asks about prior sessions. Use keywords from this request."
+        "Manage memory. Use history to narrow an explicit request about past messages only when the supplied original excerpts are insufficient. Use keywords from the current request."
     }
 
     fn parameters_schema(&self) -> Value {

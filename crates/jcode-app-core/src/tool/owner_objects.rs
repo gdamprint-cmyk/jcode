@@ -382,11 +382,16 @@ pub(crate) fn extend(context: &mut Option<String>, query: &str, exclude: Option<
     }
     if history::enabled(&home) && recall_request(query) {
         let s = context.get_or_insert_default();
-        s.push_str("\nДля поиска по исходным репликам владельца используй memory(action=history,query=короткие_слова_из_запроса). Для контекста разговора с результатами инструментов есть session_search.");
         match passages(&home, query, exclude, 4, 270) {
-            Ok(Some(hits)) => s.push_str(&hits),
-            Err(_) => crate::logging::warn("Local history unavailable on this turn"),
-            _ => {}
+            Ok(Some(hits)) => {
+                s.push_str(&hits);
+                s.push_str("\nПоиск по оригиналам уже выполнен. В строках выше время, сессия, сообщение и дословный фрагмент. Если видно однозначное значение для нужного объекта, сразу примени его по текущей просьбе. Не перепроверяй те же слова повторными поисками памяти. При неясности уточни конкретный пробел по источнику. Проверяй результат действия у получателя.");
+            }
+            Ok(None) => s.push_str("\nТочного фрагмента пока нет. Для уточнения выбери конкретные слова из запроса и используй memory(action=history,query=...). Для контекста разговора и результатов инструментов есть session_search."),
+            Err(_) => {
+                crate::logging::warn("Local history unavailable on this turn");
+                s.push_str("\nЕсли нужны прошлые реплики, сверь конкретный разговор через session_search.");
+            }
         }
     }
 }
