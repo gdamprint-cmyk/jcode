@@ -1231,14 +1231,24 @@ impl MessageChannel for DiscordChannel {
                     for msg in msgs {
                         last_seen_id = Some(msg.id.clone());
 
-                        // Skip messages from bots (including ourselves)
-                        if msg.author.bot.unwrap_or(false) {
+                        // Skip messages from bots (including ourselves).
+                        // A bot token cannot post as a human user, so a
+                        // self-authored [JCode ...] probe is the only safe
+                        // end-to-end verification available for an unattended
+                        // session channel. Accept it explicitly; never treat
+                        // other bot messages as directives.
+                        let self_probe = msg.author.bot.unwrap_or(false)
+                            && self.bot_user_id.as_deref()
+                                == Some(msg.author.id.as_str())
+                            && msg.content.trim_start().starts_with("[JCode ");
+                        if msg.author.bot.unwrap_or(false) && !self_probe {
                             continue;
                         }
 
                         // If we know our bot user ID, also skip our own messages
                         if let Some(ref bot_id) = self.bot_user_id
                             && msg.author.id == *bot_id
+                            && !self_probe
                         {
                             continue;
                         }
