@@ -57,6 +57,10 @@
 use serde_json::Value;
 use std::path::PathBuf;
 
+#[path = "hook_batches.rs"]
+mod hook_batches;
+use hook_batches::Plan;
+
 tokio::task_local! {
     /// Terminal identity for the client whose request is currently executing.
     /// Task-local storage keeps concurrent clients isolated without mutating
@@ -634,8 +638,17 @@ pub async fn run_pre_tool_gate(
         return outcome;
     }
 
-    let mut current_input = tool_input_json.to_string();
-    for command_line in command_lines {
+    let mut current_input = tool_input_json.to_owned();
+    let mut plan = Plan::load(
+        "pre_tool",
+        &command_lines,
+        tool_input_json,
+        crate::config::config().hooks.pre_tool_timeout_ms,
+    )
+    .await;
+    let mut pos = 0;
+    while pos < command_lines.len() {
+        let width = plan.as_mut().and_then(Plan::width).unwrap_or(1);
         let mut event = HookEvent::new("pre_tool")
             .session_id(session_id)
             .field("TOOL_NAME", tool_name)
@@ -646,19 +659,34 @@ pub async fn run_pre_tool_gate(
         if let Some(cwd) = working_dir {
             event = event.cwd(cwd);
         }
-        let verdict = run_pre_tool_command(&command_line, &event, tool_name, &current_input).await;
-        if let Some(reason) = verdict.block {
-            if outcome.decision == GateDecision::Allow {
-                outcome.decision = GateDecision::Block { reason };
+        let group = &command_lines[pos..pos + width];
+        // Poll these in the calling task so CLIENT_TERMINAL_ENV is preserved.
+        // join_all returns results in declaration order, even on a later denial.
+        let results = futures::future::join_all(
+            group
+                .iter()
+                .map(|line| run_pre_tool_command(line, &event, tool_name, &current_input)),
+        )
+        .await;
+        for verdict in results {
+            pos += 1;
+            if let Some(context) = verdict.context {
+                outcome.additional_context.push(context);
             }
-        } else if outcome.decision == GateDecision::Allow
-            && let Some(updated) = verdict.updated_input
-        {
-            current_input = updated.to_string();
-            outcome.updated_input = Some(updated);
-        }
-        if let Some(context) = verdict.context {
-            outcome.additional_context.push(context);
+            if let Some(reason) = verdict.block {
+                if outcome.decision == GateDecision::Allow {
+                    outcome.decision = GateDecision::Block { reason };
+                }
+            } else if outcome.decision == GateDecision::Allow
+                && let Some(updated) = verdict.updated_input
+            {
+                current_input = updated.to_string();
+                outcome.updated_input = Some(updated);
+                // Even if a reviewed check unexpectedly rewrites input, never
+                // apply stale verdicts. Resume at the next command in serial.
+                plan = None;
+                break;
+            }
         }
     }
     if outcome.decision != GateDecision::Allow {
@@ -796,8 +824,8 @@ async fn run_pre_tool_command(
     }
 }
 
-/// Run the `post_tool_feedback` hooks for a completed tool call, in
-/// declaration order, and collect what they print to stdout.
+/// Run the `post_tool_feedback` hooks for a completed tool call. Always
+/// collect stdout in declaration order, including for reviewed batches.
 ///
 /// Each hook receives the event env vars plus the full tool input JSON on
 /// stdin. Trimmed stdout (capped at 8 KB per hook) is returned regardless of
@@ -808,19 +836,25 @@ pub async fn run_post_tool_feedback(event: &HookEvent, tool_input_json: &str) ->
     if command_lines.is_empty() {
         return None;
     }
-    let timeout = std::time::Duration::from_millis(
-        crate::config::config()
-            .hooks
-            .post_tool_feedback_timeout_ms
-            .max(1),
-    );
+    let ms = crate::config::config()
+        .hooks
+        .post_tool_feedback_timeout_ms
+        .max(1);
+    let timeout = std::time::Duration::from_millis(ms);
+    let mut plan = Plan::load("post_tool_feedback", &command_lines, tool_input_json, ms).await;
     let mut sections = Vec::new();
-    for command_line in command_lines {
-        if let Some(text) =
-            run_post_tool_feedback_command(&command_line, event, tool_input_json, timeout).await
-        {
-            sections.push(text);
-        }
+    let mut pos = 0;
+    while pos < command_lines.len() {
+        let width = plan.as_mut().and_then(Plan::width).unwrap_or(1);
+        let group = &command_lines[pos..pos + width];
+        let results = futures::future::join_all(
+            group
+                .iter()
+                .map(|line| run_post_tool_feedback_command(line, event, tool_input_json, timeout)),
+        )
+        .await;
+        sections.extend(results.into_iter().flatten());
+        pos += width;
     }
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
