@@ -29,7 +29,7 @@ impl Agent {
             crate::runtime_activity::global().try_enter_session(&self.session.id)?;
         self.announce_late_mcp_tools().await;
         self.announce_late_skills();
-        self.append_user_context_message_with_display_role(
+        let memory_turn = self.append_user_context_message_with_display_role(
             user_message,
             attachments,
             None,
@@ -45,7 +45,12 @@ impl Agent {
         let result = self.run_turn_observed(&lease, true, None).await.map(|_| ());
         // `jcode run` uses this path, so headless turns fire the same
         // lifecycle hooks as streaming turns (docs/HOOKS.md).
-        self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
+        self.fire_turn_end_hook(
+            &result,
+            turn_started_at,
+            start_message_index,
+            memory_turn.as_deref(),
+        );
         if result.is_ok() {
             self.maybe_run_skill_review(start_message_index).await;
         }
@@ -106,7 +111,7 @@ impl Agent {
             crate::runtime_activity::global().try_enter_session(&self.session.id)?;
         self.announce_late_mcp_tools().await;
         self.announce_late_skills();
-        self.append_user_context_message_with_display_role(
+        let memory_turn = self.append_user_context_message_with_display_role(
             user_message,
             attachments,
             display_role,
@@ -122,7 +127,12 @@ impl Agent {
         let start_message_index = self.message_count();
         self.fire_turn_start_hook("capture");
         let result = self.run_turn_observed(&lease, false, status).await;
-        self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
+        self.fire_turn_end_hook(
+            &result,
+            turn_started_at,
+            start_message_index,
+            memory_turn.as_deref(),
+        );
         result
     }
 
@@ -218,7 +228,7 @@ impl Agent {
         self.announce_late_skills();
         self.emit_context_messages_since(announcement_start, &event_tx);
         let input_start = self.session.messages.len();
-        self.append_user_context_message_with_display_role(
+        let memory_turn = self.append_user_context_message_with_display_role(
             &user_message,
             images,
             display_role,
@@ -247,7 +257,12 @@ impl Agent {
         let start_message_index = self.message_count();
         self.fire_turn_start_hook("chat");
         let result = self.run_reserved_turn_streaming_mpsc(lease, event_tx).await;
-        self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
+        self.fire_turn_end_hook(
+            &result,
+            turn_started_at,
+            start_message_index,
+            memory_turn.as_deref(),
+        );
         if result.is_ok() {
             self.maybe_run_skill_review(start_message_index).await;
         }
@@ -273,9 +288,21 @@ impl Agent {
         let _ = system_reminder;
         let turn_started_at = Instant::now();
         let start_message_index = self.message_count();
+        // A route retry owns no new input. Reuse the prior direct turn only,
+        // never the latest message a worker or a queued prompt may have added.
+        let memory_turn = if self.owner_workflow_enabled && self.memory_enabled {
+            self.session.model_usage_turn_id.clone()
+        } else {
+            None
+        };
         self.fire_turn_start_hook("failover");
         let result = self.run_reserved_turn_streaming_mpsc(lease, event_tx).await;
-        self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
+        self.fire_turn_end_hook(
+            &result,
+            turn_started_at,
+            start_message_index,
+            memory_turn.as_deref(),
+        );
         if result.is_ok() {
             self.maybe_run_skill_review(start_message_index).await;
         }
@@ -369,6 +396,7 @@ impl Agent {
         images: Vec<(String, String)>,
     ) -> Result<()> {
         self.append_user_context_message_with_display_role(user_message, images, None, false, true)
+            .map(|_| ())
     }
 
     fn append_user_context_message_with_display_role(
@@ -382,7 +410,7 @@ impl Agent {
         // Exclude internal captures before reading the owner's history or
         // applying any preference. Resetting after the append would be late.
         owner_input: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         for (mime, data) in &images {
             if mime.starts_with("video/") {
                 crate::message::video::validate(mime, data)?;
@@ -423,15 +451,15 @@ impl Agent {
         self.owner_context = None;
         self._tool_policy_registration.set_profile_source(None);
         self._tool_policy_registration.set_local_names(None);
-        if owner_input
+        let direct = owner_input
             && starts_turn
             && matches!(
                 display_role,
                 None | Some(crate::session::StoredDisplayRole::JarvisUser)
             )
             && !user_message.trim_start().starts_with("[auto]")
-            && self.owner_session()
-        {
+            && self.owner_session();
+        if direct {
             self.begin_verified_turn(user_message, &input_id);
             self.start_follow_through(user_message, &input_id);
             if self.owner_workflow_enabled && self.memory_enabled {
@@ -461,7 +489,13 @@ impl Agent {
                 ));
             }
         }
-        Ok(())
+        // Preserve the exact identity from ingestion across the await. Skill
+        // review can be paused or disabled independently of owner memory.
+        Ok(if direct && self.memory_enabled {
+            self.session.model_usage_turn_id.clone()
+        } else {
+            None
+        })
     }
 
     /// Fire the `turn_start` observer hook when a turn begins, before the model
@@ -491,14 +525,10 @@ impl Agent {
         result: &Result<T>,
         started_at: Instant,
         start_message_index: usize,
+        memory_turn: Option<&str>,
     ) {
-        let owner_input =
-            self.verified_turn.is_some() && self.memory_enabled && self.owner_session();
-        let input = self
-            .session
-            .model_usage_turn_id
-            .as_deref()
-            .filter(|_| owner_input)
+        let input = memory_turn
+            .filter(|_| self.memory_enabled && self.owner_session())
             .and_then(|id| id.strip_prefix(self.session.id.as_str()))
             .and_then(|rest| rest.strip_prefix(':'))
             .filter(|id| !id.is_empty());

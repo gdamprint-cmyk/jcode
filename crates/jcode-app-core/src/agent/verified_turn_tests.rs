@@ -220,3 +220,76 @@ async fn interactive_selfdev_gets_both_owner_checks_but_workers_and_build_canari
     drop(_home);
     crate::config::invalidate_config_cache();
 }
+
+/// Direct memory events must survive pausing verified skill review. Internal
+/// captures in the same transcript must never become eligible on a rescan.
+#[tokio::test]
+#[cfg(windows)]
+async fn direct_turn_memory_works_without_skill_review_and_excludes_internal_inputs() {
+    use crate::owner_history as history;
+    use std::time::Duration;
+    let _guard = crate::storage::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let h = dir.path();
+    let _home = EnvVarGuard::set("JCODE_HOME", h);
+    let _isolated = EnvVarGuard::set("JCODE_ISOLATED_PROFILE", "1");
+    let _no_hooks = EnvVarGuard::set("JCODE_HOOKS_DISABLED", "1");
+    let _memory = EnvVarGuard::set("JCODE_HINDSIGHT_MEMORY_ENABLED", "false");
+    let _no_auto = EnvVarGuard::set("JCODE_RUN_AUTO_POKE", "off");
+    let flags = h.join("tools/jc-health");
+    std::fs::create_dir_all(&flags).unwrap();
+    std::fs::write(flags.join("history.enabled"), "2001-06-30T00:00:00Z").unwrap();
+    std::fs::write(flags.join("finish.enabled"), "").unwrap();
+    crate::config::invalidate_config_cache();
+    let mut a = Agent::new(Arc::new(Fixture), Registry::empty());
+    a.session.is_debug = false;
+    a.set_canary("self-dev");
+    a.set_memory_enabled(true);
+    a.skill_review_enabled = Some(false);
+    let wait = |expected| async move {
+        for _ in 0..200 {
+            if history::counts(h).is_ok_and(|s| s.indexed >= expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "no index update for turn {expected}: {:?}",
+            history::counts(h)
+        );
+    };
+    let (tx, _rx) = mpsc::unbounded_channel();
+    a.run_once_streaming_mpsc("Архив проба Каскад", vec![], None, tx)
+        .await
+        .unwrap();
+    assert!(a.verified_turn.is_none());
+    wait(1).await;
+    a.run_once_capture("Архив служебная проверка")
+        .await
+        .unwrap();
+    a.set_memory_enabled(false);
+    a.run_once("Архив скрытый пример").await.unwrap();
+    a.set_memory_enabled(true);
+    a.run_once("[auto] Архив уведомление").await.unwrap();
+    a.run_once_capture_with_attachments("Архив контроль Осина", vec![])
+        .await
+        .unwrap();
+    wait(2).await;
+    std::fs::remove_file(flags.join("finish.enabled")).unwrap();
+    a.run_once("Архив каталог Камелия").await.unwrap();
+    wait(3).await;
+    assert_eq!(history::refresh(h).unwrap().indexed, 3);
+    let texts = history::search(h, "Архив", &history::Filter::default(), 10)
+        .unwrap()
+        .into_iter()
+        .map(|x| x.excerpt)
+        .collect::<Vec<_>>();
+    assert_eq!(texts.len(), 3);
+    for marker in ["Каскад", "Осина", "Камелия"] {
+        assert!(texts.iter().any(|t| t.contains(marker)));
+    }
+    a.mark_closed();
+    drop(a);
+    drop(_home);
+    crate::config::invalidate_config_cache();
+}
