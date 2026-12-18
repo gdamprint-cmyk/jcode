@@ -202,7 +202,68 @@ fn installation() -> Option<String> {
     ))
 }
 
+/// A request about what the owner did is evidence of recall intent even
+/// without an imperative. Generic questions, new work and current state do
+/// not acquire a history tool grant through the presence of a known object.
+fn personal_question(t: &str, known_object: bool) -> bool {
+    let words: Vec<_> = t
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |tokens: &str| tokens.split_whitespace().any(|w| words.contains(&w));
+    let asks = "где кто что как когда сколько насколько чем откуда зачем почему кому куда какая какие какой какого какое какую каким каком который"
+        .split_whitespace().any(|v| words.iter().take(6).any(|w| *w == v));
+    if !(asks || t.ends_with('?')) || history::focus_terms(t).len() < 2 {
+        return false;
+    }
+    const SUBJECT: &[&str] = &[
+        "я", "мы", "мне", "меня", "нас", "нам", "мой", "моя", "мои", "мое",
+    ];
+    const NOUNS: &str = "материал оригинал канал портал журнал терминал детали пенал сигнал профили сериал филиал подвал раздел пробел";
+    const PAST: &str = "ал ил ел ял ала ила ела яла али или ели яли ало ило ело яло алось илось елось ялось ался ился ялся лась лись";
+    let personal = words.iter().any(|w| SUBJECT.contains(w)) || has("моего нашей нашего");
+    let previous = has("раньше тогда вчера прежде был была были было");
+    // Match a past-tense verb in the first-person clause. An infinitive
+    // ("как мне выбрать материал") or a noun ending in -ал is not enough.
+    let past = words.iter().enumerate().any(|(i, w)| {
+        (w.chars().count() >= 5 || *w == "имел")
+            && !NOUNS.split_whitespace().any(|n| n == *w)
+            && words[i.saturating_sub(4)..i]
+                .iter()
+                .any(|v| SUBJECT.contains(v))
+            && PAST.split_whitespace().any(|s| w.ends_with(s))
+    });
+    if personal && asks && (previous || past) {
+        return true;
+    }
+    // A prior measurement or an identification question needs a matching
+    // object in the local catalog. This grants no additional tool access.
+    known_object
+        && t.ends_with('?')
+        && ((has(
+            "показали показывали показывал показал получилось получили вышло оказалось было были",
+        ) && words.iter().any(|w| {
+            [
+                "замер",
+                "показан",
+                "испытан",
+                "измерен",
+                "провер",
+                "результат",
+                "тест",
+            ]
+            .iter()
+            .any(|p| w.starts_with(p))
+        })) || (has("мой мое моя мои наша наш наши")
+            && has("или ли")
+            && !has("сейчас теперь установить сделать можно лучше нужно надо можешь будет")))
+}
+
 pub(super) fn recall_request(query: &str) -> bool {
+    recall_intent(query, false)
+}
+
+fn recall_intent(query: &str, known_object: bool) -> bool {
     let Some(flat) = history::direct_question(query) else {
         return false;
     };
@@ -216,6 +277,9 @@ pub(super) fn recall_request(query: &str) -> bool {
         "не открывай историю",
         "не читай историю",
         "не пользуйся памятью",
+        "не пользуясь памятью",
+        "не использовать память",
+        "без обращения к памяти",
         "без старых сесси",
         "не пользуйся историей",
         "память не используй",
@@ -247,6 +311,12 @@ pub(super) fn recall_request(query: &str) -> bool {
         "текст письма",
         "клиент пишет",
         "мне прислали",
+        "в письме",
+        "перепиши",
+        "я расскажу пример",
+        "вот пример",
+        "в истории браузер",
+        "по истории браузер",
         "переведи",
         "перефразируй",
         "проверь фразу",
@@ -267,61 +337,68 @@ pub(super) fn recall_request(query: &str) -> bool {
     ]
     .iter()
     .any(|s| t.contains(s))
-        && [
-            "вспомни",
-            "напомни",
-            "я тебе рассказывал",
-            "помнишь",
-            "в прошлый раз",
-            "в последний раз",
-            "в позапрошлый раз",
-            "из прошлой сесси",
-            "мы выбрали",
-            "как в прошлой",
-            "как в прошлых",
-            "с прошлого раза",
-            "как тогда",
-            "как договаривались",
-            "в прошлой переписке",
-            "прошлые сесси",
-            "из предыдущих сесси",
-            "в последней сесси",
-            "в прошлых чатах",
-            "из прошлого чата",
-            "как в прошлый",
-            "в предыдущей переписке",
-            "прошлую сесси",
-            "прошлой сесси",
-            "последнюю сесси",
-            "предыдущей сесси",
-            "прошлых сесси",
-            "в истории",
-            "по истории",
-            "мы решили",
-            "мы договорились",
-            "мы обсуждали",
-            "мы собирали",
-            "мы покупали",
-            "я просил",
-            "я говорил",
-            "я тебе говорил",
-            "я тебе писал",
-            "я рассказывал",
-            "я выбрал",
-            "я хотел",
-            "я жаловался",
-            "мы отключали",
-            "мы делали",
-            "в каком браузере мы",
-            "ты тогда",
-            "раньше обсуждали",
-            "remember when",
-            "previous session",
-            "we discussed",
-            "our last conversation",
-        ]
-        .iter()
-        .any(|s| t.contains(s))
+        && (personal_question(&t, known_object)
+            || [
+                "вспомни",
+                "напомни",
+                "я тебе рассказывал",
+                "помнишь",
+                "в прошлый раз",
+                "в последний раз",
+                "в позапрошлый раз",
+                "из прошлой сесси",
+                "мы выбрали",
+                "как в прошлой",
+                "как в прошлых",
+                "с прошлого раза",
+                "как тогда",
+                "как договаривались",
+                "в прошлой переписке",
+                "прошлые сесси",
+                "из предыдущих сесси",
+                "в последней сесси",
+                "в прошлых чатах",
+                "из прошлого чата",
+                "как в прошлый",
+                "в предыдущей переписке",
+                "прошлую сесси",
+                "прошлой сесси",
+                "последнюю сесси",
+                "предыдущей сесси",
+                "прошлых сесси",
+                "в истории сесси",
+                "по истории сесси",
+                "в истории чат",
+                "по истории чат",
+                "найди в истории",
+                "поищи в истории",
+                "по истории переписки",
+                "мы решили",
+                "мы договорились",
+                "мы обсуждали",
+                "мы собирали",
+                "мы покупали",
+                "я просил",
+                "я говорил",
+                "я тебе говорил",
+                "я тебе писал",
+                "я рассказывал",
+                "я выбрал",
+                "что я хотел",
+                "я тогда хотел",
+                "я жаловался",
+                "мы отключали",
+                "мы делали",
+                "в каком браузере мы",
+                "ты тогда",
+                "раньше обсуждали",
+                "remember when",
+                "previous session",
+                "we discussed",
+                "our last conversation",
+            ]
+            .iter()
+            .any(|s| t.contains(s)))
 }
 
 fn clip(text: &str, query: &str, cap: usize) -> String {
@@ -401,6 +478,7 @@ pub(crate) fn extend(context: &mut Option<String>, query: &str, exclude: Option<
     if query.is_empty() || query.len() > 16384 {
         return;
     }
+    let mut known_object = false;
     let path = home.join("tools/jc-health/memory-world.json");
     if path
         .symlink_metadata()
@@ -410,14 +488,16 @@ pub(crate) fn extend(context: &mut Option<String>, query: &str, exclude: Option<
             Catalog::parse(&raw).and_then(|c| c.render(query, Local::now().date_naive()))
     {
         context.get_or_insert_default().push_str(&info);
+        known_object = true;
     }
-    if history::enabled(&home) && recall_request(query) {
+    if history::enabled(&home) && recall_intent(query, known_object) {
         let s = context.get_or_insert_default();
         match passages(&home, query, exclude, 4, 270) {
             Ok(Some(hits)) => {
                 s.push_str(&hits);
                 s.push_str("\nПоиск по оригиналам уже выполнен. В строках выше время, сессия, сообщение и дословный фрагмент. Если видно однозначное значение для нужного объекта, сразу примени его по текущей просьбе. Не перепроверяй те же слова повторными поисками памяти. При неясности уточни конкретный пробел по источнику. Проверяй результат действия у получателя.");
             }
+            Ok(None) if !recall_request(query) => {},
             Ok(None) => s.push_str("\nТочного фрагмента пока нет. Для уточнения выбери конкретные слова из запроса и используй memory(action=history,query=...). Для контекста разговора и результатов инструментов есть session_search."),
             Err(_) => {
                 crate::logging::warn("Local history unavailable on this turn");
@@ -539,6 +619,44 @@ mod tests {
             "Сделай схему\nв формате PDF",
         ] {
             assert!(!recall_request(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn natural_past_questions_and_current_requests_have_different_scopes() {
+        for q in [
+            "Чем я был недоволен в разводке старой платы?",
+            "Какой вариант обложки я предложил вместо первого?",
+            "Что я раньше говорил про размеры вкладыша?",
+            "А где мы покупали клей для этикеток?",
+            "Что я имел в виду, когда говорил о траектории?",
+            "Какой сервер у меня не подключался через сеть?",
+        ] {
+            assert!(Topics::request(q).is_some(), "{q}");
+        }
+        for q in [
+            "Что показывали замеры давления на входе клапана?",
+            "Моя станция в сети мастерской или в другой подсети?",
+        ] {
+            assert!(Topics::request(q).is_none());
+            assert!(recall_intent(q, true));
+        }
+        for q in [
+            "Рассчитай ток для реле увлажнителя.",
+            "Как мне установить драйвер для принтера?",
+            "Как мне подобрать материал?",
+            "Я хотел бы обновить драйвер принтера.",
+            "В письме сказано «Я просил прислать макет». Что ответить?",
+            "Сравни стили в истории искусства.",
+            "Какой компьютер мне лучше купить?",
+            "Проверь, работает ли сейчас печать.",
+            "Где находится мой рабочий стол?",
+            "Что показывают замеры напряжения сейчас?",
+            "Что я раньше выбирал? Не используй память.",
+            "Мой компьютер сейчас в сети или нет?",
+            "Как проверить, что замеры были верными, не пользуясь памятью?",
+        ] {
+            assert!(!recall_intent(q, true), "{q}");
         }
     }
 
