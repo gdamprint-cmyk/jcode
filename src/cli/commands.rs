@@ -1556,6 +1556,7 @@ pub fn run_session_rename_command(
 }
 
 pub enum MemorySubcommand {
+    Context,
     List {
         scope: String,
         tag: Option<String>,

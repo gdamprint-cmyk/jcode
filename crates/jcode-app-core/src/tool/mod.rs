@@ -56,6 +56,15 @@ pub mod selfdev;
 pub(crate) mod serde_coerce;
 pub(crate) mod session_http;
 pub(crate) mod search_scope;
+pub(crate) mod owner_memory;
+
+/// Read-only local preview of the same pre-tool context used by direct turns.
+pub fn owner_context_preview() -> Option<String> {
+    if !owner_memory::workflow_enabled() {
+        return None;
+    }
+    owner_memory::snapshot(crate::config::config().features.memory)
+}
 mod session_search;
 pub(crate) mod session_search_index;
 mod side_panel;
@@ -126,6 +135,7 @@ pub(crate) use session_search::spawn_recent_index_warmup;
 #[derive(Clone, Debug, Default)]
 struct SessionToolPolicy {
     local_names: search_scope::Names,
+    profile_source: Option<owner_memory::Evidence>,
     creation_ceiling: Option<HashSet<String>>,
     allowed_tools: Option<HashSet<String>>,
     disabled_tools: HashSet<String>,
@@ -173,6 +183,7 @@ pub(crate) fn register_session_tool_policy(
         session_id.to_string(),
         SessionToolPolicy {
             local_names: Default::default(),
+            profile_source: None,
             creation_ceiling: None,
             allowed_tools,
             disabled_tools,
@@ -198,6 +209,7 @@ pub(crate) fn set_session_tool_policy(
         session_id.to_string(),
         SessionToolPolicy {
             local_names: Default::default(),
+            profile_source: None,
             creation_ceiling: None,
             allowed_tools,
             disabled_tools,
@@ -247,6 +259,8 @@ pub(crate) fn restrict_swarm_child(parent: &str, child: &str) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("missing worker policy"))?;
     dest.disabled_tools.extend(source.disabled_tools);
     dest.local_names = source.local_names;
+    // A worker inherits restrictions, never the owner's memory write context.
+    dest.profile_source = None;
     for limit in [source.allowed_tools, source.creation_ceiling]
         .into_iter()
         .flatten()

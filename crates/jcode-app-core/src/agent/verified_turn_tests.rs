@@ -97,6 +97,67 @@ async fn successful_public_turns_enter_review_exactly_once_and_internal_turns_ne
 }
 
 #[tokio::test]
+async fn owner_facts_arrive_before_the_first_tool_and_stay_out_of_workers_and_history() {
+    use crate::memory::{MemoryCategory, MemoryEntry, MemoryManager, TrustLevel};
+    let _guard = crate::storage::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = EnvVarGuard::set("JCODE_HOME", dir.path());
+    let _isolated = EnvVarGuard::set("JCODE_ISOLATED_PROFILE", "1");
+    let _no_hooks = EnvVarGuard::set("JCODE_HOOKS_DISABLED", "1");
+    let _no_auto = EnvVarGuard::set("JCODE_RUN_AUTO_POKE", "off");
+    let flag = dir.path().join("tools/jc-health/finish.enabled");
+    std::fs::create_dir_all(flag.parent().unwrap()).unwrap();
+    std::fs::write(&flag, "").unwrap();
+    crate::config::invalidate_config_cache();
+    let mut entry = MemoryEntry::new(MemoryCategory::Preference, "Я предпочитаю сверку ОЛИВА")
+        .with_tags(vec!["owner-profile".into()])
+        .with_source("direct")
+        .with_trust(TrustLevel::High);
+    entry.id = "owner_profile:proof".into();
+    let store = MemoryManager::new();
+    store.remember_global(entry.clone()).unwrap();
+    let mut a = Agent::new(Arc::new(Fixture), Registry::empty());
+    a.session.is_debug = false;
+    a.set_canary("self-dev");
+    a.set_memory_enabled(true);
+    a.append_user_context_message("Сделай сверку", vec![])
+        .unwrap();
+    let first = a.build_system_prompt_split(None);
+    assert!(first.dynamic_part.contains("ОЛИВА"));
+    assert!(!first.static_part.contains("ОЛИВА"));
+    assert!(
+        !serde_json::to_string(&a.session.messages)
+            .unwrap()
+            .contains("ОЛИВА")
+    );
+    entry.content = "Я предпочитаю сверку БЕРЁЗА".into();
+    store.upsert_global_memory(entry).unwrap();
+    a.append_user_context_message("Повтори", vec![]).unwrap();
+    let next = a.build_system_prompt_split(None);
+    assert!(next.dynamic_part.contains("БЕРЁЗА"));
+    assert!(!next.dynamic_part.contains("ОЛИВА"));
+    a.set_memory_enabled(false);
+    assert!(
+        !a.build_system_prompt_split(None)
+            .dynamic_part
+            .contains("БЕРЁЗА")
+    );
+    a.set_memory_enabled(true);
+    a.session.parent_id = Some("parent".into());
+    a.append_user_context_message("Задача исполнителю", vec![])
+        .unwrap();
+    assert!(a.owner_context.is_none());
+    a.session.parent_id = None;
+    a.append_user_context_message("[auto] synthetic", vec![])
+        .unwrap();
+    assert!(a.owner_context.is_none());
+    a.mark_closed();
+    drop(a);
+    drop(_home);
+    crate::config::invalidate_config_cache();
+}
+
+#[tokio::test]
 async fn interactive_selfdev_gets_both_owner_checks_but_workers_and_build_canaries_do_not() {
     let _guard = crate::storage::lock_test_env();
     let dir = tempfile::tempdir().unwrap();

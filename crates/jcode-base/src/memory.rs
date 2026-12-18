@@ -478,6 +478,7 @@ impl MemoryManager {
             existing.updated_at = entry.updated_at;
             existing.source = entry.source;
             existing.trust = entry.trust;
+            existing.refresh_search_text();
             existing.active = entry.active;
             existing.superseded_by = entry.superseded_by;
             existing.confidence = entry.confidence;
@@ -1188,6 +1189,24 @@ impl MemoryManager {
             }
             Ok(graph)
         }
+    }
+
+    /// Snapshot for pre-tool owner context. This reader must never migrate or
+    /// normalize the on-disk graph as a side effect of starting a conversation.
+    pub fn peek_global_graph(&self) -> Result<MemoryGraph> {
+        let path = self.global_memory_path()?;
+        if !self.test_mode && let Some(graph) = cached_graph(&path) {
+            return Ok(graph);
+        }
+        if !path.try_exists()? {
+            return Ok(MemoryGraph::new());
+        }
+        let graph: MemoryGraph = storage::read_json(&path)?;
+        anyhow::ensure!(graph.graph_version == GRAPH_VERSION, "Unsupported graph version");
+        if !self.test_mode {
+            cache_graph(path, &graph);
+        }
+        Ok(graph)
     }
 
     /// Load global memories as a MemoryGraph with automatic migration

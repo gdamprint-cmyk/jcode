@@ -155,6 +155,7 @@ pub(super) struct Evidence {
     pub effect: bool,
     pub measured: bool,
     pub pixels: bool,
+    pub isolated: bool,
 }
 
 impl Evidence {
@@ -200,6 +201,7 @@ impl Evidence {
             // Fixed schema and bounded parsing even for a very long shell result.
             for line in body.lines().take(80).filter(|l| l.len() <= 4200) {
                 if let Some(sample) = Report::from_line(line) {
+                    self.isolated |= p.web_sample;
                     if sample.blocked > 0 {
                         if let Some((_, _, count)) = self
                             .blocked

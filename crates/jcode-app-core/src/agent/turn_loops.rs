@@ -1059,7 +1059,20 @@ impl Agent {
                 )? {
                     continue;
                 }
-                if !visible_text_is_empty && self.maybe_follow_through(stop_reason.as_deref()) {
+                if !visible_text_is_empty
+                    && self.maybe_follow_through(stop_reason.as_deref(), |russian| {
+                        if print_output {
+                            crate::terminal_print!(
+                                "\n{}\n",
+                                if russian {
+                                    "[Черновик отозван. Уточняю ответ по фактическим результатам.]"
+                                } else {
+                                    "[Draft withdrawn. Checking the answer against the observations.]"
+                                }
+                            );
+                        }
+                    })
+                {
                     continue;
                 }
                 // Surface silent guardrail/refusal stops instead of returning

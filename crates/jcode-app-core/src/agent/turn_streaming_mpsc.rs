@@ -1496,7 +1496,11 @@ impl Agent {
                     NoToolCallOutcome::Break => {
                         if saw_message_end
                             && !text_content.trim().is_empty()
-                            && self.maybe_follow_through(stop_reason.as_deref())
+                            && self.maybe_follow_through(stop_reason.as_deref(), |_| {
+                                let _ = event_tx.send(ServerEvent::TextReplace {
+                                    text: String::new(),
+                                });
+                            })
                         {
                             continue;
                         }

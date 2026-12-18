@@ -173,6 +173,8 @@ pub(crate) enum AmbientCommand {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum MemoryCommand {
+    /// Preview local known folders and pinned preferences used before an owner turn
+    Context,
     /// List all stored memories
     List {
         /// Filter by scope (project, global, all)

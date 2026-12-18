@@ -63,6 +63,8 @@ struct MemoryInput {
     #[serde(default)]
     category: Option<String>,
     #[serde(default)]
+    profile_key: Option<String>,
+    #[serde(default)]
     query: Option<String>,
     #[serde(default)]
     id: Option<String>,
@@ -111,6 +113,7 @@ impl Tool for MemoryTool {
                     "description": "Action."
                 },
                 "content": { "type": "string" },
+                "profile_key": { "type": "string", "pattern": "^[a-z0-9_-]{2,40}$", "description": "Optional on remember only. Direct lasting owner preference/correction, global scope, short verbatim quote from this request. Reuse an existing key on correction. No secrets, approvals or temporary tasks. List with scope global, forget by id." },
                 "category": {
                     "type": "string",
                     "enum": ["fact", "preference", "entity", "correction"]
@@ -132,6 +135,8 @@ impl Tool for MemoryTool {
         use crate::memory_types::{MemoryEventKind, MemoryState};
 
         let input: MemoryInput = serde_json::from_value(input)?;
+        anyhow::ensure!(input.profile_key.is_none() || input.action == "remember",
+            "profile_key is for remember only");
         let action_label = input.action.clone();
         let session_id = ctx.session_id.clone();
         let manager = self.scoped_manager(&ctx);
@@ -141,6 +146,13 @@ impl Tool for MemoryTool {
                 let content = input
                     .content
                     .ok_or_else(|| anyhow::anyhow!("content required"))?;
+                // Evaluate the write gate against exactly what will be stored, including
+                // conditions and negations that a partial quote might omit.
+                let content = if input.profile_key.is_some() {
+                    super::owner_memory::statement(&session_id, &content)?
+                } else {
+                    content
+                };
                 let category: MemoryCategory = input
                     .category
                     .as_deref()
@@ -187,7 +199,9 @@ impl Tool for MemoryTool {
                 if let Some(tags) = input.tags {
                     entry = entry.with_tags(tags);
                 }
-                let id = if scope == "global" {
+                let id = if let Some(key) = input.profile_key.as_deref() {
+                    super::owner_memory::remember(&manager, &session_id, key, scope, entry)?
+                } else if scope == "global" {
                     manager.remember_global(entry)?
                 } else {
                     manager.remember_project(entry)?

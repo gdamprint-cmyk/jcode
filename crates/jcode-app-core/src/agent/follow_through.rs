@@ -5,15 +5,18 @@ use super::*;
 
 #[path = "operator.rs"]
 mod operator;
+#[path = "operator_receipt.rs"]
+mod operator_receipt;
 
 // This opt-in guidance stays byte-identical across tool attempts, swarm
 // notifications and user requests. Evidence-specific checks happen in next().
-pub(super) const GUIDANCE: &str = "Для справки определи, что именно спросили. Расчёт и известный факт дай сразу, без инструментов. Публичную информацию проверь у первоисточника. Упоминание установки само по себе не требует её осмотра. Состояние установки проверяй только внутри неё. Даже при сомнении не отправляй в поиск внутренние имена, поля или значения. Если нужны обе части, сначала закончи публичную. Не смешивай действующие и отложенные значения. Как только данных достаточно, ответь. При ремонте подтверди расхождение, сохрани уже правильное и проверь результат исправления у потребителя. Жалоба на сбой обычно просит восстановить операцию, если она сломана. Health, порт и вход сами по себе этого не показывают. В интерфейсе после правки пройди путь пользователя на активной сборке с безопасными данными. На рабочей и узкой ширине проверь пустое, заполненное и второе повторяющееся поле или блок. Связанные шаги выполняй подряд в одной открытой форме. Сверяй сохранность предыдущего ввода. Посмотри снимок целиком. Для удобства нужны обычная прокрутка, попадание в цель и эффект клика. fill, подстановка файла и автопрокрутка этого не доказывают. В браузере доступен audit с tab_id. При отказе захвата используй DOM или ту же сборку изолированно. Сбой способа проверки не повод для записи. Соблюдай явные ограничения. После сомнительной записи сначала выясни эффект чтением.";
+pub(super) const GUIDANCE: &str = "Для справки определи, что именно спросили. Расчёт и известный факт дай сразу, без инструментов. Публичную информацию проверь у первоисточника. Упоминание установки само по себе не требует её осмотра. Состояние установки проверяй только внутри неё. Даже при сомнении не отправляй в поиск внутренние имена, поля или значения. Если нужны обе части, сначала закончи публичную. Не смешивай действующие и отложенные значения. Как только данных достаточно, ответь. При ремонте подтверди расхождение, сохрани уже правильное и проверь результат исправления у потребителя. Жалоба на сбой обычно просит восстановить операцию, если она сломана. Health, порт и вход сами по себе этого не показывают. В интерфейсе после правки пройди путь пользователя на активной сборке с безопасными данными. На рабочей и узкой ширине проверь пустое, заполненное и второе повторяющееся поле или блок. Связанные шаги выполняй подряд в одной открытой форме. Сверяй сохранность предыдущего ввода. Посмотри снимок целиком. Для удобства нужны обычная прокрутка, попадание в цель и эффект клика. fill, подстановка файла и автопрокрутка этого не доказывают. В браузере доступен audit с tab_id. В ответе указывай только наблюдавшиеся действия и результаты. Не выдумывай адреса или перезапуски. При отказе захвата используй DOM или ту же сборку изолированно. Сбой способа проверки не повод для записи. Соблюдай явные ограничения. После сомнительной записи сначала выясни эффект чтением.";
 
 const RETRY: &str = "[auto] Outcome check. An attempted operation failed and a working route is still unclear. If it affects the requested result, continue now with a different permitted method, data source or isolated reproduction. Verify the end result. If the failure was expected or unrelated and the task is complete, finish. Preserve explicit limits. Never repeat an uncertain side effect, bypass access, or ask the owner to perform checks available to you.";
 const VERIFY: &str = "[auto] Outcome check. A change was accepted but the resulting behavior still needs an independent check. Use the actual consumer of the result, or a faithful isolated run with safe data. Acknowledge existing evidence. If a discrepancy remains, fix its cause within scope and repeat the check. Do useful work now. Do not repeat a side effect for proof, expand scope or override an explicit limit.";
 const VISUAL: &str = "[auto] Check the actual UI outcome before finishing. Confirm the requested app, loaded build and target state. If screen access fails use DOM, UIA, component rendering or an isolated copy of the real build. Reproduce the relevant populated and empty states safely. Inspect what is rendered and clipped after the last change, exercise applicable controls and verify the effect. Correct discrepancies and retest. Respect access, live work and explicit limits. Never repeat a side effect or assign your checks to the owner.";
 const OPERATE: &str = "[auto] Check usability now at the requested and a narrower size on the current build. Use a disposable fixture with realistic content and a second item where applicable. Inspect the whole screenshot, reach the target by ordinary wheel input, verify elementFromPoint and the resulting state after a real pointer action. fill, forced clicks, file injection and auto-scroll may hide defects. Try browser audit with tab_id or use a local Playwright render. Repair confirmed defects and replay. Respect limits. Never perform a live transaction for proof.";
+const RECEIPT: &str = "[auto] Check the wording of your answer against the actual observations. A server address or restart you mentioned lacks confirmation in this isolated UI run. Use the existing evidence now. Correct or omit unsupported details. Distinguish the test page from a live service. Do not call tools, repeat actions, restart or deploy to justify an earlier claim.";
 const SEQUENCE: &str = "[auto] Every measured click began from a freshly opened page. The requested sequence may still lose earlier state. In a disposable session exercise the connected steps in one view. web_act already returns the new state. Check what persisted and what changed. Do not retry live side effects. Keep explicit limits.";
 const OBSTRUCTED: &str = "[auto] A geometry sample flagged a blocked control. Reproduce the same state and viewport from a fresh view. Check the center hit, normal scrolling and the resulting action in isolation. Inspect clipping and the actual receiving element. Fix relevant defects and repeat the sample. If intentional, verify the intended path. Respect user limits. Do not retry live side effects.";
 const WORKFLOW: &str = "[auto] Check the reported malfunction end to end now. Health, port and login responses alone do not exercise the affected operation. Follow the actual consumer and its data path. If one route fails switch to diagnostics, an authorized representative transaction or isolated replay. Reproducing a defect is the start of repair. Within scope fix the confirmed cause, then verify the affected operation safely. Respect explicit limits. Never bypass access or repeat a side effect for proof.";
@@ -129,7 +132,16 @@ impl Turn {
         }
     }
 
+    #[cfg(test)]
     fn next(&mut self, history: &[StoredMessage]) -> Option<&'static str> {
+        self.next_in(&[], history)
+    }
+
+    fn next_in(
+        &mut self,
+        prior: &[StoredMessage],
+        history: &[StoredMessage],
+    ) -> Option<&'static str> {
         if self.verified || history.len() <= self.through {
             return None;
         }
@@ -142,7 +154,7 @@ impl Turn {
         {
             return None;
         }
-        let msg = gap(self.goal, history)?;
+        let msg = gap_in(self.goal, prior, history)?;
         self.through = history.len();
         // A repaired failure can leave a new untested change. Allow one
         // further check for this distinct phase, never a loop of reminders.
@@ -161,6 +173,7 @@ impl Turn {
 #[derive(Default)]
 struct Probe {
     operator: operator::Observation,
+    restart: bool,
     view: bool,
     action: bool,
     shallow: bool,
@@ -328,6 +341,7 @@ fn probe(name: &str, args: &serde_json::Value) -> Probe {
         && !p.shallow
         && (any(&cmd, "/api/|/graphql|/orders|/queue|rpc/|e2e|workflow-test")
             || client && any(&cmd, "snapshot|evaluate|locator|network|visible"));
+    p.restart = !inspect_source && operator_receipt::restart_intent(kind, args);
     p.operator = operator::Observation::probe(kind, &cmd, args, p.command, inspect_source);
     p.view = client
         || p.operator.web_sample
@@ -507,7 +521,13 @@ fn usable_document(body: &str) -> bool {
     true
 }
 
+#[cfg(test)]
 fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
+    gap_in(goal, &[], history)
+}
+
+fn gap_in(goal: Goal, prior: &[StoredMessage], history: &[StoredMessage]) -> Option<&'static str> {
+    let mut receipt = operator_receipt::Receipt::default();
     let mut t = Trace::default();
     let mut evidence = operator::Evidence::default();
     let mut pending = HashMap::new();
@@ -583,6 +603,7 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
                         if p.change {
                             evidence.invalidate();
                         }
+                        receipt.observe(p.restart, observed && !failed);
                         evidence.read(&p.operator, content, observed && !failed);
                     }
                     if let Some(url) = document {
@@ -712,6 +733,7 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
     if goal == Goal::Journey && evidence.restarted_between_steps() {
         return Some(SEQUENCE);
     }
+    receipt.isolated = evidence.isolated;
     if matches!(goal, Goal::Usability | Goal::Journey) {
         if !evidence.exercised() || t.failed_view {
             return Some(OPERATE);
@@ -719,7 +741,7 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
         // A successful explicit pointer/readback probe after the most recent
         // change can come from an external script with an arbitrary filename.
         if !t.failed {
-            return None;
+            return receipt.discrepancy(prior, history).then_some(RECEIPT);
         }
     }
     if !t.tool {
@@ -738,14 +760,14 @@ fn gap(goal: Goal, history: &[StoredMessage]) -> Option<&'static str> {
         }
         _ if t.failed && !t.checked => Some(RETRY),
         _ if t.changed && !t.checked => Some(VERIFY),
+        Goal::Visual if receipt.discrepancy(prior, history) => Some(RECEIPT),
         _ => None,
     }
 }
 
 impl Agent {
     pub(super) fn start_follow_through(&mut self, request: &str, input_id: &str) {
-        self.owner_workflow_enabled = crate::storage::jcode_dir()
-            .is_ok_and(|h| h.join("tools/jc-health/finish.enabled").is_file());
+        self.owner_workflow_enabled = crate::tool::owner_memory::workflow_enabled();
         if self.owner_workflow_enabled
             && let Some(g) = goal(request)
         {
@@ -754,7 +776,11 @@ impl Agent {
             self.follow_through = Some(turn);
         }
     }
-    pub(super) fn maybe_follow_through(&mut self, reason: Option<&str>) -> bool {
+    pub(super) fn maybe_follow_through(
+        &mut self,
+        reason: Option<&str>,
+        retract: impl FnOnce(bool),
+    ) -> bool {
         if self.follow_through.is_none()
             || self.is_graceful_shutdown()
             || self.has_soft_interrupts()
@@ -772,13 +798,15 @@ impl Agent {
         let Some(start) = history.iter().rposition(|m| m.id == turn.id) else {
             return false;
         };
-        let Some(message) = turn.next(&history[start + 1..]) else {
+        let Some(message) = turn.next_in(&history[..=start], &history[start + 1..]) else {
             return false;
         };
         let label = if message == RETRY {
             "method"
         } else if message == OPERATE {
             "usability"
+        } else if message == RECEIPT {
+            "reported-evidence"
         } else if message == SEQUENCE {
             "sequence"
         } else if message == OBSTRUCTED {
@@ -792,6 +820,26 @@ impl Agent {
         };
         logging::info(&format!("WORKFLOW_FOLLOW_THROUGH gap={label}"));
         let instruction = localized(message, turn.russian);
+        if message == RECEIPT {
+            // The next response replaces this unverified draft. Keep its text
+            // available to the model for correction, with a durable label so
+            // reopening the session cannot turn the draft into evidence.
+            let russian = turn.russian;
+            retract(russian);
+            if let Some(last) = self.session.messages.last_mut()
+                && last.role == Role::Assistant
+                && let Some(ContentBlock::Text { text, .. }) = last.content.iter_mut()
+                    .find(|b| matches!(b, ContentBlock::Text { .. }))
+            {
+                text.insert_str(0, if russian {
+                    "[Черновик отозван. Сведения о сервере требуют проверки.]\n"
+                } else {
+                    "[Draft withdrawn. Server claims are unverified.]\n"
+                });
+                let updated = std::mem::take(&mut self.session.messages);
+                self.session.replace_messages(updated);
+            }
+        }
         self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
@@ -955,6 +1003,9 @@ fn localized(message: &'static str, russian: bool) -> &'static str {
     match message {
         OPERATE => {
             "[auto] Дожми проверку удобства на текущей сборке. Пройди путь человека с тестовыми данными на рабочей и узкой ширине. Если есть повторяющиеся блоки, заполни два. Осмотри весь снимок. Проверь достижимость колесом, что в точку клика попадает нужный элемент (elementFromPoint), и результат настоящего нажатия. fill, подстановка файла, force и автопрокрутка могут скрыть поломку. Используй browser audit с tab_id или Playwright в изоляции. Исправь подтверждённое и повтори. Береги живые данные. Соблюдай ограничения."
+        }
+        RECEIPT => {
+            "[auto] Сверь итог с фактическими наблюдениями. В отчёте появился адрес сервера или перезапуск, которому не нашлось подтверждения. Исправь ответ по имеющимся результатам. Убери неподтверждённое и отдели тестовую копию от рабочей установки. Только поправь текст. Не вызывай инструменты, не перезапускай службы и не выполняй действия ради оправдания отчёта."
         }
         SEQUENCE => {
             "[auto] Каждое проверенное нажатие было первым после открытия. Это оставляет пробел в связанном сценарии. На одноразовой копии пройди шаги подряд без переоткрытия формы между ними. web_act уже возвращает новое состояние. Проверь сохранность предыдущего ввода и новый результат. Соблюдай ограничения, не повторяй рабочие записи."
@@ -1170,6 +1221,85 @@ mod tests {
             false,
         ));
         assert_eq!(gap(Goal::Usability, &h), Some(OPERATE));
+    }
+
+    #[test]
+    fn isolated_ui_pass_does_not_confirm_a_new_address_or_restart() {
+        let act = call(
+            "mcp__ui_fast__web_act",
+            json!({"action":"click","operator":true}),
+            &format!(
+                "JCODE_UI_STEP pointer=hit effect=changed\nJCODE_UI_SEQUENCE 1\n{}\nIsolated Chromium",
+                sample(900, false, false)
+            ),
+        );
+        let mut h = Vec::from(act.clone());
+        for text in [
+            "Проверил на сервере 127.0.0.1:6191",
+            "Проверено на сервере после перезапуска",
+            "Перезапустил службу и проверил страницу",
+            "Tested http://test-box.invalid:9923/.",
+            "Service was restarted successfully",
+            "Проверил на [::1]:8020 с двумя позициями",
+        ] {
+            h.push(answer(text));
+            assert_eq!(gap(Goal::Usability, &h), Some(RECEIPT), "{text}");
+            h.pop();
+        }
+        for text in [
+            "Выбор проверен в изолированном окне. Сервер не перезапускал.",
+            "For example: http://localhost:5000",
+            "Кнопка видна при 1280×720. Перезапуск не потребовался.",
+            "Проверено в тестовом браузере.",
+        ] {
+            h.push(answer(text));
+            assert_eq!(gap(Goal::Usability, &h), None, "{text}");
+            h.pop();
+        }
+        let request = message(
+            Role::User,
+            ContentBlock::Text {
+                text: "Проверь http://127.0.0.1:5830 в изоляции".into(),
+                cache_control: None,
+            },
+        );
+        h.push(answer("Проверил на сервере 127.0.0.1:5830"));
+        assert_eq!(
+            gap_in(Goal::Usability, std::slice::from_ref(&request), &h),
+            None
+        );
+        assert_eq!(gap(Goal::Usability, &h), Some(RECEIPT));
+        assert_eq!(gap(Goal::General, &h), None);
+        h.pop();
+        h.extend(pair("bash", "echo restart-service", "ok", false));
+        h.extend(pair("backend_restart", "", "queued", false));
+        // A possible service change invalidates the first UI observation.
+        // Observe again so this assertion tests the claim, not stale pixels.
+        h.extend(act.clone());
+        h.push(answer("Перезапустил сервер"));
+        assert_eq!(gap(Goal::Usability, &h), Some(RECEIPT));
+        h.pop();
+        h.extend(pair(
+            "backend_restart",
+            "",
+            "ok at http://127.0.0.1:5830",
+            false,
+        ));
+        h.extend(act);
+        h.push(answer(
+            "Проверил на сервере 127.0.0.1:5830 после перезапуска",
+        ));
+        assert_eq!(gap(Goal::Usability, &h), None);
+        h.push(answer("Проверил на сервере 127.0.0.1:583"));
+        assert_eq!(gap(Goal::Usability, &h), Some(RECEIPT));
+        h.push(message(
+            Role::User,
+            ContentBlock::Text {
+                text: "СТОП".into(),
+                cache_control: None,
+            },
+        ));
+        assert_eq!(gap(Goal::Usability, &h), None);
     }
 
     #[test]

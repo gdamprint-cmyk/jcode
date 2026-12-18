@@ -717,6 +717,65 @@ fn build_selfdev_prompt_for_context(context: SelfDevProductContext) -> String {
         .replace("__SELFDEV_PRODUCT_FOCUS__", context.prompt_block())
 }
 
+/// Resolved by the Windows shell for the signed-in user. A directory can be
+/// redirected even if the old directory still exists. Do not probe a remote
+/// share or construct defaults from USERPROFILE.
+#[cfg(windows)]
+pub fn owner_known_folders() -> Option<String> {
+    if crate::storage::running_with_sandboxed_home()
+        || jcode_env::var_os("JCODE_ISOLATED_PROFILE").is_some()
+        || jcode_env::var_os("JCODE_TEST_SESSION").is_some()
+    {
+        return None;
+    }
+    known_folders(
+        dirs::desktop_dir(),
+        dirs::download_dir(),
+        dirs::document_dir(),
+    )
+}
+
+#[cfg(not(windows))]
+pub fn owner_known_folders() -> Option<String> {
+    None
+}
+
+#[cfg(any(windows, test))]
+fn known_folders(
+    desktop: Option<PathBuf>,
+    downloads: Option<PathBuf>,
+    documents: Option<PathBuf>,
+) -> Option<String> {
+    let folders = [
+        ("Desktop", desktop),
+        ("Downloads", downloads),
+        ("Documents", documents),
+    ];
+    let resolved: Vec<_> = folders
+        .into_iter()
+        .filter_map(|(name, folder)| {
+            let dir = folder?;
+            let path = dir.to_str()?;
+            (dir.is_absolute() && !path.chars().any(char::is_control))
+                .then(|| format!("{name}: {path}"))
+        })
+        .collect();
+    (!resolved.is_empty()).then(|| resolved.join("\n"))
+}
+
+#[test]
+fn known_folders_never_guess_a_home_or_include_control_characters() {
+    let root = std::env::temp_dir();
+    let desktop = root.join("other").join("Рабочий стол");
+    let actual = known_folders(
+        Some(desktop.clone()),
+        Some("Downloads".into()),
+        Some(root.join("bad\nfield")),
+    );
+    assert_eq!(actual, Some(format!("Desktop: {}", desktop.display())));
+    assert_eq!(known_folders(None, None, None), None);
+}
+
 /// Build immutable session context captured once per session.
 pub fn build_session_context(working_dir: Option<&Path>) -> String {
     let mut lines = vec!["# Session Context".to_string()];

@@ -111,6 +111,8 @@ impl Agent {
             self.follow_through = None;
             self.owner_workflow_enabled = false;
             self._tool_policy_registration.set_local_names(None);
+            self._tool_policy_registration.set_profile_source(None);
+            self.owner_context = None;
         }
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
@@ -415,6 +417,8 @@ impl Agent {
         self.verified_turn = None;
         self.follow_through = None;
         self.owner_workflow_enabled = false;
+        self.owner_context = None;
+        self._tool_policy_registration.set_profile_source(None);
         if starts_turn
             && matches!(
                 display_role,
@@ -425,6 +429,12 @@ impl Agent {
         {
             self.begin_verified_turn(user_message, &input_id);
             self.start_follow_through(user_message, &input_id);
+            if self.owner_workflow_enabled {
+                self.owner_context = crate::tool::owner_memory::snapshot(self.memory_enabled);
+                if self.memory_enabled {
+                    self._tool_policy_registration.set_profile_source(Some(user_message));
+                }
+            }
             self._tool_policy_registration
                 .set_local_names(self.owner_workflow_enabled.then_some(user_message));
         }
@@ -555,6 +565,8 @@ impl Agent {
     pub fn set_memory_enabled(&mut self, enabled: bool) {
         self.memory_enabled = enabled;
         if !enabled {
+            self._tool_policy_registration.set_profile_source(None);
+            self.owner_context = None;
             crate::memory::clear_pending_memory(&self.session.id);
         }
     }

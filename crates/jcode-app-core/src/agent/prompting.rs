@@ -204,6 +204,11 @@ impl Agent {
             split.static_part.push_str("\n\n[owner workflow]\n");
             split.static_part.push_str(super::follow_through::GUIDANCE);
         }
+        if self.owner_workflow_enabled
+            && let Some(local) = self.owner_context.as_deref()
+        {
+            split.dynamic_part.push_str(local);
+        }
         // A verified lesson is a short, compiled-in advisory for this turn
         // only, outside the static cache prefix and the persisted transcript.
         if let Some(advice) = self.verified_turn.as_ref().and_then(|turn| turn.advice()) {

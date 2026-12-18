@@ -19,6 +19,13 @@ pub(super) async fn run_memory_command_for_dir(
     };
 
     match cmd {
+        MemorySubcommand::Context => {
+            if let Some(snapshot) = crate::tool::owner_context_preview() {
+                println!("{}", snapshot.trim());
+            } else {
+                println!("No local context enabled for direct owner turns.");
+            }
+        }
         MemorySubcommand::List { scope, tag } => {
             let mut all_memories: Vec<MemoryEntry> = Vec::new();
 

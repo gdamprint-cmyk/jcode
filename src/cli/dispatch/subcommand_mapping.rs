@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) fn map_memory_subcommand(subcmd: MemoryCommand) -> commands::MemorySubcommand {
     match subcmd {
+        MemoryCommand::Context => commands::MemorySubcommand::Context,
         MemoryCommand::List { scope, tag } => commands::MemorySubcommand::List { scope, tag },
         MemoryCommand::Search { query, semantic } => {
             commands::MemorySubcommand::Search { query, semantic }

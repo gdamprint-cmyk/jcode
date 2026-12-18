@@ -210,6 +210,7 @@ pub struct Agent {
     verified_turn: Option<verified_review::Turn>,
     follow_through: Option<follow_through::Turn>,
     owner_workflow_enabled: bool,
+    owner_context: Option<String>,
     /// The detached skill-review tasks, if any are running.
     ///
     /// The review must not hold the turn, so it runs as a detached task. But
@@ -383,6 +384,7 @@ impl Agent {
             verified_turn: None,
             follow_through: None,
             owner_workflow_enabled: false,
+            owner_context: None,
             skill_review_tasks: Vec::new(),
             reasoning_effort_user_override: false,
             jarvis_default_effort_applied: false,
