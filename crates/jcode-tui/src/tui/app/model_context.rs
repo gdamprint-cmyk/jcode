@@ -230,6 +230,11 @@ impl App {
     }
 
     pub(super) fn restore_failover_payload(&mut self, payload: super::FallbackResendPayload) {
+        // Both a denied ModelChanged and a route request Error restore the
+        // held payload. Keep the actionable error, not a promise to retry.
+        if self.is_serverless_session() && !self.automatic_failover_targets.is_empty() {
+            self.remove_failover_switching_message();
+        }
         self.log_recovery_event(
             crate::logging::LogLevel::Info,
             "RECOVERY_DRAFT_RESTORE",
@@ -336,6 +341,9 @@ impl App {
                 true
             }
             KeyCode::Enter => {
+                if self.intercept_login_or_chat_key() {
+                    return true;
+                }
                 let trimmed = self.input.trim();
                 if trimmed.is_empty() {
                     return true;
@@ -358,58 +366,6 @@ impl App {
                 true
             }
             _ => false,
-        }
-    }
-
-    fn failover_countdown_message(to_label: &str) -> String {
-        format!("↪ Switching to {to_label} in 3s. Esc to cancel.")
-    }
-
-    fn failover_switching_message(to_label: &str) -> String {
-        format!("↪ Switching to {to_label} and retrying.")
-    }
-
-    /// The in-flight switch line is superseded by the confirmed
-    /// "Switched to model" notice, which names the model and account.
-    fn remove_failover_switching_message(&mut self) {
-        if let Some(idx) = self.display_messages.iter().rposition(|message| {
-            message.role == "system"
-                && message.content.starts_with("↪ Switching to ")
-                && message.content.ends_with(" and retrying.")
-        }) {
-            self.remove_display_message(idx);
-        }
-    }
-
-    /// The whole outcome of an automatic failover on one line. A spent
-    /// account's error says nothing the notice does not, so it is folded in
-    /// as the cause. Any other error stays visible above the notice.
-    pub(super) fn confirmed_failover_message(&mut self, model: &str, suffix: &str) -> String {
-        self.remove_failover_switching_message();
-        let usage_exhausted = self.display_messages.last().is_some_and(|message| {
-            message.role == "error"
-                && jcode_provider_core::is_definitive_usage_exhaustion(&message.content)
-        });
-        let cause = if usage_exhausted {
-            self.remove_display_message(self.display_messages.len() - 1);
-            "Usage limit reached. "
-        } else {
-            ""
-        };
-        format!("✓ {cause}Switched to model: {model}{suffix}. Retrying.")
-    }
-
-    /// The countdown line is only meaningful while the countdown runs. Once the
-    /// switch happens (or is canceled), drop it so the transcript keeps just the
-    /// outcome rather than how long we waited.
-    fn remove_failover_countdown_message(&mut self, to_label: &str) {
-        let countdown = Self::failover_countdown_message(to_label);
-        if let Some(idx) = self
-            .display_messages
-            .iter()
-            .rposition(|message| message.role == "system" && message.content == countdown)
-        {
-            self.remove_display_message(idx);
         }
     }
 
@@ -1537,6 +1493,9 @@ impl App {
     pub(super) fn handle_usage_report(&mut self, results: Vec<crate::usage::ProviderUsage>) {
         self.usage_report_refreshing = false;
         crate::tui::ui::prepare::invalidate_header_prep_cache();
+        if self.update_reset_usage_card(&results) {
+            return;
+        }
         self.clear_usage_transient_ui();
         let shown = self.filter_usage_reports(&results);
         let cards = self.usage_cards(&shown, false, results.len(), results.len(), false);
@@ -1553,6 +1512,9 @@ impl App {
         progress: crate::usage::ProviderUsageProgress,
     ) {
         self.usage_report_refreshing = !progress.done;
+        if self.update_reset_usage_card(&progress.results) {
+            return;
+        }
         self.clear_usage_transient_ui();
         let shown = self.filter_usage_reports(&progress.results);
         let cards = self.usage_cards(
@@ -1585,11 +1547,47 @@ impl App {
 
     pub(super) fn push_usage_loading_card(&mut self) {
         self.clear_usage_transient_ui();
+        if self.usage_reset.display_source_key.is_some() {
+            self.push_display_message(DisplayMessage::usage(
+                "*busy\trefreshing\n- Checking this account's limits…",
+            ));
+            self.set_status_notice("Usage → refreshing");
+            return;
+        }
         for (title, content) in self.usage_cards(&[], true, 0, 0, false) {
             let mut message = DisplayMessage::usage(content);
             message.title = Some(title);
             self.push_display_message(message);
         }
+    }
+
+    /// A reset owns one card. Ignore other logins, including their progress
+    /// and errors, even if a previous `/usage` request is still in flight.
+    fn update_reset_usage_card(&mut self, reports: &[crate::usage::ProviderUsage]) -> bool {
+        let Some(key) = &self.usage_reset.display_source_key else {
+            return false;
+        };
+        let report = reports
+            .iter()
+            .find(|r| r.oauth_source_key.as_ref() == Some(key));
+        let card = match report {
+            Some(report) => (
+                report.provider_name.clone(),
+                Self::format_usage_provider_card(report),
+            ),
+            None if self.usage_report_refreshing => return true,
+            None => (
+                "Usage".into(),
+                "*none\tunavailable\n- Usage is unavailable for this account.".into(),
+            ),
+        };
+        self.replace_usage_cards(vec![card]);
+        self.set_status_notice(if report.is_some_and(|r| r.error.is_none()) {
+            "Usage → updated"
+        } else {
+            "Usage → unavailable"
+        });
+        true
     }
 
     fn clear_usage_transient_ui(&mut self) {
@@ -1619,6 +1617,10 @@ impl App {
                         .is_some_and(|title| title == "Usage" || title.starts_with("Usage · ")))
         };
         let Some(end) = self.display_messages.iter().rposition(is_report) else {
+            // A cleared transcript or a new session no longer owns this reset.
+            if self.usage_reset.display_source_key.is_some() {
+                return;
+            }
             for (title, content) in cards {
                 let mut message = DisplayMessage::usage(content);
                 message.title = Some(title);

@@ -1125,26 +1125,22 @@ async fn auto_provider_noninteractive_skips_untrusted_external_auth_instead_of_b
     .expect("write opencode auth");
 
     let result = init_provider_for_validation(&ProviderChoice::Auto, None).await;
-    match result {
-        Ok(provider) => {
-            // A configured OpenAI-compatible profile (including the temporary
-            // opencode fixture above) is a legitimate auto-provider. What this
-            // test must prove is that noninteractive auto-init never trusts an
-            // external source by prompting for consent.
-            assert_eq!(provider.name(), "OpenRouter");
-        }
-        Err(err) => {
-            let message = err.to_string();
-            assert!(
-                message.contains("No credentials configured"),
-                "unexpected error: {message}"
-            );
-            assert!(
-                !message.contains("will not read them without confirmation"),
-                "auto mode should skip untrusted external auth, not fail with the consent prompt error: {message}"
-            );
-        }
-    }
+    let err = match result {
+        Ok(provider) => panic!(
+            "auto init should still fail without trusted/direct credentials, got provider {}",
+            provider.name()
+        ),
+        Err(err) => err,
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("No credentials configured") && message.contains("jcode login"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        !message.contains("will not read them without confirmation"),
+        "auto mode should skip untrusted external auth, not fail with the consent prompt error: {message}"
+    );
 
     // Production `serve` must bind before Desktop can sign in, without a
     // launcher-specific deferred-auth environment variable.
@@ -1154,15 +1150,36 @@ async fn auto_provider_noninteractive_skips_untrusted_external_auth_instead_of_b
     let request_error = match daemon_provider.complete(&[], &[], "test", None).await {
         Ok(_) => None,
         Err(err) => Some(err.to_string()),
-    };
-    if let Some(message) = request_error {
-        assert!(message.contains("not configured"), "{message}");
-        assert!(message.contains("/login"), "{message}");
     }
+    .expect("credential-free daemon request must fail with setup guidance");
+    assert!(
+        request_error.contains("No model provider configured"),
+        "{request_error}"
+    );
+    assert!(
+        request_error.contains("/login") && request_error.contains("/model"),
+        "{request_error}"
+    );
 
     // Serve opts in locally, rather than leaking a process-wide exemption.
     assert!(jcode_env::var_os("JCODE_DEFERRED_AUTH_BOOTSTRAP").is_none());
     assert!(init_provider(&ProviderChoice::Auto, None).await.is_err());
+
+    // A serverless `run` worker doesn't open an interactive login prompt.
+    // Without the daemon's deferred-auth flag it must still explain how to start.
+    crate::env::remove_var("JCODE_NON_INTERACTIVE");
+    let Err(error) =
+        init_provider_with_model_policy(&ProviderChoice::Auto, None, false, false, false, true)
+            .await
+    else {
+        panic!("headless worker must not import an untrusted login");
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("jcode login") && message.contains("/login"),
+        "{message}"
+    );
+    assert!(!message.contains("validation"));
 
     for (key, value) in saved {
         if let Some(value) = value {

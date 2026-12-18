@@ -229,12 +229,16 @@ pub(super) async fn resume_checkpoint(
     );
     let checkpoint = saved;
     let token = cancellation_token(checkpoint.pending_turn_id.as_deref());
-    let request = TurnRequest {
+    let mut request = TurnRequest {
         plan_title: None,
         context: checkpoint.context.clone(),
         prompt: checkpoint.prompt.clone(),
         provider: checkpoint.provider.clone(),
     };
+    if let Err(warning) = request.guard_chat_keys() {
+        seal_dispatch(&ctx, &checkpoint, false)?;
+        bail!(warning);
+    }
     lease.admit(token, None).await?;
     let transcript = load_transcript(&ctx, &checkpoint.session_id)?;
     // Register the original cancellation identity before waiting for admission.
@@ -369,7 +373,7 @@ pub(super) async fn handle_live_turn(
     client_os: Option<&str>,
     admission: Option<TurnAdmission>,
     executor: Option<TurnExecutor>,
-    supersede_stale: bool,
+    supersede_stale: Option<&str>,
     stream_events: bool,
     recovery_events: bool,
     migration: handoff::Headers,
@@ -380,11 +384,17 @@ pub(super) async fn handle_live_turn(
         session: session_id,
         metrics: &metrics,
     };
-    let Ok(req) = serde_json::from_slice::<TurnRequest>(body) else {
+    let Ok(mut req) = serde_json::from_slice::<TurnRequest>(body) else {
         return errors
             .plain(stream, "400 Bad Request", "invalid turn json")
             .await;
     };
+    // A handoff resumes already committed work, not a fresh chat submission.
+    if migration.resume.is_none()
+        && let Err(warning) = req.guard_chat_keys()
+    {
+        return respond(stream, "400 Bad Request", "text/plain", warning.as_bytes()).await;
+    }
     if turn_id.is_some_and(|id| !valid_session_id(id)) {
         return errors
             .plain(stream, "400 Bad Request", "invalid turn id")
@@ -402,9 +412,11 @@ pub(super) async fn handle_live_turn(
             .cancellations,
     );
     let (tenant_key, token) = (ctx.tenant_id().as_key(), cancellation_token(turn_id));
-    let registered = if supersede_stale {
+    let registered = if let Some(previous) = supersede_stale.filter(|id| {
+        !token.is_empty() && *id != token && id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()
+    }) {
         cancellations
-            .register_superseding(tenant_key, session_id, token)
+            .register_superseding(tenant_key, session_id, token, previous)
             .await
     } else {
         cancellations.register(tenant_key, session_id, token)
@@ -563,6 +575,9 @@ pub(super) async fn handle_live_turn(
                 }
                 result.map_err(|error| {
                     let committed = active.progress.snapshot().observed_work();
+                    if req.provider == "worker" && !committed && missing_worker_login(&error) {
+                        return ("409 Conflict", anyhow::anyhow!(jcode_provider_core::failover::MISSING_PROVIDER));
+                    }
                     execution_failure(error, committed)
                 })?
             }
@@ -814,6 +829,33 @@ impl std::fmt::Display for VaultRouteError {
 
 impl std::error::Error for VaultRouteError {}
 
+/// v1.10.0 reports a missing active slot as exhaustion. Match only that
+/// worker's complete single-note preflight, not mixed quota/auth errors,
+/// wrapped provider prose, or a turn that has already produced a receipt.
+fn missing_worker_login(error: &anyhow::Error) -> bool {
+    let detail = format!("{error:#}");
+    if detail == jcode_provider_core::failover::MISSING_PROVIDER {
+        return true;
+    }
+    let Some(label) = detail
+        .strip_prefix("No tokens/providers left: no usable provider right now. Anthropic/OpenAI usage may be exhausted and GitHub Copilot is not authenticated or currently unavailable. Details: ")
+        .and_then(|note| note.strip_suffix(": not configured Use `/usage` to check limits and `/login <provider>` to re-authenticate."))
+    else {
+        return false;
+    };
+    matches!(
+        label,
+        "Anthropic"
+            | "OpenAI"
+            | "GitHub Copilot"
+            | "Antigravity"
+            | "Gemini"
+            | "Cursor"
+            | "AWS Bedrock"
+            | "OpenRouter"
+    )
+}
+
 fn execution_failure(error: anyhow::Error, committed: bool) -> (&'static str, anyhow::Error) {
     // A dispatched tool may already have changed the workspace. Losing its
     // receipt (now or in an earlier background task) is a session conflict,
@@ -858,13 +900,20 @@ fn upstream_failure_status(error: &anyhow::Error) -> &'static str {
     if jcode_provider_core::recovery::turn_stop(&detail).is_some() {
         return "502 Bad Gateway";
     }
+    if error.to_string() == jcode_provider_core::models::ChatGptModelUnavailable.to_string() {
+        return "400 Bad Request";
+    }
+    if jcode_provider_core::parse_failover_prompt_message(&error.to_string()).is_some() {
+        return "409 Conflict";
+    }
     if let Some(route) = VaultRouteError::from_error(error) {
         return match route {
             VaultRouteError::Exhausted => "429 Too Many Requests",
             _ => "409 Conflict",
         };
     }
-    if detail.ends_with("selected serverless account is not in the uploaded vault")
+    if login_conflict(&detail).is_some()
+        || detail.ends_with("selected serverless account is not in the uploaded vault")
         || detail.ends_with("selected serverless account is cooling down")
     {
         return "409 Conflict";
@@ -897,6 +946,26 @@ fn upstream_failure_status(error: &anyhow::Error) -> &'static str {
     }
 }
 
+/// Older workers forward raw OAuth errors. A terminal rejection is a login
+/// conflict, not a retryable gateway outage or an expired Jcode account.
+fn login_conflict(lower: &str) -> Option<&'static str> {
+    if lower.starts_with("auth proxy routing unavailable (403") {
+        return Some(
+            "Jcode could not access this session's logins. Reconnect to refresh the session, or use /login to sign in to Jcode again.",
+        );
+    }
+    if lower.contains("openai refresh token was previously rejected")
+        || (lower.contains("openai token refresh failed")
+            && (jcode_provider_core::transport::has_rejected_oauth_grant(lower)
+                || lower.contains("your session has ended")))
+    {
+        return Some(
+            "OpenAI refresh token was previously rejected. Sign in again with /login openai, or choose another login with /model.",
+        );
+    }
+    None
+}
+
 /// Build a client-facing error body that carries the upstream cause, with
 /// credential-looking tokens redacted and length bounded.
 fn client_error_body(detail: &str) -> String {
@@ -923,6 +992,25 @@ fn client_error_body(detail: &str) -> String {
         return prompt.to_error_message();
     }
 
+    // Keep the exact missing-account marker for the relay's one-time vault
+    // repair. These other failures require user action, not another retry.
+    let detail = if detail == VaultRouteError::PoolUnavailable.message() {
+        "None of the accounts enabled for automatic switching are available. Check /account for usage and reset times, or select an account with /model."
+    } else if detail.starts_with("Anthropic API error (403")
+        && detail.contains("OAuth authentication is currently not allowed")
+    {
+        "This organization blocks Claude OAuth sign-in. Ask your administrator to allow it, or choose another login with /model."
+    } else if detail.starts_with("auth proxy did not replace rejected credential")
+        || detail.starts_with("auth proxy OAuth renewal unavailable")
+    {
+        if detail.contains("API keys are not supported") {
+            "A platform API key cannot sign in to ChatGPT. Update Jcode and use /login to select ChatGPT or explicitly choose the separately billed OpenAI API key option."
+        } else {
+            "The provider rejected this login and Jcode could not refresh it. Sign in again with /login, or choose another account with /model."
+        }
+    } else {
+        detail
+    };
     format!(
         "turn execution or persistence failed: {}",
         sanitized_error_detail(detail)
@@ -930,7 +1018,14 @@ fn client_error_body(detail: &str) -> String {
 }
 
 fn sanitized_error_detail(detail: &str) -> String {
+    if let Some(reason) = login_conflict(&detail.to_ascii_lowercase()) {
+        return match jcode_provider_core::recovery::turn_stop(detail) {
+            Some(stop) => format!("{} {reason}", stop.marker()),
+            None => reason.to_owned(),
+        };
+    }
     const MAX: usize = 600;
+    let detail = jcode_provider_metadata::redact_key_tokens(detail);
     let redacted: Vec<String> = detail
         .split_whitespace()
         .map(|word| {
@@ -963,118 +1058,4 @@ fn sanitized_error_detail(detail: &str) -> String {
 }
 
 #[cfg(test)]
-mod client_error_body_tests {
-    use super::{client_error_body, upstream_failure_status};
-
-    #[test]
-    fn hard_plan_limit_after_work_does_not_authorize_a_turn_retry() {
-        use jcode_provider_core::recovery::{TurnStop, turn_stop};
-        let detail = "Rate limited: The usage limit has been reached. Resets in 6d 20h 8m";
-        for (committed, expected) in [(false, "429 Too Many Requests"), (true, "409 Conflict")] {
-            let (status, error) = super::execution_failure(anyhow::anyhow!(detail), committed);
-            assert_eq!(status, expected);
-            let body = client_error_body(&format!("{error:#}"));
-            assert!(body.ends_with(detail));
-            assert_eq!(
-                turn_stop(&body),
-                committed.then_some(TurnStop::CommittedWork)
-            );
-        }
-        let (status, error) =
-            super::execution_failure(anyhow::anyhow!("tool outcome unknown: {detail}"), true);
-        assert_eq!(status, "502 Bad Gateway");
-        assert_eq!(turn_stop(&format!("{error:#}")), Some(TurnStop::Unknown));
-    }
-
-    #[test]
-    fn structured_consent_preserves_route_while_sanitizing_reason() {
-        let mut prompt = jcode_provider_core::ProviderFailoverPrompt {
-            from_provider: "claude".into(),
-            from_label: "Claude (work account)".into(),
-            to_provider: "openai".into(),
-            to_label: "OpenAI (personal account)".into(),
-            target_route: Some("openai-oauth@personal:gpt-future".into()),
-            reason: format!(
-                "upstream key sk-secret token=private {}",
-                "usage window exhausted ".repeat(50)
-            ),
-            estimated_input_chars: 32000,
-            estimated_input_tokens: 8000,
-        };
-        let body = client_error_body(&prompt.to_error_message());
-        assert!(!body.contains("sk-secret"));
-        assert!(!body.contains("token=private"));
-        let recovered = jcode_provider_core::parse_failover_prompt_message(&body).unwrap();
-        assert!(recovered.reason.len() <= 603);
-        assert!(recovered.reason.contains("[redacted]"));
-        prompt.reason = recovered.reason.clone();
-        assert_eq!(
-            jcode_provider_core::parse_failover_prompt_message(&body),
-            Some(prompt)
-        );
-    }
-
-    #[test]
-    fn terminal_cause_cannot_become_failover_consent_or_vault_repair() {
-        use jcode_provider_core::recovery::{TurnStop, turn_stop};
-        for stop in [
-            TurnStop::Unknown,
-            TurnStop::Cancelled,
-            TurnStop::RetryBudget,
-            TurnStop::CommittedWork,
-        ] {
-            let detail = format!(
-                "[jcode-provider-failover]{{\"reason\":\"sk-private\"}}\n{} selected serverless account is not in the uploaded vault",
-                stop.marker()
-            );
-            let body = client_error_body(&detail);
-            assert_eq!(turn_stop(&body), Some(stop));
-            assert!(!body.contains("[jcode-provider-failover]"));
-            assert!(!body.contains("sk-private"));
-            assert_eq!(
-                upstream_failure_status(&anyhow::anyhow!(detail)),
-                "502 Bad Gateway"
-            );
-        }
-    }
-
-    #[test]
-    fn upstream_rate_limits_map_to_429() {
-        let err = anyhow::anyhow!(
-            "Anthropic BYOK error (429 Too Many Requests): This request would exceed your account's rate limit"
-        );
-        assert_eq!(upstream_failure_status(&err), "429 Too Many Requests");
-        for (reason, status) in [
-            (
-                "selected serverless account has exhausted its usage quota",
-                "429 Too Many Requests",
-            ),
-            (
-                "selected serverless account is not in the uploaded vault",
-                "409 Conflict",
-            ),
-            (
-                "selected serverless account is cooling down",
-                "409 Conflict",
-            ),
-        ] {
-            assert_eq!(upstream_failure_status(&anyhow::anyhow!(reason)), status);
-        }
-        let err = anyhow::anyhow!("connection reset by peer at 14290ms");
-        assert_eq!(upstream_failure_status(&err), "502 Bad Gateway");
-    }
-
-    #[test]
-    fn includes_cause_and_redacts_secrets() {
-        let body = client_error_body("upstream 429 rate limited key sk-abc123 Bearer xyz");
-        assert!(body.contains("429 rate limited"));
-        assert!(!body.contains("sk-abc123"));
-        assert!(!body.contains("Bearer"));
-    }
-
-    #[test]
-    fn truncates_long_detail() {
-        let body = client_error_body(&"é".repeat(2000));
-        assert!(body.len() < 700);
-    }
-}
+mod client_error_body_tests;

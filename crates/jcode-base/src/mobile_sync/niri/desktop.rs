@@ -1,13 +1,14 @@
 //! Read-only niri IPC and local matching. Compositor data is deliberately
-//! Deserialize-only. Only the six fields of Layout can leave this module.
+//! Deserialize-only. Only the fields of Layout go on the wire.
 
-use super::{Layout, Placement};
+use super::{Layout, Placement, closures};
 use crate::{client_focus, id, process_title, recent_session_index};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::time::{Duration, timeout};
@@ -29,8 +30,49 @@ struct Window {
     pid: Option<u32>,
     workspace_id: Option<u64>,
     is_focused: bool,
+    focus_timestamp: Option<Timestamp>,
+    #[serde(skip)]
+    focused_at_ms: Option<NonZeroU64>,
     title: Option<String>,
     layout: Option<WindowLayout>,
+}
+
+#[derive(Deserialize)]
+struct Timestamp {
+    secs: u64,
+    nanos: u32,
+}
+
+/// CLOCK_MONOTONIC pauses during suspend. Convert an event only on first
+/// observation, not again with the new wall-clock offset after wake. Keep
+/// only timestamps still visible in Niri, not window IDs or session details.
+#[derive(Default)]
+pub(super) struct FocusTimes(BTreeMap<Duration, NonZeroU64>);
+
+impl FocusTimes {
+    fn observe(&mut self, windows: &mut [Window], monotonic: Duration, unix: Duration) {
+        let previous = std::mem::take(&mut self.0);
+        for window in windows {
+            window.focused_at_ms = window.focus_timestamp.as_ref().and_then(|ts| {
+                if ts.nanos >= 1_000_000_000 {
+                    return None;
+                }
+                let event = Duration::new(ts.secs, ts.nanos);
+                if event.is_zero() || event > monotonic {
+                    return None;
+                }
+                let time = previous.get(&event).copied().or_else(|| {
+                    let time = unix.checked_sub(monotonic - event)?;
+                    let Ok(millis) = time.as_millis().try_into() else {
+                        return None;
+                    };
+                    NonZeroU64::new(millis)
+                })?;
+                self.0.insert(event, time);
+                Some(time)
+            });
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -67,21 +109,40 @@ async fn query(path: &Path) -> Result<(Vec<Window>, Vec<Workspace>)> {
     }
 }
 
-pub(super) async fn snapshot(path: &Path) -> Result<Vec<Placement>> {
-    let (windows, workspaces) = timeout(Duration::from_secs(2), query(path)).await??;
+pub(super) async fn snapshot(
+    path: &Path,
+    focus: &mut FocusTimes,
+    tracker: &mut closures::Tracker,
+) -> Result<Vec<Placement>> {
+    let (mut windows, workspaces) = timeout(Duration::from_secs(2), query(path)).await??;
+    focus.observe(
+        &mut windows,
+        jcode_sys::monotonic_clock()?,
+        SystemTime::now().duration_since(UNIX_EPOCH)?,
+    );
     // Neither /proc nor the session index should block a daemon runtime thread.
-    tokio::task::spawn_blocking(move || {
-        let clients = client_focus::registered_clients()?
-            .into_iter()
-            .map(|(pid, session_id)| (session_id, client_focus::process_ancestry(pid)));
-        Ok(placements(&windows, &workspaces, clients, |id| {
+    let mut watches = std::mem::take(tracker);
+    let (sessions, updated) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let clients = client_focus::registered_clients()?;
+        let owners = clients
+            .iter()
+            .map(|(pid, session_id)| (session_id.clone(), client_focus::process_ancestry(*pid)));
+        let mut complete = true;
+        let mut sessions = placements(&windows, &workspaces, owners, |id| {
             recent_session_index::terminal_title(id).unwrap_or_else(|_| {
                 crate::logging::debug("Cannot load session title for niri placement");
+                complete = false;
                 None
             })
-        }))
+        });
+        if complete {
+            watches.observe(&mut sessions, &clients, chrono::Utc::now());
+        }
+        Ok((sessions, watches))
     })
-    .await?
+    .await??;
+    *tracker = updated;
+    Ok(sessions)
 }
 
 fn position(window: &Window, workspaces: &[Workspace], outputs: &BTreeSet<&str>) -> Option<Layout> {
@@ -105,6 +166,7 @@ fn position(window: &Window, workspaces: &[Workspace], outputs: &BTreeSet<&str>)
         workspace: coordinate(ws.idx)?,
         column: coordinate(column)?,
         row: coordinate(row)?,
+        focused_at_ms: window.focused_at_ms,
     })
 }
 
@@ -138,7 +200,7 @@ fn placements(
     windows: &[Window],
     workspaces: &[Workspace],
     clients: impl Iterator<Item = (String, Vec<u32>)>,
-    title: impl Fn(&str) -> Option<String>,
+    mut title: impl FnMut(&str) -> Option<String>,
 ) -> Vec<Placement> {
     // niri's workspace and window lists are unordered. Output names never go
     // on the wire. Sorting them gives a stable 1-based ordinal on each scan.
@@ -198,11 +260,22 @@ fn placements(
             // One session may be displayed by several clients. Prefer its
             // focused, then active window, with a deterministic tie-break.
             let best = sessions.entry(id).or_default();
-            *best = (*best).max(layout);
+            // The most recently focused copy can be on another workspace.
+            let last_focus = best
+                .and_then(|p| p.focused_at_ms)
+                .max(layout.and_then(|p| p.focused_at_ms));
+            *best = (*best).max(layout).map(|p| Layout {
+                focused_at_ms: last_focus,
+                ..p
+            });
         }
     }
     sessions
         .into_iter()
-        .map(|(session_id, layout)| Placement { session_id, layout })
+        .map(|(session_id, layout)| Placement {
+            session_id,
+            layout,
+            window_closed_at_ms: None,
+        })
         .collect()
 }

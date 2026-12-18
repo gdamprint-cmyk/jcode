@@ -452,6 +452,13 @@ pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
 }
 
 pub(super) fn handle_text_paste(app: &mut App, text: String) {
+    if app.pending_login.is_none()
+        && app.input.trim().is_empty()
+        && let Some(warning) = crate::provider_catalog::chat_key_warning(&text)
+    {
+        app.reject_chat_key(warning);
+        return;
+    }
     crate::logging::info(&format!(
         "Text paste: {} chars, {} lines",
         text.len(),
@@ -1496,6 +1503,10 @@ impl App {
             // campaign ownership is migrated as well.
             return self.schedule_overnight_poke_followup_if_needed();
         }
+        if self.poke_timing.guard.stopped(&self.session.messages) {
+            self.push_display_message(DisplayMessage::system(crate::todo::TOOL_FREE_POKE_NOTICE));
+            return false;
+        }
         self.schedule_auto_poke_followup_after_response(final_response_delivered)
             || (!self.all_open_todos_are_paused()
                 && self.schedule_overnight_poke_followup_if_needed())
@@ -1860,10 +1871,7 @@ impl App {
         self.push_display_message(DisplayMessage::system(
             crate::todo::followup::incomplete_poke_notice(incomplete.len()),
         ));
-        // Auto-poke previously had no log trail, so a continuation that was
-        // queued but never dispatched looked identical in the logs to a silent
-        // model. Emit a decision line on every arm so the queue -> send handoff
-        // can be correlated with "Sending queued continuation message".
+        // Match this decision with the queued continuation dispatch in the log.
         crate::logging::info(&format!(
             "AUTO_POKE_DECISION action=queue_continuation incomplete={} queued_before={} is_processing={} pending_turn={}",
             incomplete.len(),
@@ -2063,11 +2071,7 @@ pub(super) fn route_prompt_to_new_session_local(app: &mut App) -> bool {
 }
 
 pub(super) fn handle_alternate_enter(app: &mut App) {
-    if app.pending_login.is_some() {
-        app.submit_input();
-        return;
-    }
-    if try_queue_command(app) {
+    if app.intercept_login_or_chat_key() || try_queue_command(app) {
         return;
     }
 
@@ -2931,8 +2935,7 @@ pub(super) fn handle_global_control_shortcuts(
 }
 
 pub(super) fn handle_enter(app: &mut App) -> bool {
-    if app.pending_login.is_some() {
-        app.submit_input();
+    if app.intercept_login_or_chat_key() {
         return true;
     }
     promote_dropped_images(app);
@@ -3847,10 +3850,14 @@ impl App {
 
     /// Submit input - just sets up message and flags, processing happens in next loop iteration
     pub(super) fn submit_input(&mut self) {
-        let command = expand_paste_placeholders(self, &self.input)
-            .trim()
-            .to_string();
-        if !super::commands_cloud::check_cloud_handoff_input(self, &command) {
+        let command = expand_paste_placeholders(self, &self.input);
+        if self.pending_login.is_none()
+            && let Some(warning) = crate::provider_catalog::chat_key_warning(&command)
+        {
+            self.reject_chat_key(warning);
+            return;
+        }
+        if !super::commands_cloud::check_cloud_handoff_input(self, command.trim()) {
             return;
         }
         if self.cloud_handoff_blocks_work()

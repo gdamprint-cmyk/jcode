@@ -113,6 +113,7 @@ mod remote;
 mod remote_header_hint;
 mod remote_notifications;
 mod replay;
+mod serverless_recovery;
 mod serverless_serving;
 mod timed_loop;
 pub use replay::ReplayFacts;
@@ -367,6 +368,7 @@ struct ModelPickerBuildContext {
     current_provider: String,
     remote_provider_name: Option<String>,
     current_api_method: Option<String>,
+    serverless_account_key: Option<String>,
     current_effort: Option<String>,
     /// Server-reported ladder for a remote session, already normalized to
     /// `&'static str` values. `None` lets the builder fall back to name
@@ -389,6 +391,7 @@ struct ModelPickerCacheSignature {
     is_remote: bool,
     provider_name: String,
     current_model: String,
+    serverless_account_key: Option<String>,
     config_default_model: Option<String>,
     config_default_provider: Option<String>,
     reasoning_effort: Option<String>,
@@ -427,6 +430,14 @@ struct PendingProviderFailover {
     prompt: crate::provider::ProviderFailoverPrompt,
     deadline: Instant,
     remote_resend: Option<FallbackResendPayload>,
+}
+
+#[derive(Debug, Clone)]
+struct AutomaticFailoverAttempt {
+    /// A quota failure exhausts a login, not just one of its models. The
+    /// first failed account is not itself a target and must be remembered too.
+    exhausted_account: Option<String>,
+    target: String,
 }
 
 /// An interactive "switch to the next best model/method and resend" offer shown
@@ -596,6 +607,8 @@ pub struct RunResult {
     pub update_session: Option<String>,
     /// Session ID to restart (exec into current binary, no build)
     pub restart_session: Option<String>,
+    /// Resume the same saved conversation on the local daemon, not its serverless socket.
+    pub restart_local_session: Option<String>,
     /// Idle hibernation exited the client: wait for a key, then resume this session
     pub hibernate_session: Option<String>,
     /// After `/cloud` or `/local`: exec into the session at its new location.
@@ -1163,11 +1176,13 @@ pub struct App {
     pending_provider_failover: Option<PendingProviderFailover>,
     /// Automatic targets attempted for the logical user turn, including held
     /// resends. Never reset this merely because a retry starts a new API call.
-    automatic_failover_targets: Vec<String>,
+    automatic_failover_targets: Vec<AutomaticFailoverAttempt>,
     automatic_failover_stopped: bool,
     // Interactive "switch to next best model/method and resend" offer surfaced
     // after a provider turn error; accepted with a keypress.
     pending_fallback_offer: Option<PendingFallbackOffer>,
+    // A local resume is tied to the failed session, never to a resend payload.
+    local_resume_offer: Option<String>,
     // Remote sessions: the failed turn payload staged by an accepted fallback
     // offer, dispatched once the server confirms the route switch.
     pending_fallback_resend: Option<FallbackResendPayload>,
@@ -1249,6 +1264,7 @@ pub struct App {
     pending_background_client_reload: Option<(String, crate::bus::ClientMaintenanceAction)>,
     // Restart: if set, exec into current binary with this session ID (no build)
     restart_requested: Option<String>,
+    restart_local_requested: Option<String>,
     // Exit-mode idle hibernation: quit and leave a waiter that resumes this session
     hibernate_exit_requested: Option<String>,
     // `/cloud` or `/local` finished: reattach at the new location on quit.
@@ -1326,10 +1342,6 @@ pub struct App {
     /// to target the agent repair brief (`jcode auth-test --provider X`). `None`
     /// when unknown.
     onboarding_import_failed_provider: Option<String>,
-    /// Whether the user explicitly committed a choice on the onboarding
-    /// "Telemetry settings" page. When true, the post-login default write is
-    /// skipped so it cannot clobber an explicit "send everything" opt-in.
-    onboarding_telemetry_choice_made: bool,
     /// Pending first-run model-validation request for the new-session screen.
     /// In remote/client mode the live default model is reported by the server
     /// asynchronously, so we record that a validation is wanted and let the

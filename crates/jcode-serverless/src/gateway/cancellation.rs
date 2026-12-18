@@ -134,6 +134,9 @@ impl LiveTurnProgress {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InterleaveRequest {
     pub content: String,
+    /// Client input can be typed or voice input, never a machine notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_role: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,9 +191,12 @@ pub enum LiveTurnEvent {
     Todos {
         payload: String,
     },
-    /// A client interleave was injected into the remote agent loop.
+    /// A human interleave or a machine notice was injected remotely.
     Interleaved {
         content: String,
+        /// New gateways send `user` for typed input. Missing means legacy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_role: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         client_ids: Vec<String>,
     },
@@ -467,38 +473,29 @@ impl TurnCancellations {
         })
     }
 
-    /// Register a turn, first cancelling any turn already active for the
-    /// session. Used when the submitting client knows the existing turn is
-    /// orphaned (its local server restarted, so nobody awaits its response).
-    /// Waits briefly for the stale turn to unwind before registering.
+    /// Only retire the named predecessor. Never chase a new owner that won
+    /// registration while the predecessor was unwinding.
     pub(super) async fn register_superseding(
         self: &Arc<Self>,
         tenant: &str,
         session: &str,
         token: &str,
+        previous: &str,
     ) -> Result<ActiveTurn> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match self.register(tenant, session, token) {
-                Ok(active) => return Ok(active),
-                Err(error) if tokio::time::Instant::now() >= deadline => return Err(error),
-                Err(_) => {}
-            }
-            // The registry owns the only sender. Subscribe under its lock
-            // so removal cannot race the wait. Repeated Stop is not removal.
-            let mut stale =
-                {
-                    let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-                    let Some((signal, _)) = state.active.iter().find_map(|((t, s, _), entry)| {
-                        (t == tenant && s == session).then_some(entry)
-                    }) else {
-                        continue;
-                    };
-                    signal.send_replace(true);
-                    signal.subscribe()
-                };
+        let stale = {
+            let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            let key = crate::isolation::turn_key(tenant, session, previous);
+            state.active.get(&key).map(|(signal, _)| {
+                signal.send_replace(true);
+                signal.subscribe()
+            })
+        };
+        // Removal drops the only sender. A repeated Stop is not removal.
+        if let Some(mut stale) = stale {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             while let Ok(Ok(())) = tokio::time::timeout_at(deadline, stale.changed()).await {}
         }
+        self.register(tenant, session, token)
     }
 
     /// Only for the authenticated admin transcript. Never return the turn token.
@@ -686,6 +683,21 @@ pub(super) async fn handle_interleave(
     if request.content.trim().is_empty() && request.images.is_empty() {
         return respond(stream, "400 Bad Request", "text/plain", b"empty interleave").await;
     }
+    if let Some(warning) = jcode_provider_metadata::chat_key_warning(&request.content) {
+        return respond(stream, "400 Bad Request", "text/plain", warning.as_bytes()).await;
+    }
+    if !matches!(
+        request.display_role.as_deref(),
+        None | Some("user" | "jarvis_user")
+    ) {
+        return respond(
+            stream,
+            "400 Bad Request",
+            "text/plain",
+            b"invalid interleave role",
+        )
+        .await;
+    }
     let registry = Arc::clone(
         &metrics
             .lock()
@@ -792,6 +804,7 @@ mod tests {
         let registry = Arc::new(TurnCancellations::default());
         let request = |text: &str| InterleaveRequest {
             content: text.into(),
+            display_role: Some("jarvis_user".into()),
             images: Vec::new(),
             client_id: Some("c1".into()),
         };
@@ -970,6 +983,7 @@ mod tests {
         let _other = registry.register("b", "s", "t").unwrap();
         let message = |text: &str| InterleaveRequest {
             content: text.into(),
+            display_role: None,
             images: vec![],
             client_id: None,
         };
@@ -1013,7 +1027,7 @@ mod tests {
         });
         let start = tokio::time::Instant::now();
         let next = registry
-            .register_superseding("a", "s", "new")
+            .register_superseding("a", "s", "new", "old")
             .await
             .unwrap();
         unwind.await.unwrap();
@@ -1021,7 +1035,15 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert!(
             registry
-                .register_superseding("a", "s", "later")
+                .register_superseding("a", "s", "later", "old")
+                .await
+                .is_err()
+        );
+        assert!(!*next.signal.borrow());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(
+            registry
+                .register_superseding("a", "s", "later", "new")
                 .await
                 .is_err()
         );

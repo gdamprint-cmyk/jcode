@@ -687,6 +687,7 @@ async fn client_initiated_turn_fans_out_stream_and_terminal_events_to_live_attac
     let mut processing_task = None;
 
     start_processing_message(
+        None,
         ProcessingMessage {
             inline_html: false,
             jarvis_voice: false,
@@ -914,6 +915,7 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
     let initial_messages = agent.lock().await.message_count();
     let other_connection = agent.lock().await.claim_server_turn().unwrap();
     start_processing_message(
+        None,
         ProcessingMessage {
             inline_html: false,
             jarvis_voice: false,
@@ -982,6 +984,7 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
         assert!(state.session_id.is_none());
         assert!(state.task.is_none());
         start_processing_message(
+            None,
             message,
             session_id,
             &mut state,
@@ -1232,6 +1235,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
         let (swarm_event_tx, _) = broadcast::channel(8);
 
         start_processing_message(
+            None,
             ProcessingMessage {
                 inline_html: false,
                 jarvis_voice: false,
@@ -1295,6 +1299,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
         // real content is stripped and the content runs as a new prompt (see
         // delivered_replay_is_reminder_only), so it is not a no-op.
         start_processing_message(
+            None,
             ProcessingMessage {
                 inline_html: false,
                 jarvis_voice: false,
@@ -1361,6 +1366,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                 )?;
             }
             start_processing_message(
+                None,
                 ProcessingMessage {
                     inline_html: false,
                     jarvis_voice: false,
@@ -1457,6 +1463,7 @@ fn reload_starting_rejects_new_turns_for_multiple_sessions() {
             let mut processing_task = None;
 
             start_processing_message(
+                None,
                 ProcessingMessage {
                     inline_html: false,
                     jarvis_voice: false,

@@ -5,10 +5,8 @@ use jcode_session_types::{ResponseStats, StoredMessage};
 
 pub(super) fn is_user_prompt(message: &StoredMessage) -> bool {
     matches!(message.role, Role::User)
-        && message.display_role.is_none()
+        && jcode_session_types::transcript::is_human(super::super::display_role(message))
         && !super::is_internal_system_reminder(message)
-        && !super::is_auto_poke_user_message(message)
-        && !super::super::is_scheduled_task_message(message)
         && message.content.iter().any(|block| match block {
             ContentBlock::Text { text, .. } => {
                 !text.trim().is_empty() && super::parse_attached_image_label(text).is_none()

@@ -285,10 +285,15 @@ impl Agent {
         selection: &crate::provider::RouteSelection,
         source: crate::provider::ProviderModelSelectionSource,
     ) -> Result<()> {
-        self.provider.set_route_selection(selection)?;
+        if matches!(source, crate::provider::ProviderModelSelectionSource::Auth) {
+            self.provider.set_onboarding_route(selection)?;
+        } else {
+            self.provider.set_route_selection(selection)?;
+        }
         let resolved_model = self.provider.model();
         self.session.provider_key = Some(selection.runtime_key.stable_id());
         self.session.pin_route(selection.api_method.clone());
+        self.session.allow_model_fallback = self.provider.automatic_model_fallback();
         self.session.model = Some(self.provider_model());
         let event = crate::provider::ProviderStateEvent::selected_model(source, resolved_model);
         self.provider_runtime_state.apply(event);
@@ -313,6 +318,11 @@ impl Agent {
         automatic_source: Option<&str>,
     ) -> Result<()> {
         crate::provider::set_model_with_auth_refresh(self.provider.as_ref(), model)?;
+        if self.unresolved_relay_route() {
+            // A successful manual choice replaces the unavailable relay pin,
+            // even when the local provider does not expose an active method.
+            self.session.route_api_method = None;
+        }
         let resolved_model = self.provider.model();
         if let Some(method) = automatic_source {
             self.provider

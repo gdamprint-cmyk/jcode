@@ -52,6 +52,18 @@ pub use jcode_build_support::{
     write_dev_binary_source_metadata, write_staged_version,
 };
 pub use jcode_build_support::{
-    LinuxReleaseStatus, dispatch_linux_prerelease, linux_prerelease_candidate,
-    linux_release_status_path, read_linux_release_status, read_linux_release_status_from,
+    LinuxReleaseStatus, SelfDevRelease, dispatch_linux_prerelease, is_selfdev_test_session,
+    linux_prerelease_candidate, linux_release_status_path, read_linux_release_status,
+    read_linux_release_status_from,
 };
+
+pub fn selfdev_release_candidate<'a>(
+    repo: &'a std::path::Path,
+    source: &'a SourceState,
+    session_id: &str,
+) -> Option<SelfDevRelease<'a>> {
+    // A resumed debug session can outlive the process that set JCODE_TEST_SESSION.
+    SelfDevRelease::candidate(repo, source).filter(|_| {
+        !crate::session::Session::load_startup_stub(session_id).is_ok_and(|s| s.is_debug)
+    })
+}

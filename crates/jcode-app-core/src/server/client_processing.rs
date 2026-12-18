@@ -193,8 +193,10 @@ mod delivered_replay_tests {
     }
 }
 
+/// Return true when an already echoed input was reused on a new route.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn start_processing_message(
+    retry: Option<&mut account_retry::AccountRetry>,
     message: ProcessingMessage,
     client_session_id: &str,
     state: &mut ProcessingState<'_>,
@@ -203,24 +205,15 @@ pub(super) async fn start_processing_message(
     processing_done_tx: &mpsc::UnboundedSender<ProcessingCompletion>,
     client_terminal_env: Vec<(String, String)>,
     swarm: &SwarmStatusRefs<'_>,
-) {
-    let ProcessingMessage {
-        inline_html,
-        jarvis_voice,
-        id,
-        content,
-        images,
-        mut system_reminder,
-        active_skill,
-        server_failover,
-    } = message;
+) -> bool {
+    let id = message.id;
     if server_reload_starting() {
         crate::logging::info(&format!(
             "Rejecting new message for session {} because server reload is starting",
             client_session_id
         ));
         let _ = client_event_tx.send(ServerEvent::Reloading { new_socket: None });
-        return;
+        return false;
     }
 
     if *state.client_is_processing {
@@ -229,7 +222,7 @@ pub(super) async fn start_processing_message(
             message: "Already processing a message".to_string(),
             retry_after_secs: None,
         });
-        return;
+        return false;
     }
 
     // Serialize recovery acceptance with the agent lock across connections.
@@ -261,9 +254,38 @@ pub(super) async fn start_processing_message(
                 message: error.to_string(),
                 retry_after_secs: None,
             });
-            return;
+            return false;
         }
     };
+    let attempt = match retry {
+        Some(retry) => match retry.begin(&agent_guard, &message) {
+            Ok(attempt) => attempt,
+            Err(error) => {
+                if let Err(error) = client_event_tx.send(ServerEvent::Error {
+                    id,
+                    message: error.to_string(),
+                    retry_after_secs: None,
+                }) {
+                    crate::logging::debug(&format!(
+                        "Client disconnected before account retry error delivery: {error}"
+                    ));
+                }
+                return false;
+            }
+        },
+        None => None,
+    };
+    let reuse = attempt.as_ref().is_some_and(|a| a.reuse);
+    let ProcessingMessage {
+        inline_html,
+        jarvis_voice,
+        id,
+        content,
+        images,
+        mut system_reminder,
+        active_skill,
+        server_failover,
+    } = message;
     let reminder_already_delivered = match system_reminder.as_deref() {
         Some(reminder) => {
             match super::super::reload_recovery::is_delivered_continuation(
@@ -289,7 +311,7 @@ pub(super) async fn start_processing_message(
                 client_session_id, id
             ));
             let _ = client_event_tx.send(ServerEvent::Done { id });
-            return;
+            return false;
         }
         // After a reload the client combines a queued user follow-up with the
         // reload continuation reminder into one send. Only the reminder is a
@@ -311,7 +333,7 @@ pub(super) async fn start_processing_message(
             message: format!("Skill '{skill_name}' is not installed on the server"),
             retry_after_secs: None,
         });
-        return;
+        return false;
     }
 
     if let Some(reminder) = system_reminder.as_deref()
@@ -394,6 +416,7 @@ pub(super) async fn start_processing_message(
                     system_reminder,
                     event_tx,
                     server_failover,
+                    reuse,
                     jarvis_voice.then_some(crate::session::StoredDisplayRole::JarvisUser),
                 ),
             ),
@@ -431,8 +454,16 @@ pub(super) async fn start_processing_message(
         let _ = tx.send(ServerEvent::StatusDetail {
             detail: crate::protocol::turn_step_detail("waiting for agent to release session"),
         });
+        let mut retry_ready = false;
         let (completion_report, push_body, push_title, push_dir, push_prompt) = {
             let agent = report_agent.lock().await;
+            if let (Some(attempt), Err(error)) = (attempt, &result) {
+                retry_ready = attempt.failed(
+                    &agent,
+                    start_message_index,
+                    &crate::util::format_error_chain(error),
+                );
+            }
             let session = agent.session_for_split();
             let plan = crate::agents_status::plan_title(&push_session_id);
             let title = crate::mobile_sync::synced_session_title(session, plan.as_deref())
@@ -498,6 +529,21 @@ pub(super) async fn start_processing_message(
                 ),
             }
         }
+        // The initial History can omit detailed routes. A fast gateway rejection
+        // can beat GetModelCatalog, leaving no named account to switch to. Put
+        // the local snapshot ahead of that error on the same ordered channel.
+        // Never hold the agent lock or delay an error on a slow catalog build.
+        if retry_ready
+            && let Ok(Some(catalog)) = tokio::time::timeout(
+                Duration::from_millis(250),
+                try_available_models_catalog_offloaded(&report_agent),
+            )
+            .await
+            && let Some(event) = catalog.live_event()
+            && tx.send(event.clone()).is_err()
+        {
+            crate::logging::debug("Client disconnected before account retry catalog delivery");
+        }
         // Keep the terminal event on the same ordered fanout channel as the
         // stream. Sending it later from the owning client's event loop could
         // race ahead of the final MessageEnd for newly attached clients.
@@ -546,6 +592,7 @@ pub(super) async fn start_processing_message(
         events.finish().await;
         drop(turn_lease);
     });
+    reuse
 }
 
 pub(super) async fn cancel_processing_message(

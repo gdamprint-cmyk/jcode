@@ -94,6 +94,7 @@ struct SyncMemory {
     scope: (PathBuf, u64, String, u64),
     failures: BTreeMap<String, FailedSession>,
     journals: journal::Cache,
+    todos: todo_payload::Watch,
 }
 
 struct FailedSession {
@@ -321,9 +322,9 @@ struct UploadBody<'a> {
     /// Cumulative built-in edit counters from `sessions/edit-stats/<id>.json`.
     #[serde(skip_serializing_if = "Option::is_none")]
     edit_stats: Option<serde_json::Value>,
-    /// Session todo list, so the phone can render todo dots for synced rows.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    todos: Option<&'a serde_json::value::RawValue>,
+    /// Top-level todos, plan intent and (for compact snapshots) exact progress.
+    #[serde(flatten)]
+    todos: Option<&'a todo_payload::Snapshot>,
     messages: &'a [WireMessage],
 }
 
@@ -476,6 +477,13 @@ fn commit_progress(generation: u64, updates: &BTreeMap<String, SessionProgress>)
 
 pub fn is_enabled() -> bool {
     load_state_snapshot().enabled
+}
+
+/// Pollers need two flags from the same current read, not an owned copy of
+/// every session's upload progress in every per-run server.
+pub(crate) fn phone_messages_enabled() -> bool {
+    let state = load_state_snapshot();
+    state.enabled && !state.phone_messages_off
 }
 
 fn sync_still_enabled(generation: u64) -> bool {
@@ -938,6 +946,7 @@ pub async fn sync_once(client: &reqwest::Client) -> Result<SyncReport> {
     sync_pass(client, true).await
 }
 
+pub(crate) mod commits;
 mod scheduler;
 
 async fn sync_pass(client: &reqwest::Client, reconcile: bool) -> Result<SyncReport> {

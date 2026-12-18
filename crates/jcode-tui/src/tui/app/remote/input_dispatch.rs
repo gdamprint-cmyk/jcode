@@ -121,6 +121,7 @@ pub(in crate::tui::app) async fn begin_remote_send_with_origin(
         app.cloud_recovery_auto_pending = false;
     }
     app.current_message_id = Some(msg_id);
+    app.local_resume_offer = None;
     app.deferred_stream_done_id = None;
     app.is_processing = true;
     app.status = ProcessingStatus::Sending;
@@ -533,6 +534,9 @@ fn queue_transcript_input(app: &mut App) {
 }
 
 fn submit_transcript_input(app: &mut App) {
+    if app.intercept_login_or_chat_key() {
+        return;
+    }
     // An armed new-session prompt takes precedence over steering or queueing.
     if input::route_prompt_to_new_session_local(app) {
         return;
@@ -551,6 +555,9 @@ async fn submit_remote_transcript_input(
     app: &mut App,
     remote: &mut RemoteConnection,
 ) -> Result<()> {
+    if app.intercept_login_or_chat_key() {
+        return Ok(());
+    }
     input::promote_dropped_images(app);
     if let Some(reason) = remote.video_send_error(&app.pending_images) {
         app.push_display_message(DisplayMessage::error(reason));

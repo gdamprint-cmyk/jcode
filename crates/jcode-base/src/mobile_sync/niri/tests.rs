@@ -24,26 +24,27 @@ async fn disabled_signed_out_cloud_and_secondary_reporters_never_open_niri() {
     let home = tempfile::tempdir().unwrap();
     let _home = EnvVarGuard::set("JCODE_HOME", home.path());
     let _key = EnvVarGuard::remove("JCODE_API_KEY");
+    let mut focus = desktop::FocusTimes::default();
     let no_socket = home.path().join("not-running");
-    report_while_owner(&no_socket).await.unwrap();
+    report_while_owner(&no_socket, &mut focus).await.unwrap();
     save_state(&MobileSyncState {
         enabled: true,
         ..Default::default()
     })
     .unwrap();
-    report_while_owner(&no_socket).await.unwrap();
+    report_while_owner(&no_socket, &mut focus).await.unwrap();
     let _key = EnvVarGuard::set("JCODE_API_KEY", "fixture");
     let cloud = EnvVarGuard::set("JCODE_CLOUD_MACHINE", "1");
-    report_while_owner(&no_socket).await.unwrap();
+    report_while_owner(&no_socket, &mut focus).await.unwrap();
     drop(cloud);
     set_phone_messages_off(true).unwrap();
-    report_while_owner(&no_socket).await.unwrap();
+    report_while_owner(&no_socket, &mut focus).await.unwrap();
     set_phone_messages_off(false).unwrap();
     let owner = locks::try_layout_lock(home.path()).unwrap().unwrap();
-    report_while_owner(&no_socket).await.unwrap();
+    report_while_owner(&no_socket, &mut focus).await.unwrap();
     drop(owner);
     // The enabled, signed-in owner is the only one reaching the missing socket.
-    assert!(report_while_owner(&no_socket).await.is_err());
+    assert!(report_while_owner(&no_socket, &mut focus).await.is_err());
 }
 
 #[tokio::test]
@@ -61,15 +62,31 @@ async fn layout_only_wire_batches_and_rechecks_account_and_opt_out() {
     };
     save_state(&enabled).unwrap();
     let initial = generation().await.unwrap().unwrap();
-    let layout = json!({"workspace":2,"column":7,"row":3,"focused":false,"active":true,"output":1});
+    let layout = json!({"workspace":2,"column":7,"row":3,"focused":false,"active":true,"output":1,"focused_at_ms":1_780_000_000_001_u64});
     let entries: Vec<_> = (0..91)
         .map(|i| Placement {
             session_id: format!("session_{i}"),
-            layout: (i != 0).then(|| serde_json::from_value(layout.clone()).unwrap()),
+            layout: (i > 1).then(|| serde_json::from_value(layout.clone()).unwrap()),
+            window_closed_at_ms: (i == 1).then_some(NonZeroU64::new(1_780_000_020_123).unwrap()),
         })
         .collect();
     let client = reqwest::Client::new();
-    let send = || upload(&client, &base, "fixture", "machine", &entries, initial);
+    let account = Account {
+        home: home.path().to_owned(),
+        base,
+        key: "fixture".into(),
+        enabled_at: initial,
+    };
+    let send = || async {
+        upload(
+            &client,
+            &account,
+            "machine",
+            &entries,
+            &mut closures::Tracker::default(),
+        )
+        .await
+    };
     timeout(Duration::from_secs(5), async {
         let (sent, ()) = tokio::join!(send(), async {
             for range in [0..90, 90..91] {
@@ -80,6 +97,8 @@ async fn layout_only_wire_batches_and_rechecks_account_and_opt_out() {
                 assert!(headers.contains("authorization: Bearer fixture\r\n"));
                 let sessions: Vec<_> = range.map(|i| if i == 0 {
                     json!({"session_id":"session_0"})
+                } else if i == 1 {
+                    json!({"session_id":"session_1", "window_closed_at_ms":1_780_000_020_123_u64})
                 } else {
                     json!({"session_id":format!("session_{i}"), "layout":layout})
                 }).collect();
@@ -87,15 +106,15 @@ async fn layout_only_wire_batches_and_rechecks_account_and_opt_out() {
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").await.unwrap();
             }
         });
-        sent.unwrap();
+        assert!(sent.unwrap());
         drop(listener);
         // Any stale attempt to upload would now fail with connection refused.
         let changed = EnvVarGuard::set("JCODE_API_KEY", "different-fixture");
-        send().await.unwrap();
+        assert!(!send().await.unwrap());
         drop(changed);
         save_state(&MobileSyncState::default()).unwrap();
-        send().await.unwrap();
+        assert!(!send().await.unwrap());
         save_state(&enabled).unwrap();
-        send().await.unwrap();
+        assert!(!send().await.unwrap());
     }).await.unwrap();
 }

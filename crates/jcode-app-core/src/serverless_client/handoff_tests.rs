@@ -69,6 +69,39 @@ async fn interleaves_wake_on_enqueue_without_a_timer_and_restore_unconfirmed_inp
 }
 
 #[test]
+fn interleave_confirmation_never_consumes_human_input_for_machine_notices() {
+    use jcode_agent_runtime::{SoftInterruptMessage, SoftInterruptSource as S};
+    let fwd = InterleaveForwarder::new(Default::default());
+    let text = crate::todo::SWARM_PARALLELISM_NUDGE_MESSAGE;
+    for (source, id) in [
+        (S::User, Some("first")),
+        (S::User, None),
+        (S::JarvisUser, None),
+    ] {
+        fwd.sent.lock().unwrap().push(SoftInterruptMessage {
+            content: text.into(),
+            images: vec![],
+            urgent: false,
+            source,
+            client_id: id.map(str::to_owned),
+        });
+    }
+    for role in ["system", "background_task", "file_activity"] {
+        fwd.confirm(text, Some(role), &["first".into()]);
+    }
+    fwd.confirm(text, None, &[]);
+    assert_eq!(fwd.sent.lock().unwrap().len(), 3);
+    fwd.confirm(
+        &format!("{text}\n\n{text}"),
+        Some("user"),
+        &["first".into()],
+    );
+    fwd.restore_unconfirmed();
+    assert_eq!(fwd.take_user_message().unwrap().source, S::JarvisUser);
+    assert!(fwd.take_user_message().is_none());
+}
+
+#[test]
 fn only_unambiguous_terminal_200_can_authorize_resume() {
     let id = uuid::Uuid::new_v4().to_string();
     let token = json!({"handoff":id}).to_string();
@@ -125,6 +158,7 @@ async fn after_submission(response: &[u8]) -> Result<String> {
     let server = async {
         let (mut socket, headers) = next_request(&listener).await;
         assert!(headers.starts_with("POST /v1/sessions/delivery/turn "));
+        assert!(!headers.contains(SUPERSEDE_STALE_TURN_HEADER));
         assert_eq!(
             header(&headers, CAPABILITIES_HEADER),
             "turns.v1,turns.recovery.v1"
@@ -449,7 +483,7 @@ async fn stop_during_handoff_prevents_continuation_submission() {
         native: None,
         progress_mode: conversation::ProgressMode::Stream,
         vault_sync: Default::default(),
-        supersede_stale: false,
+        supersede_stale: None,
         cancel: cancellation::register(
             &build_client(&gateway, None).unwrap(),
             &gateway,

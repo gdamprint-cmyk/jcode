@@ -19,7 +19,7 @@ pub struct TenantOpenAIProvider {
 /// plans lack the newest flagship but still serve older generations.
 const CHATGPT_PLAN_FALLBACK_MODELS: &[&str] = &[
     jcode_provider_core::DEFAULT_OPENAI_MODEL,
-    "gpt-6-luna",
+    jcode_provider_core::models::CHATGPT_PLAN_ALTERNATIVE,
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -32,7 +32,8 @@ pub(crate) fn is_chatgpt_plan_model_rejection(error: &str) -> bool {
     jcode_provider_core::recovery::turn_stop_lowercase(&lower).is_none()
         && !jcode_base::provider::is_transient_model_access_message(&lower)
         && (lower.contains("not supported when using codex with a chatgpt account")
-            || lower.contains("model_not_in_account"))
+            || lower.contains("model_not_in_account")
+            || lower.contains("model_not_in_accessible_catalog"))
 }
 
 impl Clone for TenantOpenAIProvider {
@@ -109,8 +110,10 @@ impl TenantOpenAIProvider {
             .or_else(|| OpenAIProvider::default_reasoning_effort_for_model(model))
     }
 
+    #[cfg(test)]
     fn request(&self, messages: &[ChatMessage], tools: &[ToolDefinition], system: &str) -> Value {
         self.request_for(&self.current_model(), messages, tools, system)
+            .0
     }
 
     fn request_for(
@@ -119,7 +122,7 @@ impl TenantOpenAIProvider {
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
         system: &str,
-    ) -> Value {
+    ) -> (Value, Option<persistent_reasoning::Fallback>) {
         let hosted = native_web_search::hosted_tools_with_config(
             &jcode_base::config::WebSearchConfig::default(),
             model,
@@ -150,7 +153,7 @@ impl TenantOpenAIProvider {
                 effort.to_owned()
             }
         });
-        let mut request = OpenAIProvider::build_response_request(
+        let request = OpenAIProvider::build_response_request(
             model,
             system.to_owned(),
             input,
@@ -163,8 +166,7 @@ impl TenantOpenAIProvider {
             None,
             None,
         );
-        OpenAIProvider::apply_client_budget(&mut request, messages, wire_effort.as_deref());
-        request
+        persistent_reasoning::finish_request(request, messages, &api_tools, wire_effort.as_deref())
     }
 }
 
@@ -177,7 +179,8 @@ impl Provider for TenantOpenAIProvider {
         system: &str,
         _resume: Option<&str>,
     ) -> Result<EventStream> {
-        let mut request = self.request(messages, tools, system);
+        let (mut request, mut persistent_fallback) =
+            self.request_for(&self.current_model(), messages, tools, system);
         let video = video::Turn::attach(&mut request, messages, self.spec.oauth, true)?;
         let first_model = openai_request_model(&request);
         // An account failover preference is not permission to switch models.
@@ -215,6 +218,7 @@ impl Provider for TenantOpenAIProvider {
                     tx.clone(),
                     Some(&endpoint),
                     video.as_ref(),
+                    persistent_fallback.take(),
                 )
                 .await;
                 let Some((provider, messages, tools, system)) = &retry_inputs else {
@@ -247,12 +251,18 @@ impl Provider for TenantOpenAIProvider {
                     return;
                 }
                 tried.push((*next).to_owned());
-                request = provider.request_for(next, messages, tools, system);
+                request = provider.request_for(next, messages, tools, system).0;
             };
             if let Err(error) = result {
+                let error = match error {
+                    OpenAIStreamFailure::TenantPlanRejected(_) => {
+                        anyhow::Error::new(jcode_provider_core::models::ChatGptModelUnavailable)
+                    }
+                    other => other.into_error(),
+                };
                 // A failed final send means the caller dropped its stream. There is
                 // no remaining consumer, and logging the provider error here may leak credentials.
-                drop(tx.send(Err(error.into_error())).await);
+                drop(tx.send(Err(error)).await);
             }
         });
         Ok(Box::pin(ReceiverStream::new(rx)))

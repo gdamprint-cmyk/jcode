@@ -38,6 +38,8 @@ mod kv_cache_miss_tests;
 
 #[path = "server_events/cache_miss.rs"]
 mod cache_miss;
+#[path = "server_events/soft_interrupt.rs"]
+mod soft_interrupt;
 use cache_miss::handle_kv_cache_miss;
 #[cfg(test)]
 #[path = "runtime_identity_tests.rs"]
@@ -1630,7 +1632,12 @@ fn handle_server_event_inner(
             let history_mcp_count = mcp_servers.len();
             let history_model = provider_model.clone();
 
-            if !crate::tui::is_ssh_remote()
+            // An owned daemon may wait for background work before it can
+            // upgrade. Once dispatch will only show a notice, accept History
+            // so a prompt held during attach can actually be sent.
+            if app.auto_server_reload
+                && app.server_auto_reload_attempts < MAX_AUTO_SERVER_RELOADS
+                && !crate::tui::is_ssh_remote()
                 && should_defer_history_for_runtime_identity(
                     server_has_update,
                     server_version.as_deref(),
@@ -2521,11 +2528,21 @@ fn handle_server_event_inner(
                     }
                     _ => None,
                 };
-                let expected_provider =
-                    jcode_provider_core::parse_provider_hint(&selection.provider_label);
-                let actual_provider = provider_name
-                    .as_deref()
-                    .and_then(jcode_provider_core::parse_provider_hint);
+                // The relay acknowledges the transport, not the catalog's
+                // display label (e.g. `OpenAI (work)`). Do not treat an
+                // unparseable label as permission to accept any provider.
+                let provider_matches = if app.is_serverless_session()
+                    && expected_credential == Some(ResolvedCredential::Oauth)
+                {
+                    provider_name.as_deref() == Some("serverless")
+                        && selection.account_label().is_some()
+                } else {
+                    let expected = jcode_provider_core::parse_provider_hint(&selection.provider_label);
+                    let actual = provider_name
+                        .as_deref()
+                        .and_then(jcode_provider_core::parse_provider_hint);
+                    expected.is_none_or(|provider| actual == Some(provider))
+                };
                 let matches = selection.model == model
                     && selection.account_label().is_none_or(|label| {
                         provider_oauth_account_label.as_deref() == Some(label)
@@ -2533,7 +2550,7 @@ fn handle_server_event_inner(
                     && expected_credential.is_none_or(|credential| {
                         resolved_credential == Some(credential)
                     })
-                    && expected_provider.is_none_or(|provider| actual_provider == Some(provider));
+                    && provider_matches;
                 (!matches).then(|| {
                     "The server did not confirm the requested failover model/account. Automatic resend stopped. Use /model to choose a route and resend.".to_string()
                 })
@@ -2583,8 +2600,8 @@ fn handle_server_event_inner(
                 // Neither a resume nor a first-frame hint is a model switch.
                 let had_provisional_facts =
                     std::mem::take(&mut app.remote_session_facts_provisional);
-                let model_actually_changed = !had_provisional_facts
-                    && app.remote_provider_model.as_deref() != Some(model.as_str());
+                let same_model = app.remote_provider_model.as_ref() == Some(&model);
+                let model_actually_changed = !had_provisional_facts && !same_model;
                 app.update_context_limit_for_model(&model, context_window);
                 app.remote_provider_model = Some(model.clone());
                 app.clear_remote_startup_phase();
@@ -2593,6 +2610,18 @@ fn handle_server_event_inner(
                 }
                 let automatic_failover = automatic_route.is_some();
                 if let Some(selection) = automatic_route {
+                    // Manual offers share the acknowledgement fence, but only
+                    // automatic switches record their target for this turn.
+                    if same_model
+                        && app.is_serverless_session()
+                        && app
+                            .automatic_failover_targets
+                            .last()
+                            .is_some_and(|attempt| attempt.target == selection.routed_model_spec())
+                        && let Some(account) = selection.account_label()
+                    {
+                        app.confirm_serverless_account_failover(account);
+                    }
                     app.session.route_api_method = Some(selection.api_method);
                 }
                 let acknowledged_provider = app
@@ -2882,7 +2911,7 @@ fn handle_server_event_inner(
             display_role,
             point,
             tools_skipped,
-            ..
+            client_ids,
         } => {
             crate::logging::info(&format!(
                 "REMOTE_INTERRUPT_EVENT_RECEIVED kind=soft_interrupt_injected session={:?} point={} display_role={:?} tools_skipped={:?} content_bytes={} content_chars={} pending_soft_interrupts={}",
@@ -2894,27 +2923,19 @@ fn handle_server_event_inner(
                 content.chars().count(),
                 app.pending_soft_interrupts.len()
             ));
-            let ops = app.stream_buffer.flush();
-            app.apply_stream_ops(ops);
-            if !app.streaming.streaming_text.is_empty() {
-                let duration = app.display_turn_duration_secs();
-                let flushed = app.take_streaming_text();
-                let flushed = app.collapse_reasoning_for_commit(flushed);
-                if !flushed.trim().is_empty() {
-                    app.push_display_message(DisplayMessage {
-                        role: "assistant".to_string(),
-                        content: flushed,
-                        tool_calls: vec![],
-                        duration_secs: duration,
-                        title: None,
-                        tool_data: None,
-                    });
-                }
-                app.push_turn_footer(duration);
-            }
-            let injected_images = app.mark_soft_interrupt_injected(&content);
-            let role = display_role.unwrap_or_else(|| "user".to_string());
-            if role == "background_task" {
+            soft_interrupt::flush_stream(app);
+            let role = soft_interrupt::display_role(display_role, &content, &client_ids);
+            let injected_images = if jcode_session_types::transcript::is_human(&role) {
+                app.mark_soft_interrupt_injected(&content)
+            } else {
+                Vec::new()
+            };
+            if matches!(role.as_str(), "system" | "background_task")
+                && let Some(swarm) =
+                    super::super::remote_notifications::swarm_delivery_display_message(&content)
+            {
+                app.push_display_message(swarm);
+            } else if role == "background_task" {
                 if let Some(completed) =
                     crate::message::parse_background_task_notification_markdown(&content)
                 {
@@ -2944,11 +2965,6 @@ fn handle_server_event_inner(
                         .unwrap_or_else(|| DisplayMessage::system(content.clone()));
                     app.push_display_message(row);
                 }
-            } else if let Some(swarm) =
-                super::super::remote_notifications::swarm_delivery_display_message(&content)
-            {
-                // Receipt and model delivery are distinct events.
-                app.push_display_message(swarm);
             } else if matches!(role.as_str(), "system" | "user")
                 && let Some(summary) = crate::todo::auto_poke_display_summary(&content)
             {

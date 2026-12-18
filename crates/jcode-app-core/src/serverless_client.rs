@@ -21,6 +21,7 @@ mod credential_lifecycle;
 use credential_lifecycle::reupload_local_vault;
 pub use credential_lifecycle::{exchange_grant, exchange_grant_with_routing};
 mod exact_route;
+mod in_flight;
 mod mobile_relay;
 pub use mobile_relay::bootstrap_mobile_relay;
 pub(crate) use mobile_relay::execution as mobile_execution;
@@ -305,10 +306,11 @@ pub async fn claim_feedback_invitation(session: &str) -> Result<bool> {
         "Invalid feedback request"
     );
     let url = optional_serverless_env(SERVERLESS_URL_ENV).context("Missing gateway URL")?;
+    let provider = jcode_env::var(SERVERLESS_PROVIDER_ENV)?;
     let lifecycle = credential_lifecycle::GrantLifecycle::new(
         url.clone(),
         jcode_env::var(SERVERLESS_GRANT_ENV)?,
-        jcode_env::var(SERVERLESS_PROVIDER_ENV)?,
+        provider.clone(),
         jcode_env::var(SERVERLESS_TENANT_ENV)?,
     );
     let request = build_client(&url, None)?
@@ -317,7 +319,7 @@ pub async fn claim_feedback_invitation(session: &str) -> Result<bool> {
             url.trim_end_matches('/')
         ))
         .timeout(Duration::from_secs(10))
-        .header(GRANT_HEADER, lifecycle.grant().await?);
+        .header(GRANT_HEADER, lifecycle.grant(&provider).await?);
     Ok(request.send().await?.error_for_status()?.json().await?)
 }
 
@@ -464,7 +466,7 @@ impl crate::provider::Provider for ServerlessGatewayProvider {
         // Bind the stream to the selected route before any await. A later call
         // or route switch can invalidate it even during grant/worker setup.
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamEvent>>(128);
-        let (selection, stream, worker) = {
+        let (mut selection, stream, worker) = {
             let selected = self.lock_selection();
             if let Some(local) = &self.inference {
                 let (stream, models) = live_relay::worker_stream(self, rx);
@@ -481,23 +483,27 @@ impl crate::provider::Provider for ServerlessGatewayProvider {
             .inference
             .as_ref()
             .is_some_and(|p| p.handles_tools_internally());
-        context.route = match &self.inference {
-            Some(local) => Some(jcode_serverless::gateway::TurnRoute {
+        let first_turn = !messages
+            .iter()
+            .any(|m| m.role == crate::message::Role::Assistant);
+        if let Some(local) = &self.inference {
+            context.route = Some(jcode_serverless::gateway::TurnRoute {
                 model: local.model(),
                 api_method: local.active_route_api_method(),
-            }),
-            None => selection.route,
-        };
+            });
+        }
         context.allow_account_failover = selection.allow_account_failover
             && crate::config::Config::load()
                 .provider
                 .same_provider_account_failover;
+        if self.inference.is_none() && selection.provider == "openai" {
+            context.allow_model_fallback = Some(selection.allow_model_fallback);
+        }
         context.retry_recoverable_rate_limits = selection.provider == "openai"
             || (selection.provider == "anthropic"
                 && crate::config::config()
                     .provider
                     .anthropic_retry_recoverable_rate_limits);
-        context.reasoning_effort = selection.reasoning_effort;
         let grant = self.grant.clone();
         let grant_lifecycle = self.grant_lifecycle.clone();
         // Application affinity is bound by set_session_id. A provider resume token
@@ -535,10 +541,16 @@ impl crate::provider::Provider for ServerlessGatewayProvider {
                         .unwrap_or_else(|e| e.into_inner())
                         .progress(p, &local_session);
                     for event in events {
-                        if let (Some(fwd), StreamEvent::SoftInterruptRelayed { content, .. }) =
-                            (&interleaves_fwd, &event)
+                        if let (
+                            Some(fwd),
+                            StreamEvent::SoftInterruptRelayed {
+                                content,
+                                display_role,
+                                client_ids,
+                            },
+                        ) = (&interleaves_fwd, &event)
                         {
-                            fwd.confirm(content);
+                            fwd.confirm(content, display_role.as_deref(), client_ids);
                         }
                         if forward_tx.send(Ok(event)).await.is_err() {
                             return;
@@ -547,6 +559,20 @@ impl crate::provider::Provider for ServerlessGatewayProvider {
                 }
             });
             let outcome = async {
+                if context.inference_binding.is_none() {
+                    routing_catalog::reconcile_openai_default(&mut selection, first_turn).await;
+                    if context.allow_account_failover
+                        && !mobile_relay::read_only()
+                        && routing_catalog::restrict_model_denials(
+                            &mut selection,
+                            &Self::vault_provider_keys(),
+                        )
+                    {
+                        context.allow_account_failover = false;
+                    }
+                    context.route = selection.route;
+                }
+                context.reasoning_effort = selection.reasoning_effort;
                 let native = NativeTurn {
                     execution: &execution,
                     generation,
@@ -744,6 +770,7 @@ impl crate::provider::Provider for ServerlessGatewayProvider {
         if selection.provider != next.provider
             || selection.route != next.route
             || selection.allow_account_failover != next.allow_account_failover
+            || selection.allow_model_fallback != next.allow_model_fallback
         {
             self.lock_serving().reset();
         }
@@ -791,6 +818,21 @@ impl crate::provider::Provider for ServerlessGatewayProvider {
 
     fn automatic_account_failover(&self) -> bool {
         self.inference.is_none() && self.lock_selection().allow_account_failover
+    }
+
+    fn automatic_model_fallback(&self) -> bool {
+        self.inference.is_none() && self.lock_selection().allow_model_fallback
+    }
+
+    fn set_automatic_model_fallback_for(&self, model: &str, method: Option<&str>) {
+        let mut selected = self.lock_selection();
+        if selected
+            .route
+            .as_ref()
+            .is_some_and(|r| r.model == model && r.api_method.as_deref() == method)
+        {
+            selected.allow_model_fallback = true;
+        }
     }
 
     fn set_account_failover_for(&self, model: &str, method: &str, enabled: bool) -> bool {
@@ -1074,9 +1116,8 @@ fn collect_local_byok_upload() -> (
     // API keys are collected separately and appended after OAuth account
     // slots: an API key must not shadow the user's subscription accounts.
     let api_keys = local_byok_api_keys();
-    // Saved multi-account logins: import a non-exhausted account as the
-    // primary slot and the rest as `<provider>#N` alternates the runtime
-    // rotates through on rate limits. Known-exhausted accounts go last.
+    // Keep the active login as the failover source even when it is exhausted.
+    // Only routing can check consent before choosing a healthier sibling.
     if let Ok(accounts) = crate::auth::claude::list_accounts() {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let usable: Vec<(String, String)> = accounts
@@ -1091,12 +1132,6 @@ fn collect_local_byok_upload() -> (
             "claude",
             crate::auth::claude::active_account_label(),
             usable,
-            |label| {
-                crate::usage::account_known_exhausted(
-                    crate::usage::MultiAccountProviderKind::Anthropic,
-                    label,
-                )
-            },
         );
     }
     if let Ok(accounts) = crate::auth::codex::list_accounts() {
@@ -1115,12 +1150,6 @@ fn collect_local_byok_upload() -> (
             "openai",
             crate::auth::codex::active_account_label(),
             usable,
-            |label| {
-                crate::usage::account_known_exhausted(
-                    crate::usage::MultiAccountProviderKind::OpenAI,
-                    label,
-                )
-            },
         );
     }
     if !creds.contains_key("anthropic")
@@ -1131,8 +1160,10 @@ fn collect_local_byok_upload() -> (
         creds.insert("anthropic".to_string(), c.access_token);
         keys.insert("anthropic".to_string(), "claude".to_string());
     }
+    // The bare `openai` account key selects ChatGPT OAuth in the vault.
+    // The generic Codex loader can also return a metered platform key.
     if !creds.contains_key("openai")
-        && let Ok(c) = crate::auth::codex::load_credentials()
+        && let Ok(c) = crate::auth::codex::load_oauth_credentials()
         && oauth_upload_is_live(c.expires_at, chrono::Utc::now().timestamp_millis())
         && !c.access_token.trim().is_empty()
     {
@@ -1175,7 +1206,6 @@ fn collect_local_byok_upload() -> (
 fn local_byok_api_keys() -> Vec<(String, String)> {
     [
         ("anthropic", "ANTHROPIC_API_KEY", "anthropic.env"),
-        ("openai", "OPENAI_API_KEY", "openai.env"),
         ("openrouter", "OPENROUTER_API_KEY", "openrouter.env"),
         ("gemini", "GEMINI_API_KEY", "gemini.env"),
     ]
@@ -1184,6 +1214,13 @@ fn local_byok_api_keys() -> Vec<(String, String)> {
         crate::provider_catalog::load_api_key_from_env_or_config(env_key, file)
             .map(|key| (provider.to_string(), key))
     })
+    // Resolve a single OpenAI key from the environment, /login, or a
+    // consented Codex auth.json, always through the metered slot path.
+    .chain(
+        crate::auth::codex::load_api_key_credentials()
+            .ok()
+            .map(|c| ("openai".to_string(), c.access_token)),
+    )
     .collect()
 }
 
@@ -1226,27 +1263,17 @@ fn provider_hidden(slot: &str, hidden: &[String]) -> bool {
     })
 }
 
-/// Order saved accounts (active first unless known exhausted, exhausted
-/// last) and insert them as `provider`, `provider#2`, `provider#3`, ...
+/// Put the active login first if present, preserving saved order for all others.
 fn insert_account_slots(
     creds: &mut HashMap<String, String>,
     keys: &mut HashMap<String, String>,
     provider: &str,
     pool_provider: &str,
     active: Option<String>,
-    accounts: Vec<(String, String)>,
-    exhausted: impl Fn(&str) -> bool,
+    mut accounts: Vec<(String, String)>,
 ) {
-    let mut ordered: Vec<(bool, bool, String, String)> = accounts
-        .into_iter()
-        .map(|(label, secret)| {
-            let is_active = active.as_deref() == Some(label.as_str());
-            (exhausted(&label), !is_active, label, secret)
-        })
-        .collect();
-    // Stable: non-exhausted before exhausted, then active before others.
-    ordered.sort_by_key(|(ex, not_active, _, _)| (*ex, *not_active));
-    for (_, _, label, secret) in ordered {
+    accounts.sort_by_key(|(label, _)| active.as_ref() != Some(label));
+    for (label, secret) in accounts {
         let pool_key = crate::auth::account_pool::account_key(pool_provider, Some(&label));
         append_slot(creds, keys, provider, secret, pool_key);
     }
@@ -1255,52 +1282,6 @@ fn insert_account_slots(
 #[cfg(test)]
 #[path = "account_slot_tests.rs"]
 mod account_slot_tests;
-
-/// Per-process count of hosted turns in flight, keyed by session.
-mod in_flight {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    fn map() -> &'static Mutex<HashMap<String, usize>> {
-        static MAP: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
-        MAP.get_or_init(Default::default)
-    }
-
-    pub(super) struct Guard(String);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(count) = map.get_mut(&self.0) {
-                *count -= 1;
-                if *count == 0 {
-                    map.remove(&self.0);
-                }
-            }
-        }
-    }
-
-    /// Returns the guard and whether this is the only in-flight turn.
-    pub(super) fn enter(session_id: &str) -> (Guard, bool) {
-        let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
-        let count = map.entry(session_id.to_string()).or_default();
-        *count += 1;
-        (Guard(session_id.to_string()), *count == 1)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        #[test]
-        fn only_sole_in_flight_turn_may_supersede() {
-            let (first, sole) = super::enter("in-flight-test");
-            assert!(sole);
-            let (_second, sole) = super::enter("in-flight-test");
-            assert!(!sole);
-            drop(first);
-            drop(_second);
-            assert!(super::enter("in-flight-test").1);
-        }
-    }
-}
 
 /// Execute a single turn on `POST /v1/sessions/<session_id>/turn`.
 pub async fn send_turn(
@@ -1622,7 +1603,9 @@ impl InterleaveForwarder {
     fn take_user_message(&self) -> Option<jcode_agent_runtime::SoftInterruptMessage> {
         use jcode_agent_runtime::SoftInterruptSource as S;
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let index = queue.iter().position(|m| m.source == S::User)?;
+        let index = queue
+            .iter()
+            .position(|m| matches!(m.source, S::User | S::JarvisUser))?;
         Some(queue.remove(index))
     }
 
@@ -1637,11 +1620,38 @@ impl InterleaveForwarder {
     }
 
     /// Mark a forwarded message as injected by the remote loop.
-    fn confirm(&self, content: &str) {
+    fn confirm(&self, content: &str, display_role: Option<&str>, client_ids: &[String]) {
+        use jcode_agent_runtime::SoftInterruptSource as S;
+        let source =
+            match crate::agent::Agent::relayed_display_role(content, display_role, client_ids) {
+                None => S::User,
+                Some(crate::session::StoredDisplayRole::JarvisUser) => S::JarvisUser,
+                Some(_) => return,
+            };
         let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
-        // The remote agent may merge several queued messages into one
-        // injection, so confirm every forwarded message it contains.
-        sent.retain(|m| !content.contains(m.content.as_str()));
+        // The remote agent can merge adjacent messages with a blank line.
+        // Consume each part only once, including id-less and image-only input.
+        let mut remaining = Some(content);
+        sent.retain(|m| {
+            if display_role.is_some() && m.source != source {
+                return true;
+            }
+            let identified = m.client_id.as_ref().map(|id| client_ids.contains(id));
+            if identified == Some(false) && (display_role.is_some() || !client_ids.is_empty()) {
+                return true;
+            }
+            if let Some(suffix) = remaining.and_then(|s| s.strip_prefix(&m.content)) {
+                if suffix.is_empty() {
+                    remaining = None;
+                    return false;
+                }
+                if let Some(rest) = suffix.strip_prefix("\n\n") {
+                    remaining = Some(rest);
+                    return false;
+                }
+            }
+            identified != Some(true)
+        });
     }
 
     fn restore_unconfirmed(&self) {
@@ -1674,6 +1684,15 @@ impl InterleaveForwarder {
                     .timeout(Duration::from_secs(10))
                     .json(&jcode_serverless::gateway::InterleaveRequest {
                         content: message.content.clone(),
+                        display_role: Some(
+                            if message.source
+                                == jcode_agent_runtime::SoftInterruptSource::JarvisUser
+                            {
+                                "jarvis_user".into()
+                            } else {
+                                "user".into()
+                            },
+                        ),
                         images: message.images.clone(),
                         client_id: message.client_id.clone(),
                     });

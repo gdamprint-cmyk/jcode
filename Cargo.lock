@@ -3681,7 +3681,7 @@ checksum = "92ecc6618181def0457392ccd0ee51198e065e016d1d527a7ac1b6dc7c1f09d2"
 
 [[package]]
 name = "jcode"
-version = "1.10.0"
+version = "1.10.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4701,6 +4701,7 @@ dependencies = [
  "jcode-env",
  "jcode-protocol",
  "jcode-provider-core",
+ "jcode-provider-metadata",
  "jcode-tool-types",
  "reqwest 0.12.28",
  "rustix 1.1.3",

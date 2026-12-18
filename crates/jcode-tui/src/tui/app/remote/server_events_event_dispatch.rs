@@ -252,7 +252,11 @@ pub(in crate::tui::app) fn handle_server_event(
         }
         return false;
     }
-    let redraw = handle_server_event_inner(app, event, remote);
+    let is_error = matches!(&event, ServerEvent::Error { .. });
+    let mut redraw = handle_server_event_inner(app, event, remote);
+    if is_error {
+        redraw |= app.offer_local_resume();
+    }
     if let Some(identity) = identity
         && terminal
     {
@@ -314,12 +318,16 @@ pub(super) fn hosted_route_rejection(message: &str) -> Option<&'static str> {
     let (_, failure) = message.split_once("turn failed (")?;
     let (_, detail) = failure.split_once("): turn execution or persistence failed: ")?;
     match detail.trim() {
+        "None of the accounts enabled for automatic switching are available. Check /account for usage and reset times, or select an account with /model."
+        | "no BYOK pool account currently available" => Some(
+            "Jcode received your message, but no account in the automatic pool is available. Check /account for reset times or select another account with /model.",
+        ),
         "selected serverless account is cooling down" => Some(
-            "Jcode received your message, but this account is temporarily unavailable. Wait for it to recover or choose another account with /model.",
+            "Jcode received your message, but this account is temporarily unavailable. Changing models on the same account won't clear the cooldown. Check /account or choose another account with /model.",
         ),
-        "selected serverless account has exhausted its usage quota" => Some(
-            "Jcode received your message, but this account is out of quota. Check /account for the reset or choose another account with /model.",
-        ),
+        "selected serverless account has exhausted its usage quota" => {
+            Some(App::HOSTED_QUOTA_NOTICE)
+        }
         detail
             if detail.starts_with("OpenAI API error 400 ")
                 && detail.contains("not supported when using Codex with a ChatGPT account") =>
