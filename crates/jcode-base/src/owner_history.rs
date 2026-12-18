@@ -237,12 +237,13 @@ fn read_message(raw: &str) -> Option<(String, String, NaiveDate, i64)> {
     {
         return None;
     }
-    Some((
-        id.to_owned(),
-        text.split_whitespace().collect::<Vec<_>>().join(" "),
-        date,
-        when.timestamp_millis(),
-    ))
+    // Keep the raw check above for line-oriented roles, then screen exactly
+    // the normalized representation used by both indexing and verified reads.
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat != text && PRIVATE.is_match(&flat) {
+        return None;
+    }
+    Some((id.to_owned(), flat, date, when.timestamp_millis()))
 }
 
 const STOP: &str = "а в на у тут мы был была было были будет уже как они там от за сам нет и что мне какой какая каким каком каких какую когда чего я ты у меня нам мой моем моих моей это то тоже или ли если именно чем почему хотя другом еще только вместо одной чем очень по на если с сейчас когда мы каком раз еще где в чем для хочу надо мне то же из когда к он были должен есть этом каким я тебе так только надо откуда меня или этом хочет тоже этот какая как эту что мне бы каким после до своей другими которого зачем сделал предложил второй делать сделать хочу хотел был меня своей снова так наш может мне должен какой который я твой нам ты раз меня там какой каждом чем сколько подскажи ли это вспомни вспомнить подскажи что проверь надо был это ведь вот там опять всех какой были раз нас этом при собственного сам за какой его ей как при те же этого наш какое тут-то если как чему то помнишь найди покажи помню ранее раньше пожалуйста блять бля вообще че типа ну может помнишь with the to for are that from was my me this then also and remember find previous search";

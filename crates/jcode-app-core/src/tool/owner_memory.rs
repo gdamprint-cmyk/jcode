@@ -41,7 +41,11 @@ fn includes(text: &str, examples: &[&str]) -> bool {
 
 fn safe_text(t: &str) -> bool {
     let n = t.trim().chars().count();
-    let lower = t.to_lowercase();
+    let lower = t
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
     (4..=MAX_CHARS).contains(&n)
         && !t
             .chars()
@@ -88,7 +92,10 @@ fn safe_text(t: &str) -> bool {
 }
 
 fn owner_statement(text: &str) -> bool {
-    let t = text.to_lowercase().replace('ё', "е");
+    let Some(flat) = crate::owner_history::direct_question(text) else {
+        return false;
+    };
+    let t = flat.to_lowercase().replace('ё', "е");
     safe_text(text)
         && !includes(
             &t,
