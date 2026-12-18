@@ -283,6 +283,8 @@ struct RecallResult {
     text: Option<String>,
     #[serde(default)]
     scores: Option<RecallScores>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
     /// The event time the fact is true for. `mentioned_at` is when the source
     /// said it; `occurred_start`/`occurred_end` bracket the event itself.
     ///
@@ -464,10 +466,47 @@ pub(crate) async fn recall_async(config: &HindsightConfig, query: &str) -> Resul
     });
 
     let client = reqwest::Client::builder().timeout(RECALL_TIMEOUT).build()?;
-    let text = recall_text(client.post(&url).json(&body), "recall").await?;
+    // The local summary list can still answer a query when the vector
+    // service fails. Keep this secondary request bounded and cancellable.
+    let request = client.post(&url).json(&body);
+    let primary = async {
+        let text = recall_text(request, "recall").await?;
+        parse_facts(&text, config)
+    };
+    let secondary = async {
+        // Start with the primary request. On slow providers overlap both
+        // reads without extending the deadline of a long-running recall.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_models(&client, config, &query),
+        )
+        .await
+        .context("Hindsight model read timed out")?
+    };
+    let (result, summaries) = tokio::join!(biased; primary,secondary);
+    let models = summaries.unwrap_or_else(|_| {
+        crate::logging::info("Hindsight mental models unavailable");
+        Vec::new()
+    });
+    let facts = match result {
+        Ok(facts) => facts,
+        Err(_) if !models.is_empty() => {
+            crate::logging::info("Hindsight fact lookup failed; using the matching summaries");
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(HindsightRecall {
+        facts,
+        models,
+        query,
+    })
+}
 
-    let parsed: RecallResponse = serde_json::from_str(&text)
-        .with_context(|| format!("parse Hindsight recall response from {url}"))?;
+fn parse_facts(text: &str, config: &HindsightConfig) -> Result<Vec<HindsightFact>> {
+    let parsed: RecallResponse =
+        serde_json::from_str(text).context("parse Hindsight recall response")?;
 
     // The cutoff is RELATIVE to the top score, because the absolute scale of
     // the reranker is not stable across queries. See MIN_RELATIVE_SCORE.
@@ -494,9 +533,17 @@ pub(crate) async fn recall_async(config: &HindsightConfig, query: &str) -> Resul
         {
             continue;
         }
+        let tags = item.tags.as_deref().unwrap_or_default();
+        let text = if tags.iter().any(|tag| tag == "evidence:agent-report") {
+            format!("[unverified agent report] {cleaned}")
+        } else if tags.iter().any(|tag| tag == "evidence:summary") {
+            format!("[unverified summary] {cleaned}")
+        } else {
+            cleaned
+        };
         facts.push(HindsightFact {
             id: item.id.unwrap_or_default(),
-            text: cleaned,
+            text,
             score,
             dated: fact_date(item.mentioned_at, item.occurred_start, item.occurred_end),
         });
@@ -505,21 +552,7 @@ pub(crate) async fn recall_async(config: &HindsightConfig, query: &str) -> Resul
         }
     }
 
-    let models = match fetch_models(&client, config, &query).await {
-        Ok(models) => models,
-        // A model fetch failure must not lose the facts: the facts are the
-        // primary payload, the models are an enrichment.
-        Err(error) => {
-            crate::logging::info(&format!("Hindsight mental models unavailable: {error}"));
-            Vec::new()
-        }
-    };
-
-    Ok(HindsightRecall {
-        facts,
-        models,
-        query: query.to_string(),
-    })
+    Ok(facts)
 }
 
 /// The date a recalled fact is true for, as a short ISO stamp.
@@ -615,9 +648,9 @@ async fn fetch_models(
     // 40.3% of all delivered model slots. The prompt is an instruction to
     // Hindsight, not a description of the subject.
     //
-    // The body is scored over the SAME WINDOW THAT WILL BE DELIVERED, for the
-    // same reason: a 17k-char model otherwise accumulates matches from text
-    // the agent never sees. What is delivered is what must be ranked.
+    // Consider the full text for discovery and document frequency. Relevant
+    // passages can be many pages from the opening paragraph. The renderer
+    // then extracts the best matching bounded passage.
     let mut candidates: Vec<ModelCandidate> = Vec::new();
     let mut doc_freq: HashMap<String, usize> = HashMap::new();
     for item in parsed.items {
@@ -630,11 +663,11 @@ async fn fetch_models(
         let id = item.id.unwrap_or_default();
         let topic = format!("{name} {id}");
         let topic_tokens = query_tokens(&topic);
-        let body_tokens = query_tokens(&body_window(&body, MAX_MODEL_CHARS));
+        let body_tokens = query_tokens(&body);
         if topic_tokens.is_empty() && body_tokens.is_empty() {
             continue;
         }
-        for token in topic_tokens.iter().chain(body_tokens.iter()) {
+        for token in topic_tokens.union(&body_tokens) {
             *doc_freq.entry(token.clone()).or_insert(0) += 1;
         }
         let is_curated = is_curated_model(&id);
@@ -658,11 +691,16 @@ async fn fetch_models(
         let body_hits = intersect(&query_tokens, &candidate.body_tokens);
         // ELIGIBILITY: at least one shared token. Without this the curated
         // models would come back for every query again.
-        if topic_hits.is_empty() && body_hits.is_empty() {
+        if !eligible_model(&query_tokens, &topic_hits, &body_hits) {
             continue;
         }
         let mut score = idf_score(&topic_hits, &doc_freq, model_count) * TOPIC_TOKEN_WEIGHT
-            + idf_score(&body_hits, &doc_freq, model_count) * BODY_TOKEN_WEIGHT;
+            + idf_score(&body_hits, &doc_freq, model_count) * BODY_TOKEN_WEIGHT
+            + 2.0
+                * topic_hits
+                    .union(&body_hits)
+                    .filter(|s| is_subject(s))
+                    .count() as f64;
         // The curated models are the standing answers, so they win a TIE -
         // but they never make a model eligible on their own.
         if candidate.is_curated {
@@ -713,15 +751,103 @@ impl ModelCandidate {
     }
 }
 
-/// The tokens a query or a model surface contributes to matching.
-///
-/// The 4-character floor drops noise ("the", "and", "что"); the token set
-/// keeps a repeated word from inflating a model's score.
+// A named system in this user's vocabulary identifies a topic even in
+// a multi-word request. Common verbs, on their own, do not.
+fn is_subject(token: &str) -> bool {
+    matches!(
+        token,
+        "1c" | "uob"
+            | "wamm"
+            | "karing"
+            | "opencode"
+            | "openrouter"
+            | "hy4"
+            | "comet"
+            | "ozon"
+            | "hindsight"
+            | "harbor"
+            | "workshop"
+            | "desktop"
+            | "dragon"
+            | "humidifier"
+            | "постпечат"
+    )
+}
+
+fn eligible_model(
+    query: &HashSet<String>,
+    topic: &HashSet<String>,
+    body: &HashSet<String>,
+) -> bool {
+    if topic.is_empty() && body.is_empty() {
+        return false;
+    }
+    if query.iter().any(|t| is_subject(t)) {
+        return topic.union(body).any(|t| is_subject(t));
+    }
+    !topic.is_empty() || body.len() >= query.len().min(2)
+}
+
+fn passage_score(hits: &HashSet<String>) -> usize {
+    hits.iter().map(|t| if is_subject(t) { 3 } else { 1 }).sum()
+}
+
+/// Use the same aliases as the owner archive. Keep short product identifiers.
+/// Collapse shared Russian/English concepts before computing document frequency.
 fn query_tokens(text: &str) -> HashSet<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-        .filter(|token| token.chars().count() >= MIN_TOKEN_CHARS)
-        .map(str::to_string)
+    crate::owner_history::terms(text)
+        .into_iter()
+        .filter_map(|t| {
+            let alias = match t.as_str() {
+                "1c" | "uob" | "тз" | "hy4" => return Some(t),
+                "пк" => "machine",
+                "увлажнител" | "humidifier" => "humidifier",
+                "порт" | "ports" => "port",
+                "письм" | "почт" | "email" | "e-mail" | "mail" => "mail",
+                "напрям" | "прям" | "directly" | "bypass" => "direct",
+                "типограф" | "типографи" | "printshop" => "printshop",
+                "дом" | "дома" => "home",
+                "макет" | "makety" => "макет",
+                "пет" | "pet" => "pet",
+                "рабоч" => "work",
+                "стол" | "desktop" => "desktop",
+                "компьютер" | "машин" | "машина" | "machine" | "machines" | "computer" | "комп" => {
+                    "machine"
+                }
+                "папк" | "folder" | "directory" | "folders" => "folder",
+                "дракон" | "dragon" => "dragon",
+                "адрес" | "address" => "address",
+                "владелец" | "владельц" | "owner" => "owner",
+                "предпочитаю" | "предпочтен" | "предпочтени" | "preference" | "preferences" => {
+                    "preferences"
+                }
+                "маршрут" | "route" | "routing" => "routing",
+                "установк" | "установ" | "install" | "installation" => {
+                    "installation"
+                }
+                "домашн" | "home" => "home",
+                "памят" | "memory" => "memory",
+                "очеред" | "queue" => "queue",
+                "сборк" | "собер" | "build" | "builds" => "build",
+                "провайдер" | "provider" | "providers" => "provider",
+                "профил" | "profile" => "profile",
+                "провер" | "проверк" | "verification" | "verify" => "verification",
+                "режим" | "mode" => "mode",
+                "карточк" | "card" | "cards" => "card",
+                "модель" | "модел" | "model" | "models" => "model",
+                "заказ" | "order" | "orders" => "order",
+                "превью" | "preview" => "preview",
+                "проект" | "project" | "projects" => "project",
+                "сайт" | "website" | "site" => "site",
+                "решени" | "решен" | "decision" | "decisions" => "decision",
+                "работ" | "работа" | "работает" | "work" => "work",
+                "могу" | "просто" | "очень" | "сдела" | "нужн" | "this" | "what" | "which"
+                | "where" | "when" | "your" | "please" | "should" | "about" => return None,
+                _ if t.chars().count() >= MIN_TOKEN_CHARS => return Some(t),
+                _ => return None,
+            };
+            Some(alias.to_owned())
+        })
         .collect()
 }
 
@@ -781,15 +907,24 @@ fn body_window(body: &str, cap: usize) -> &str {
 /// keep the earliest window, so a model with no query overlap still delivers
 /// its head rather than an arbitrary later slice.
 fn relevant_window(body: &str, query: &HashSet<String>, cap: usize) -> String {
-    if cap == 0 || body.chars().count() <= cap {
+    if cap == 0 {
+        return String::new();
+    }
+    if body.chars().count() <= cap {
         return body.to_string();
     }
     // Split into sentence units, keeping the delimiter with each unit.
     let mut units: Vec<String> = Vec::new();
     let mut current = String::new();
+    let mut n = 0;
     for ch in body.chars() {
         current.push(ch);
-        if ch == '.' || ch == ';' || ch == '!' || ch == '\n' {
+        n += 1;
+        if matches!(ch, '.' | ';' | '!' | '\n')
+            || n >= cap
+            || n >= cap * 3 / 4 && ch.is_whitespace()
+        {
+            n = 0;
             units.push(std::mem::take(&mut current));
         }
     }
@@ -814,12 +949,9 @@ fn relevant_window(body: &str, query: &HashSet<String>, cap: usize) -> String {
     //   upstream ranks facts it extracted, and the client must rank the parts
     //   of a document it did not extract.
     //
-    // MEASURED 2026-11-10: the first version of this rule took any window
-    // with one shared token, and the regression test caught it - a model that
-    // merely mentioned the word "subject" was cut to that one sentence instead
-    // of its head. A window needs at least two distinct query tokens (one,
-    // when the query is a single token), or the head is kept.
-    let min_overlap = if query.len() <= 1 { 1 } else { 2 };
+    // Require two independent words for a long question unless it
+    // identifies a specific subject. A stray generic word is not enough.
+    let min_overlap = query.len().min(2);
     let mut head_length = 0usize;
     let mut head_covered: HashSet<String> = HashSet::new();
     for (index, unit) in units.iter().enumerate() {
@@ -829,7 +961,7 @@ fn relevant_window(body: &str, query: &HashSet<String>, cap: usize) -> String {
         }
         head_covered.extend(unit_tokens[index].intersection(query).cloned());
     }
-    let head_score = head_covered.len();
+    let head_score = passage_score(&head_covered);
 
     let mut best: Option<(usize, usize, usize)> = None; // (start, end, score)
     for start in 0..units.len() {
@@ -841,7 +973,7 @@ fn relevant_window(body: &str, query: &HashSet<String>, cap: usize) -> String {
                 break;
             }
             covered.extend(unit_tokens[end].intersection(query).cloned());
-            let score = covered.len();
+            let score = passage_score(&covered);
             let better = match best {
                 None => true,
                 Some((_, _, best_score)) => score > best_score,
@@ -948,6 +1080,20 @@ fn is_curated_model(id: &str) -> bool {
 /// delivery path shared one 3,000-char budget across 8 facts and 3 models, and
 /// 10 of 10 fetched models were cut before reaching the model.
 pub fn format_recall_block(recall: &HindsightRecall) -> Option<String> {
+    delivery(recall).map(|d| d.prompt)
+}
+
+pub(crate) struct Delivery {
+    pub prompt: String,
+    pub count: usize,
+    pub ids: Vec<String>,
+}
+
+/// Count only lines that actually made it past the budget.
+pub(crate) fn delivery(recall: &HindsightRecall) -> Option<Delivery> {
+    let mut count = 0;
+    let mut models = 0;
+    let mut ids = Vec::new();
     if recall.facts.is_empty() && recall.models.is_empty() {
         return None;
     }
@@ -970,7 +1116,11 @@ pub fn format_recall_block(recall: &HindsightRecall) -> Option<String> {
             // `recall`: this is the single place every fact passes through, so
             // the block cannot carry an unbounded line whatever produced it.
             if used + line.chars().count() > MAX_FACTS_CHARS {
-                break;
+                continue;
+            }
+            count += 1;
+            if !fact.id.is_empty() {
+                ids.push(fact.id.clone());
             }
             used += line.chars().count();
             out.push_str(&line);
@@ -996,15 +1146,9 @@ pub fn format_recall_block(recall: &HindsightRecall) -> Option<String> {
         //   comes back empty ... rather than clipped mid-sentence"). The same
         //   principle applies here: a selected model is never dropped, its
         //   excerpt is shortened instead.
-        let remaining = recall.models.len();
-        // The section separator ("\n\n") is part of the section, so it is
-        // reserved from the budget. MEASURED 2026-11-10: the first
-        // implementation did not reserve it and the section came out two
-        // characters over its own budget - caught by the regression test
-        // `every_selected_model_reaches_the_block`.
-        const SECTION_SEPARATOR_CHARS: usize = 2;
-        let mut used = SECTION_SEPARATOR_CHARS;
-        for (index, model) in recall.models.iter().enumerate() {
+        let topics = query_tokens(&recall.query);
+        let mut used = 2;
+        for model in &recall.models {
             // reference: https://hindsight.vectorize.io/developer/mental-models
             //   ("A mental model is ... a whole document per question"; a
             //    model's content is always markdown)
@@ -1035,62 +1179,9 @@ pub fn format_recall_block(recall: &HindsightRecall) -> Option<String> {
             // each model is delivered as ONE bullet. A bullet can never be
             // read as a heading, and the model's own leading heading markers
             // are stripped so the text reads as prose.
-            let stripped = model.text.trim_start().trim_start_matches('#').trim_start();
-            let heading = if model.name.is_empty() {
-                "context".to_string()
-            } else if model.is_stale {
-                // Upstream: a stale model is still shown, but the reader must
-                // know it may be behind the evidence, so it is marked rather
-                // than silently trusted.
-                format!("{} (may be out of date)", model.name)
-            } else {
-                model.name.clone()
-            };
-            // The share of the remaining budget this model may use. The
-            // first model gets the full per-model excerpt; the last one
-            // gets whatever is left, so a model is never dropped.
-            let models_left = remaining - index;
-            let room = MAX_MODELS_CHARS.saturating_sub(used);
-            let share = room / models_left.max(1);
-            let cap = MAX_MODEL_CHARS.min(share);
-            let overhead = heading.chars().count() + 10;
-            let text_cap = cap.saturating_sub(overhead);
-            // The excerpt is the window of the model that actually answers the
-            // question, not the model's first page.
-            //
-            // reference: no prior art, searched the jcode workspace for an
-            //   existing excerpt-windowing helper - none exists; the closest is
-            //   `memory_prompt.rs::truncate_chars`, a head truncation that
-            //   cannot choose a window. Upstream Hindsight exposes no
-            //   per-model excerpt API either: `GET /mental-models?detail=content`
-            //   returns the WHOLE document and the client cuts it, so the
-            //   client owns this rule. Upstream's contract for a clipped
-            //   result is https://hindsight.vectorize.io/0.10/developer/api/recall
-            //   ("rather than clipped mid-sentence"), which this honours.
-            //
-            // MEASURED 2026-11-10 on the live daemon log: the owner's own
-            // models begin with a scope caveat, an evidence-id legend and a
-            // table header, so the head of the document delivered 44-79%
-            // preamble before the first dated fact, while a technical model's
-            // head delivered its first fact at 0-43%. Cutting at the
-            // query-relevant window turns the excerpt into the part the agent
-            // can act on.
-            let query_tokens = query_tokens(&recall.query);
-            let excerpt = relevant_window(stripped, &query_tokens, text_cap);
-            // The ellipsis must fit INSIDE the cap. MEASURED 2026-11-10: it
-            // did not - the mark was appended AFTER the excerpt had taken the
-            // full quota, so the bullet was one char too long, the budget
-            // check rejected it, and the LAST model was dropped on 14 of 20
-            // probes. The selection had already decided it mattered.
-            let truncated = excerpt.chars().count() > text_cap;
-            let take = if truncated {
-                text_cap.saturating_sub(1)
-            } else {
-                text_cap
-            };
-            let mut head: String = excerpt.chars().take(take).collect();
-            if truncated {
-                head.push('…');
+            let (heading, head) = model_excerpt(model, &topics);
+            if head.is_empty() {
+                continue;
             }
             let block = format!("- **{heading}** — {head}\n");
             if used + block.chars().count() > MAX_MODELS_CHARS {
@@ -1098,11 +1189,50 @@ pub fn format_recall_block(recall: &HindsightRecall) -> Option<String> {
                 // rather than silently.
                 break;
             }
+            models += 1;
+            if !model.id.is_empty() {
+                ids.push(passage_key(model, &heading, &head));
+            }
             used += block.chars().count();
             out.push_str(&block);
         }
     }
-    Some(out)
+    (count + models > 0).then_some(Delivery {
+        prompt: out,
+        count,
+        ids,
+    })
+}
+
+// A passage's budget is stable regardless of how many other models
+// were selected or suppressed. Its key must cover the exact rendered text.
+fn model_excerpt(model: &HindsightModel, topics: &HashSet<String>) -> (String, String) {
+    let stripped = model.text.trim_start().trim_start_matches('#').trim_start();
+    let heading = if model.name.is_empty() {
+        "context".to_owned()
+    } else if model.is_stale {
+        format!("{} (may be out of date)", model.name)
+    } else {
+        model.name.clone()
+    };
+    let share = MAX_MODEL_CHARS.min((MAX_MODELS_CHARS - 2) / MAX_MODELS);
+    let text_cap = share.saturating_sub(heading.chars().count() + 10);
+    let excerpt = relevant_window(stripped, topics, text_cap);
+    (heading, excerpt)
+}
+
+pub(crate) fn model_key(model: &HindsightModel, query: &str) -> String {
+    let (heading, text) = model_excerpt(model, &query_tokens(query));
+    passage_key(model, &heading, &text)
+}
+fn passage_key(model: &HindsightModel, heading: &str, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{heading}\0{text}").as_bytes());
+    format!(
+        "model:{}:{:x}",
+        model.id,
+        u64::from_le_bytes(digest[..8].try_into().unwrap())
+    )
 }
 
 // reference: reqwest blocking client, the same call shape as `post_json` below.
@@ -2221,6 +2351,131 @@ mod tests {
     }
 
     #[test]
+    fn only_a_specific_name_can_outweigh_an_unrelated_head_alone() {
+        let q = query_tokens("проверь у меня УОБ на сервере");
+        let body = format!(
+            "{} Настройки UOB переводились на резервный узел.",
+            "Общее описание. ".repeat(50)
+        );
+        assert!(relevant_window(&body, &q, 115).contains("UOB"));
+        assert!(!eligible_model(
+            &q,
+            &HashSet::new(),
+            &query_tokens("verification")
+        ));
+        assert!(eligible_model(&q, &HashSet::new(), &query_tokens("UOB")));
+        assert!(!eligible_model(
+            &query_tokens("unrelated subject"),
+            &HashSet::new(),
+            &query_tokens("subject")
+        ));
+    }
+
+    #[test]
+    fn passage_can_match_after_six_hundred_characters() {
+        let t = format!(
+            "{}Маршрут для 1С через Karing нужно проверить отдельно.",
+            "Лишний текст. ".repeat(100)
+        );
+        let q = query_tokens("проверь 1c каринг");
+        assert!(q.contains("1c") && q.contains("karing"));
+        let passage = relevant_window(&t, &q, 200);
+        assert!(passage.contains("1С через Karing"));
+        assert!(passage.chars().count() <= 200);
+        let unbroken = format!("{} UOB очередь заказов", "длинный текст ".repeat(100));
+        assert!(relevant_window(&unbroken, &query_tokens("УОБ очередь"), 150).contains("UOB"));
+        assert!(relevant_window(&unbroken, &q, 0).is_empty());
+    }
+
+    #[test]
+    fn passage_id_tracks_the_actual_subject_and_revision() {
+        let mut m = HindsightModel {
+            id: "one".into(),
+            name: "Status".into(),
+            text: format!(
+                "Karing network rule. {}Harbor delivery preflight.",
+                "more. ".repeat(111)
+            ),
+            is_stale: false,
+            is_curated: false,
+        };
+        let before = model_key(&m, "Каринг");
+        assert_ne!(before, model_key(&m, "Харбор"));
+        assert_eq!(before, model_key(&m, "Karing"));
+        m.text = m.text.replace("network", "proxy");
+        assert_ne!(before, model_key(&m, "Karing"));
+    }
+
+    #[test]
+    fn only_visible_ids_are_recorded_and_later_short_facts_fit() {
+        let facts = (0..8)
+            .map(|i| HindsightFact {
+                id: format!("id{i}"),
+                text: if i == 7 {
+                    "tail".to_string()
+                } else {
+                    "я".repeat(680)
+                },
+                dated: None,
+                score: None,
+            })
+            .collect();
+        let d = delivery(&HindsightRecall {
+            facts,
+            models: vec![],
+            query: "example".into(),
+        })
+        .unwrap();
+        assert_eq!(d.count, 4);
+        assert_eq!(d.ids, ["id0", "id1", "id2", "id7"]);
+        assert!(d.prompt.contains("tail"));
+    }
+
+    #[test]
+    fn distinguish_claims_and_owner_evidence() {
+        let data = r#"{"results":[{"text":"I changed a setting","tags":["evidence:agent-report"]},{"text":"Value reported by the owner","tags":["evidence:owner-direct"]}]}"#;
+        let facts = parse_facts(data, &HindsightConfig::default()).unwrap();
+        assert!(facts[0].text.contains("unverified agent report"));
+        assert_eq!(facts[1].text, "Value reported by the owner");
+    }
+
+    #[tokio::test]
+    async fn match_in_end_of_model_survives_failed_fact_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = HindsightConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let server = async {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let req = read_request(&mut socket).await;
+                if req.starts_with("GET ") {
+                    let t = format!(
+                        "{} Настройки UOB на WORKSHOP.",
+                        "Длинное предисловие. ".repeat(100)
+                    );
+                    let body =
+                        serde_json::json!({"items":[{"id":"local","name":"Domain","content":t}]})
+                            .to_string();
+                    reply(&mut socket, "200 OK", &body).await;
+                } else {
+                    reply(&mut socket, "503 Unavailable", "{}").await;
+                }
+            }
+        };
+        let (got, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(recall_async(&config, "УОБ"), server)
+        })
+        .await
+        .unwrap();
+        let got = got.unwrap();
+        assert!(got.facts.is_empty());
+        assert_eq!(got.models.len(), 1);
+        assert!(format_recall_block(&got).unwrap().contains("UOB"));
+    }
+
+    #[test]
     fn memory_window_no_partial_character_at_real_budget() {
         let source = format!("A{}", "я".repeat(800));
         assert_eq!(body_window(&source, 600), format!("A{}", "я".repeat(599)));
@@ -2235,10 +2490,10 @@ mod tests {
     #[test]
     fn memory_window_honors_character_cap() {
         let input = "Заказ⚙🔧. Другая строка!";
-        for cap in 0..=input.chars().count()+2 {
-            let span = body_window(input,cap);
+        for cap in 0..=input.chars().count() + 2 {
+            let span = body_window(input, cap);
             assert!(input.starts_with(span));
-            assert!(span.chars().count()<=cap);
+            assert!(span.chars().count() <= cap);
         }
     }
 

@@ -429,25 +429,14 @@ impl MemoryAgent {
             };
             match recall {
                 Ok(mut recall) => {
-                    // A mental model is a DOCUMENT, not a fact. Once the agent
-                    // has read it, sending it again costs context and adds
-                    // nothing: the model does not change between turns, while
-                    // the facts that travel with it DO.
-                    //
-                    // MEASURED 2026-11-10 on the live daemon log: 1055 model
-                    // excerpts were delivered across 92 sessions, and only 179
-                    // (17.0%) were a model's FIRST delivery in its session;
-                    // 772 (73.2%) were a repeat inside the 45-minute
-                    // injected-id TTL, and 104 (9.9%) after it. The payload
-                    // level dedup could not catch this, because it suppresses
-                    // a WHOLE payload, and the facts keep changing.
-                    //
-                    // The model ids are tracked in the same injected-id set as
-                    // the facts, prefixed with "model:" so they cannot collide
-                    // with a Hindsight fact id.
+                    // Suppress repeat passages, not the whole document. A later
+                    // question may depend on another section of the same model.
                     let selected_models = recall.models.len();
                     recall.models.retain(|model| {
-                        !memory::is_memory_injected(session_id, &format!("model:{}", model.id))
+                        !memory::is_memory_injected(
+                            session_id,
+                            &crate::memory_hindsight::model_key(model, &recall.query),
+                        )
                     });
                     let suppressed_models = selected_models - recall.models.len();
                     if suppressed_models > 0 {
@@ -456,30 +445,9 @@ impl MemoryAgent {
                             session_id, suppressed_models
                         ));
                     }
-                    if let Some(prompt) = crate::memory_hindsight::format_recall_block(&recall) {
-                        let count = recall.facts.len();
-                        // The ids tracked for the injected-set bookkeeping
-                        // cover the FACTS and the MODELS.
-                        //
-                        // MEASURED 2026-11-10: only the fact ids were
-                        // tracked, so a model whose text was already in the
-                        // transcript could be delivered again on the next
-                        // turn - the "same thing every time" complaint had a
-                        // second cause here. The model ids are prefixed so
-                        // they cannot collide with Hindsight fact ids.
-                        let mut ids: Vec<String> = recall
-                            .facts
-                            .iter()
-                            .map(|fact| fact.id.clone())
-                            .filter(|id| !id.is_empty())
-                            .collect();
-                        ids.extend(
-                            recall
-                                .models
-                                .iter()
-                                .map(|model| format!("model:{}", model.id))
-                                .filter(|id| id.len() > "model:".len()),
-                        );
+                    if let Some(crate::memory_hindsight::Delivery { prompt, count, ids }) =
+                        crate::memory_hindsight::delivery(&recall)
+                    {
                         // EXTERNAL publication: these memories live in the
                         // Hindsight bank, not in the local graph, so the
                         // project-scoped path would reject the selection.
