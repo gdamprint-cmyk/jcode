@@ -239,8 +239,7 @@ pub fn prompt_section(status: &HarborStatus) -> String {
     out.push_str(&format!("- Queue states: {}\n", status.queue_states));
     out.push_str(
         "\nHarbor rules you may act on inside this cycle:\n\
-         - A `HARBOR LANDING` queue entry authorises exactly ONE canonical `selfdev` \
-         action=build. Never use build-reload.\n\
+         - Leave HARBOR LANDING and builds to the independent Harbor build carrier.\n\
          - Leave HARBOR APPLY for the independent carrier. Check fresh channel evidence \
          before reporting success.\n\
          - Never set JCODE_RELOAD_GUARD=off and never bypass the reload guard.\n\

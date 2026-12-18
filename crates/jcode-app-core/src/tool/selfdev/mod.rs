@@ -21,6 +21,7 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 mod build_queue;
+mod harbor;
 mod launch;
 mod logs;
 mod reload;
@@ -40,6 +41,10 @@ pub const JCODE_REPO_URL: &str = "https://github.com/1jehuang/jcode.git";
 #[derive(Debug, Deserialize)]
 struct SelfDevInput {
     action: String,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    expected_tree: Option<String>,
     /// Optional prompt to seed the spawned self-dev session.
     #[serde(default)]
     prompt: Option<String>,
@@ -547,6 +552,13 @@ impl SelfDevTool {
     /// session. Outside self-dev mode the tool is an on-ramp (enter/setup/
     /// reload/find-config); inside self-dev it manages builds and reloads.
     pub fn description_for(is_selfdev: bool) -> &'static str {
+        if harbor::directory().is_some() {
+            return if is_selfdev {
+                harbor::GUIDE
+            } else {
+                "Enter self-dev to work on JCode itself. Harbor manages builds and delivery."
+            };
+        }
         if is_selfdev {
             "Manage self-dev builds, live reloads, and UI diffs while working on jcode itself."
         } else {
@@ -561,7 +573,12 @@ impl SelfDevTool {
     /// session only active build/reload/UI-diff actions are exposed, with
     /// maintainer-only release fields gated behind `[selfdev] maintainer = true`.
     pub fn schema_for(is_selfdev: bool) -> Value {
-        Self::schema_for_mode(is_selfdev, crate::config::config().selfdev.maintainer)
+        let schema = Self::schema_for_mode(is_selfdev, crate::config::config().selfdev.maintainer);
+        if harbor::directory().is_some() {
+            harbor::managed_schema(schema, is_selfdev)
+        } else {
+            schema
+        }
     }
 
     pub fn schema_for_mode(is_selfdev: bool, is_maintainer: bool) -> Value {
@@ -706,6 +723,12 @@ impl Tool for SelfDevTool {
         let is_selfdev = SelfDevTool::session_is_selfdev(&ctx.session_id);
 
         let result = match action.as_str() {
+            "harbor-plan" | "harbor-submit" => {
+                harbor::invoke(&params, &ctx.session_id).await
+            }
+            name if harbor::direct(name) && harbor::directory().is_some() => {
+                anyhow::bail!("{}", harbor::GUIDE)
+            }
             // Available in every session.
             "enter" => self.do_enter(params.prompt, &ctx).await,
             "setup" => self.do_setup(&ctx).await,
