@@ -58,7 +58,7 @@ pub(super) async fn run_memory_command_for_dir(
                         println!("Нет совпадений в доступных репликах владельца.");
                     }
                     for h in hits {
-                        println!("{}  {}  {}\n  {}", h.date, h.session, h.message, h.excerpt);
+                        println!("{}  {}  {}\n  {}", h.at, h.session, h.message, h.excerpt);
                     }
                 }
             } else {

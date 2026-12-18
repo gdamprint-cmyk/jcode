@@ -6,6 +6,47 @@ fn user(text: &str) -> serde_json::Value {
 }
 
 #[test]
+#[cfg(windows)]
+fn a_same_day_correction_is_ordered_by_source_time_not_directory_order() -> Result<()> {
+    let dir = fixture();
+    let h = dir.path();
+    // Import oldest last. Exceed the FTS candidate limit with identical texts.
+    for minute in (0..35).rev() {
+        let sid = format!("session_day_{minute}");
+        let mut entry = user(if minute == 33 {
+            "Отделка Долина V5"
+        } else {
+            "Отделка Долина V3"
+        });
+        entry["timestamp"] = json!(format!("2026-03-10T09:{minute:02}:43.247Z"));
+        fs::write(
+            directory(h).join(format!("{sid}.json")),
+            json!({"id":sid,"messages":[entry]}).to_string(),
+        )?;
+        let mut store = Index::open(h, true)?;
+        store.update(&sid, &mut Stats::default())?;
+    }
+    let hits = search(h, "Отделка Долина", &Filter::default(), 3)?;
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].session, "session_day_34");
+    assert_eq!(hits[1].session, "session_day_33");
+    assert_eq!(
+        DateTime::parse_from_rfc3339(&hits[0].at)?,
+        DateTime::parse_from_rfc3339("2026-03-10T09:34:43.247Z")?,
+    );
+    let idx = Index::open(h, true)?;
+    idx.db.execute(
+        "UPDATE places SET when_ms=when_ms+1 WHERE session='session_day_34'",
+        [],
+    )?;
+    assert_eq!(
+        search(h, "Отделка Долина", &Filter::default(), 1)?[0].session,
+        "session_day_33"
+    );
+    Ok(())
+}
+
+#[test]
 fn retrieval_ignores_the_request_to_remember() {
     assert_eq!(
         focus_terms("Я просил тебя в прошлой сессии проверить Karing Karing"),
@@ -69,6 +110,26 @@ fn fixture() -> tempfile::TempDir {
     .unwrap();
     fs::create_dir_all(directory(h)).unwrap();
     tmp
+}
+
+#[test]
+#[cfg(windows)]
+fn an_empty_profile_can_initialize_without_erasing_a_missing_archive() -> Result<()> {
+    let dir = fixture();
+    let h = dir.path();
+    fs::remove_dir(directory(h))?;
+    assert_eq!(refresh(h)?.sessions, 0);
+    fs::create_dir(directory(h))?;
+    fs::write(
+        directory(h).join("session_new.json"),
+        json!({"id":"session_new","messages":[user("Машина для печати")]}).to_string(),
+    )?;
+    assert_eq!(refresh(h)?.sessions, 1);
+    fs::rename(directory(h), h.join("absent"))?;
+    assert!(refresh(h).is_err());
+    assert_eq!(counts(h)?.indexed, 1);
+    assert!(search(h, "машина", &Filter::default(), 2)?.is_empty());
+    Ok(())
 }
 
 #[test]

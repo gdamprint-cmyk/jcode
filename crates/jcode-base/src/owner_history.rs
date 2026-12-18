@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
-const DATABASE: &str = "owner-history-v4.sqlite3";
-const SCHEMA: &str = "4";
+const DATABASE: &str = "owner-history-v5.sqlite3";
+const SCHEMA: &str = "5";
 const MAX_FILE: u64 = 256 * 1024 * 1024;
 const MAX_INPUT: usize = 32768;
 
@@ -492,6 +492,7 @@ pub struct Hit {
     pub session: String,
     pub message: String,
     pub date: NaiveDate,
+    pub at: String,
     pub excerpt: String,
     pub matches: usize,
 }
@@ -518,6 +519,7 @@ struct Record {
     len: i64,
     mac: Vec<u8>,
     date: String,
+    when_ms: i64,
     terms: String,
 }
 
@@ -552,7 +554,7 @@ impl Index {
                 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, stamp INTEGER NOT NULL, size INTEGER NOT NULL, journal_stamp INTEGER NOT NULL, journal_size INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS enrollment(session TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY(session,message)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS capture_expected(token TEXT PRIMARY KEY, created INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS places(id INTEGER PRIMARY KEY, session TEXT NOT NULL, pos INTEGER NOT NULL, len INTEGER NOT NULL, mac BLOB NOT NULL, day TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS places(id INTEGER PRIMARY KEY, session TEXT NOT NULL, pos INTEGER NOT NULL, len INTEGER NOT NULL, mac BLOB NOT NULL, day TEXT NOT NULL, when_ms INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS session_rows ON places(session);
                 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(terms,tokenize='ascii');"
             )?;
@@ -642,6 +644,7 @@ impl Index {
                     len: s.len() as i64,
                     mac: hmac::sign(&self.key, s.as_bytes()).as_ref().to_vec(),
                     date: date.to_string(),
+                    when_ms: stamp,
                     terms: words
                         .iter()
                         .map(|t| label(&self.key, t))
@@ -653,8 +656,17 @@ impl Index {
         Ok(rows)
     }
 
-    // Re-check the file after parsing and inside the short write transaction.
-    // A competing save must never let a slow scan replace a newer snapshot.
+    // Membership is append-only while a session exists. A late save can
+    // authorize an already-present message without changing file timestamps.
+    fn membership(db: &Connection, sid: &str) -> Result<i64> {
+        Ok(db.query_row(
+            "SELECT count(*) FROM enrollment WHERE session=?1",
+            [sid],
+            |r| r.get(0),
+        )?)
+    }
+
+    // Re-check both source files and eligibility in the write transaction.
     fn update(&mut self, sid: &str, stats: &mut Stats) -> Result<()> {
         ensure!(safe_id(sid), "Invalid session");
         let path = self.dir.join(format!("{sid}.json"));
@@ -677,6 +689,7 @@ impl Index {
             stats.unchanged += 1;
             return Ok(());
         }
+        let membership = Self::membership(&self.db, sid)?;
         let journal = if stamp.journal.1 == 0 {
             Vec::new()
         } else {
@@ -687,7 +700,7 @@ impl Index {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure!(
-            source_version(&path)? == stamp,
+            source_version(&path)? == stamp && Self::membership(&tx, sid)? == membership,
             "Source changed while indexing"
         );
         Self::remove(&tx, sid)?;
@@ -706,8 +719,8 @@ impl Index {
         }
         for r in rows {
             tx.execute(
-                "INSERT INTO places(session,pos,len,mac,day) VALUES(?1,?2,?3,?4,?5)",
-                params![sid, r.pos, r.len, r.mac, r.date],
+                "INSERT INTO places(session,pos,len,mac,day,when_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![sid, r.pos, r.len, r.mac, r.date, r.when_ms],
             )?;
             tx.execute(
                 "INSERT INTO words(rowid,terms) VALUES(?1,?2)",
@@ -729,7 +742,21 @@ impl Index {
 
     fn refresh(&mut self) -> Result<Stats> {
         let mut stats = Stats::default();
-        for entry in fs::read_dir(&self.dir)? {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !self
+                        .db
+                        .query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |r| {
+                            r.get::<_, bool>(0)
+                        })? =>
+            {
+                return self.stats(stats);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
             let path = entry?.path();
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
@@ -779,7 +806,7 @@ impl Index {
         pos: i64,
         n: i64,
         mac: &[u8],
-    ) -> Result<(String, String, NaiveDate)> {
+    ) -> Result<(String, String, NaiveDate, i64)> {
         ensure!(
             safe_id(sid) && (1..=MAX_INPUT as i64).contains(&n),
             "Invalid locator"
@@ -837,7 +864,7 @@ impl Index {
             when < self.archive_before || self.enrolled(sid, &id)?,
             "Private turn"
         );
-        Ok((id, text, date))
+        Ok((id, text, date, when))
     }
 
     fn search(
@@ -871,11 +898,11 @@ impl Index {
             .collect::<Vec<_>>();
         let expr = labels.join(" OR ");
         let mut stmt = self.db.prepare(
-            "SELECT p.session,f.stamp,f.size,p.pos,p.len,p.mac,rank,p.day,words.terms,f.journal_stamp,f.journal_size
+            "SELECT p.session,f.stamp,f.size,p.pos,p.len,p.mac,rank,p.day,words.terms,f.journal_stamp,f.journal_size,p.when_ms
              FROM words JOIN places p ON words.rowid=p.id JOIN files f ON f.id=p.session
              WHERE words MATCH ?1 AND (?2 IS NULL OR p.day>=?2) AND (?3 IS NULL OR p.day<=?3)
              AND (?4 IS NULL OR f.id=?4) AND (?5 IS NULL OR f.id<>?5)
-             ORDER BY rank,p.day DESC,p.id DESC LIMIT ?6",
+             ORDER BY rank,p.when_ms DESC,p.id DESC LIMIT ?6",
         )?;
         let mut rows = stmt.query(params![
             expr,
@@ -906,14 +933,17 @@ impl Index {
                 row.get(4)?,
                 row.get::<_, Vec<u8>>(5)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, i64>(11)?,
             ));
         }
         drop(rows);
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.6.cmp(&a.6)));
+        // Message times are authoritative even for a bulk import whose file
+        // order differs from creation order. Deduplicate after this sort.
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.7.cmp(&a.7)));
         let mut hits = Vec::new();
         let mut seen = HashSet::new();
-        for (_, sid, stamp, pos, len, mac, date) in ranked {
-            let Ok((id, text, day)) = self.read_at(&sid, stamp, pos, len, &mac) else {
+        for (_, sid, stamp, pos, len, mac, date, when_ms) in ranked {
+            let Ok((id, text, day, when)) = self.read_at(&sid, stamp, pos, len, &mac) else {
                 // A title or final usage update can arrive just after the
                 // observer. Never trust a stale offset or an invalid MAC.
                 // Recheck the whole source before using a new locator.
@@ -928,7 +958,7 @@ impl Index {
                 }
                 continue;
             };
-            if day.to_string() != date || !seen.insert(text.to_lowercase()) {
+            if when != when_ms || day.to_string() != date || !seen.insert(text.to_lowercase()) {
                 continue;
             }
             let document = terms(&text).into_iter().collect::<HashSet<_>>();
@@ -943,6 +973,10 @@ impl Index {
                 session: sid,
                 message: id,
                 date: day,
+                at: DateTime::from_timestamp_millis(when)
+                    .context("Invalid source time")?
+                    .with_timezone(&Local)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
                 excerpt: text,
                 matches,
             });
@@ -1000,12 +1034,15 @@ pub fn record_turn(home: &Path, sid: &str, message: &str, expect_observer: bool)
     tx.execute("UPDATE files SET stamp=0 WHERE id=?1", [sid])?;
     tx.commit()?;
     // A concurrent checkpoint can replace the snapshot and retire its
-    // journal mid-read. Retry only when the pair actually changed.
+    // journal mid-read. Retry only for changed sources or enrollment.
     let path = store.dir.join(format!("{sid}.json"));
     for attempt in 0..3 {
         let start = source_version(&path)?;
+        let version = Index::membership(&store.db, sid)?;
         let result = store.update(sid, &mut Stats::default());
-        if attempt == 2 || source_version(&path)? == start {
+        if attempt == 2
+            || (source_version(&path)? == start && Index::membership(&store.db, sid)? == version)
+        {
             return result;
         }
     }
