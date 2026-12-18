@@ -9,11 +9,11 @@ fn submitted_serverless_turn(
 ) -> (App, crate::tui::backend::RemoteConnection) {
     write_test_config("[provider]\ncross_provider_failover = \"countdown\"\n");
     seed_failover_openai_accounts();
-    for label in ["openai-1", "openai-2"] {
+    for label in ["openai-otter", "openai-fox"] {
         crate::provider::populate_account_models_for_scope(label, vec![ASTRA.into()]);
     }
     crate::auth::account_pool::AccountPool {
-        excluded: vec!["openai:openai-1".into()],
+        excluded: vec!["openai:openai-otter".into()],
         ..Default::default()
     }
     .save()
@@ -27,9 +27,9 @@ fn submitted_serverless_turn(
     app.remote_resolved_credential = Some(jcode_provider_core::ResolvedCredential::Oauth);
     app.session.route_api_method = Some("openai-oauth".into());
     let mut excluded = openai_oauth_route(ASTRA);
-    excluded.api_method = "openai-oauth@openai-1".into();
+    excluded.api_method = "openai-oauth@openai-otter".into();
     let mut target = openai_oauth_route(ASTRA);
-    target.api_method = "openai-oauth@openai-2".into();
+    target.api_method = "openai-oauth@openai-fox".into();
     target.provider = target_provider.into();
     app.remote_model_options = vec![openai_oauth_route(ASTRA), excluded, target];
     let mut connection = crate::tui::backend::RemoteConnection::dummy();
@@ -64,14 +64,14 @@ fn serverless_quota_failover_resends_once_only_on_exact_relay_confirmation() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
-    let named = "OpenAI (openai-2)";
+    let named = "OpenAI (openai-fox)";
     for (catalog_label, provider, model, account, auth, should_retry) in [
-        ("OpenAI", "serverless", ASTRA, "openai-2", Oauth, true),
-        (named, "serverless", ASTRA, "openai-2", Oauth, true),
-        (named, "Anthropic", ASTRA, "openai-2", Oauth, false),
-        (named, "serverless", ASTRA, "openai-1", Oauth, false),
-        (named, "serverless", ASTRA, "openai-2", ApiKey, false),
-        (named, "serverless", "gpt-5.4", "openai-2", Oauth, false),
+        ("OpenAI", "serverless", ASTRA, "openai-fox", Oauth, true),
+        (named, "serverless", ASTRA, "openai-fox", Oauth, true),
+        (named, "Anthropic", ASTRA, "openai-fox", Oauth, false),
+        (named, "serverless", ASTRA, "openai-otter", Oauth, false),
+        (named, "serverless", ASTRA, "openai-fox", ApiKey, false),
+        (named, "serverless", "gpt-5.4", "openai-fox", Oauth, false),
     ] {
         with_temp_jcode_home(|| {
             let (mut app, mut connection) = submitted_serverless_turn(&rt, catalog_label);
@@ -92,7 +92,7 @@ fn serverless_quota_failover_resends_once_only_on_exact_relay_confirmation() {
                     .as_ref()
                     .unwrap()
                     .routed_model_spec(),
-                format!("openai-oauth@openai-2:{ASTRA}")
+                format!("openai-oauth@openai-fox:{ASTRA}")
             );
             rt.block_on(remote::handle_tick(&mut app, &mut connection));
             let request = app.pending_automatic_failover_request_id.unwrap();
@@ -153,7 +153,7 @@ fn serverless_quota_failover_resends_once_only_on_exact_relay_confirmation() {
             if should_retry {
                 let confirmed = (
                     "system",
-                    "✓ Usage limit reached. Switched to account openai-2. Retrying.",
+                    "✓ Usage limit reached. Switched to account openai-fox. Retrying.",
                 );
                 if interleaved {
                     assert_eq!(
@@ -172,7 +172,7 @@ fn serverless_quota_failover_resends_once_only_on_exact_relay_confirmation() {
                 assert_eq!(retry.retry_attempts, 1);
                 assert_eq!(
                     app.session.route_api_method.as_deref(),
-                    Some("openai-oauth@openai-2")
+                    Some("openai-oauth@openai-fox")
                 );
             } else {
                 assert!(
@@ -222,7 +222,7 @@ fn serverless_quota_never_cycles_back_to_the_first_login() {
                 &source,
                 vec![ASTRA.into(), "gpt-5.4".into()],
             );
-            let labels = [source.as_str(), "openai-2", "openai-1"];
+            let labels = [source.as_str(), "openai-fox", "openai-otter"];
             let labels = &labels[..if third { 3 } else { 2 }];
             crate::auth::account_pool::AccountPool {
                 members: labels
@@ -271,7 +271,7 @@ fn serverless_quota_never_cycles_back_to_the_first_login() {
                     id,
                     model: ASTRA.into(),
                     provider_name: Some("serverless".into()),
-                    provider_oauth_account_label: Some("openai-2".into()),
+                    provider_oauth_account_label: Some("openai-fox".into()),
                     resolved_credential: Some(jcode_provider_core::ResolvedCredential::Oauth),
                     provider_oauth_email: None,
                     reasoning_effort: None,
@@ -291,7 +291,7 @@ fn serverless_quota_never_cycles_back_to_the_first_login() {
                 let next = app.pending_provider_failover.as_ref().unwrap();
                 assert_eq!(
                     next.prompt.target_route.as_deref(),
-                    Some("openai-oauth@openai-1:gpt-6.3-astra")
+                    Some("openai-oauth@openai-otter:gpt-6.3-astra")
                 );
             } else {
                 assert!(app.pending_provider_failover.is_none());
@@ -309,7 +309,7 @@ fn serverless_quota_route_error_keeps_the_cause_but_not_the_switch_promise() {
     with_temp_jcode_home(|| {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
-        let (mut app, mut connection) = submitted_serverless_turn(&rt, "OpenAI (openai-2)");
+        let (mut app, mut connection) = submitted_serverless_turn(&rt, "OpenAI (openai-fox)");
         app.handle_server_event(
             serverless_quota_error(app.current_message_id.unwrap(), None),
             &mut connection,
@@ -337,7 +337,7 @@ fn serverless_quota_manual_offer_keeps_its_normal_resend_notice() {
     with_temp_jcode_home(|| {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
-        let (mut app, mut connection) = submitted_serverless_turn(&rt, "OpenAI (openai-2)");
+        let (mut app, mut connection) = submitted_serverless_turn(&rt, "OpenAI (openai-fox)");
         write_test_config("[provider]\ncross_provider_failover = \"manual\"\n");
         app.handle_server_event(
             serverless_quota_error(app.current_message_id.unwrap(), None),
@@ -385,7 +385,7 @@ fn serverless_quota_after_tool_never_switches_or_replays() {
     with_temp_jcode_home(|| {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
-        let (mut app, mut connection) = submitted_serverless_turn(&rt, "OpenAI (openai-2)");
+        let (mut app, mut connection) = submitted_serverless_turn(&rt, "OpenAI (openai-fox)");
         let before = connection.next_request_id_for_test();
         app.handle_server_event(
             ServerEvent::ToolDone {
@@ -584,7 +584,7 @@ fn test_antigravity_individual_quota_429_immediately_auto_fails_over_without_rat
             );
             seed_failover_openai_accounts();
             crate::auth::account_pool::AccountPool {
-                members: vec!["antigravity".into(), "openai:openai-2".into()],
+                members: vec!["antigravity".into(), "openai:openai-fox".into()],
                 excluded: vec![],
                 ..Default::default()
             }
@@ -613,7 +613,7 @@ fn test_antigravity_individual_quota_429_immediately_auto_fails_over_without_rat
                 crate::provider::ModelRoute {
                     model: "gpt-5.4".into(),
                     provider: "OpenAI".into(),
-                    api_method: "openai-oauth@openai-2".into(),
+                    api_method: "openai-oauth@openai-fox".into(),
                     available: true,
                     detail: String::new(),
                     usage: None,
@@ -655,7 +655,7 @@ fn test_antigravity_individual_quota_429_immediately_auto_fails_over_without_rat
                 app.pending_automatic_failover_route
                     .as_ref()
                     .map(|route| (route.api_method.as_str(), route.model.as_str())),
-                Some(("openai-oauth@openai-2", "gpt-5.4")),
+                Some(("openai-oauth@openai-fox", "gpt-5.4")),
                 "must immediately stage failover to next pooled account (route_api_method={initial_route_api_method:?})"
             );
             assert_eq!(
