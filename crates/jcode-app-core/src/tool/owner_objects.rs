@@ -211,8 +211,8 @@ fn personal_question(t: &str, known_object: bool) -> bool {
         .filter(|w| !w.is_empty())
         .collect();
     let has = |tokens: &str| tokens.split_whitespace().any(|w| words.contains(&w));
-    let asks = "где кто что как когда сколько насколько чем откуда зачем почему кому куда какая какие какой какого какое какую каким каком который"
-        .split_whitespace().any(|v| words.iter().take(6).any(|w| *w == v));
+    let asks = "где кто что че чо как когда сколько насколько чем откуда зачем почему кому куда какая какие какой какого какое какую каким каком который"
+        .split_whitespace().any(|v| words.iter().take(8).any(|w| *w == v));
     if !(asks || t.ends_with('?')) || history::focus_terms(t).len() < 2 {
         return false;
     }
@@ -228,35 +228,56 @@ fn personal_question(t: &str, known_object: bool) -> bool {
     let past = words.iter().enumerate().any(|(i, w)| {
         (w.chars().count() >= 5 || *w == "имел")
             && !NOUNS.split_whitespace().any(|n| n == *w)
-            && words[i.saturating_sub(4)..i]
+            && words[i.saturating_sub(8)..i]
                 .iter()
                 .any(|v| SUBJECT.contains(v))
             && PAST.split_whitespace().any(|s| w.ends_with(s))
     });
-    if personal && asks && (previous || past) {
+    let alternatives =
+        t.ends_with('?') && has("или ли") && has("я мы") && !has("бы сейчас можно можешь давай");
+    if personal
+        && (asks || alternatives)
+        && (previous || past)
+        && !has("бы сейчас")
+        && (!has("сегодня") || has("я мы"))
+        && ![
+            "как мне понять",
+            "как мне узнать",
+            "как мне проверить",
+            "как нам проверить",
+            "почему у меня не",
+        ]
+        .iter()
+        .any(|s| t.starts_with(s))
+    {
         return true;
     }
     // A prior measurement or an identification question needs a matching
     // object in the local catalog. This grants no additional tool access.
     known_object
         && t.ends_with('?')
-        && ((has(
-            "показали показывали показывал показал получилось получили вышло оказалось было были",
-        ) && words.iter().any(|w| {
-            [
-                "замер",
-                "показан",
-                "испытан",
-                "измерен",
-                "провер",
-                "результат",
-                "тест",
-            ]
-            .iter()
-            .any(|p| w.starts_with(p))
-        })) || (has("мой мое моя мои наша наш наши")
-            && has("или ли")
-            && !has("сейчас теперь установить сделать можно лучше нужно надо можешь будет")))
+        && ((has("что че чо")
+            && has("за")
+            && has("был была было были")
+            && !has("чужой она он они клиент сотрудник сейчас сегодня лучше если бы"))
+            || (has(
+                "показали показывали показывал показал получилось получили вышло оказалось было были",
+            ) && words.iter().any(|w| {
+                [
+                    "замер",
+                    "показан",
+                    "испытан",
+                    "измерен",
+                    "провер",
+                    "результат",
+                    "тест",
+                ]
+                .iter()
+                .any(|p| w.starts_with(p))
+            }))
+            || (has("мой мое моя мои наша наш наши")
+                && has("или ли")
+                && !has("сейчас теперь установить сделать можно лучше нужно надо можешь будет")))
 }
 
 pub(super) fn recall_request(query: &str) -> bool {
@@ -435,12 +456,17 @@ fn clip(text: &str, query: &str, cap: usize) -> String {
     )
 }
 
+fn shared_anchor(original: &[String], excerpt: &str) -> bool {
+    original.is_empty() || terms(excerpt).iter().any(|w| original.contains(w))
+}
+
 fn passages(
     home: &Path,
     query: &str,
     exclude: Option<&str>,
     limit: usize,
     cap: usize,
+    original: &[String],
 ) -> anyhow::Result<Option<String>> {
     let found = history::search(
         home,
@@ -456,7 +482,7 @@ fn passages(
     for h in found {
         // Only surface focused results automatically. Explicit tool searches
         // can examine a wider set, still limited to the owner's own topic.
-        if cap < 500 && h.matches < n.min(2) {
+        if (cap < 500 && h.matches < n.min(2)) || !shared_anchor(original, &h.excerpt) {
             continue;
         }
         if text.is_empty() {
@@ -471,6 +497,91 @@ fn passages(
     Ok((!text.is_empty()).then_some(text))
 }
 
+// A second, local-only search can translate a colloquial name to a
+// conventional one after the original yielded no specific excerpt.
+// Substitute rather than append so a single fact cannot count twice.
+fn reformulate(query: &str, catalog: Option<&Catalog>, today: NaiveDate) -> Option<String> {
+    if query.len() > 2048 || history::focus_terms(query).len() < 2 {
+        return None;
+    }
+    let lower = query.to_lowercase().replace('ё', "е");
+    let mut changed = false;
+    let mut words = Vec::new();
+    for word in lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        if words.len() >= 48 {
+            return None;
+        }
+        let other = match word {
+            "тысяча" | "тысячу" | "тысячей" | "тысячью" | "тыща" | "тыщу" | "тыщей" => {
+                Some("1000")
+            }
+            "сотня" | "сотню" | "сотней" => Some("100"),
+            "инет" | "инета" | "инете" => Some("интернет"),
+            "комп" | "компе" | "компа" | "компу" | "компом" => {
+                Some("компьютер")
+            }
+            "скрин" | "скрина" | "скрине" | "скрины" => Some("скриншот"),
+            "опенроутер" | "опенроутера" | "опенроутере" | "опенроутеру" | "опенроутером" => {
+                Some("openrouter")
+            }
+            "1ска" | "1ске" | "1ску" | "1ской" | "одинэска" | "одинэске" => {
+                Some("1с")
+            }
+            _ if word.starts_with("релюх") || word.starts_with("релюшк") => Some("реле"),
+            _ => catalog.and_then(|c| c.project_name(word, today)),
+        };
+        words.push(other.unwrap_or(word));
+        changed |= other.is_some();
+    }
+    if !changed {
+        return None;
+    }
+    let new = words.join(" ");
+    let old = history::focus_terms(query);
+    let revised = history::focus_terms(&new);
+    // Keep an independent unmodified anchor. Do not query another topic
+    // based entirely on a substitution, or send it to the history tool.
+    (revised.len() >= 2 && revised != old && revised.iter().any(|w| old.contains(w))).then_some(new)
+}
+
+impl Catalog {
+    fn project_name(&self, word: &str, today: NaiveDate) -> Option<&str> {
+        let term = terms(word);
+        if term.len() != 1 {
+            return None;
+        }
+        let mut owners = self
+            .objects
+            .iter()
+            .filter(|o| o.aliases.iter().any(|a| terms(a) == term));
+        let item = owners.next()?;
+        if owners.next().is_some() || !matches!(item.kind, Kind::Project) {
+            return None;
+        }
+        let age = (today - item.observed).num_days();
+        if age < 0 || item.days.is_some_and(|days| age > i64::from(days)) {
+            return None;
+        }
+        let main = item.aliases.first()?;
+        if !main.chars().all(char::is_alphanumeric) || terms(main) == term {
+            return None;
+        }
+        let canonical = terms(main);
+        if canonical.len() != 1
+            || self
+                .objects
+                .iter()
+                .any(|o| o.id != item.id && o.aliases.iter().any(|a| terms(a) == canonical))
+        {
+            return None;
+        }
+        Some(main)
+    }
+}
+
 pub(crate) fn extend(context: &mut Option<String>, query: &str, exclude: Option<&str>) {
     let Ok(home) = crate::storage::jcode_dir() else {
         return;
@@ -478,21 +589,28 @@ pub(crate) fn extend(context: &mut Option<String>, query: &str, exclude: Option<
     if query.is_empty() || query.len() > 16384 {
         return;
     }
-    let mut known_object = false;
     let path = home.join("tools/jc-health/memory-world.json");
-    if path
+    let catalog = path
         .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() <= 65536)
-        && let Ok(raw) = fs::read(&path)
-        && let Some(info) =
-            Catalog::parse(&raw).and_then(|c| c.render(query, Local::now().date_naive()))
-    {
+        .ok()
+        .filter(|m| m.is_file() && m.len() <= 65536)
+        .and_then(|_| fs::read(&path).ok())
+        .and_then(|raw| Catalog::parse(&raw));
+    let today = Local::now().date_naive();
+    let info = catalog.as_ref().and_then(|c| c.render(query, today));
+    let known_object = info.is_some();
+    if let Some(info) = info {
         context.get_or_insert_default().push_str(&info);
-        known_object = true;
     }
     if history::enabled(&home) && recall_intent(query, known_object) {
         let s = context.get_or_insert_default();
-        match passages(&home, query, exclude, 4, 270) {
+        let mut hits = passages(&home, query, exclude, 4, 270, &[]);
+        if matches!(hits, Ok(None))
+            && let Some(q) = reformulate(query, catalog.as_ref(), today)
+        {
+            hits = passages(&home, &q, exclude, 4, 270, &history::focus_terms(query));
+        }
+        match hits {
             Ok(Some(hits)) => {
                 s.push_str(&hits);
                 s.push_str("\nПоиск по оригиналам уже выполнен. В строках выше время, сессия, сообщение и дословный фрагмент. Если видно однозначное значение для нужного объекта, сразу примени его по текущей просьбе. Не перепроверяй те же слова повторными поисками памяти. При неясности уточни конкретный пробел по источнику. Проверяй результат действия у получателя.");
@@ -532,8 +650,10 @@ pub(super) fn more(session: &str, query: &str, limit: usize) -> anyhow::Result<S
         "Local history needs an explicit owner request about this topic."
     );
     let home = crate::storage::jcode_dir()?;
-    Ok(passages(&home, query, Some(session), limit.min(8), 600)?
-        .unwrap_or_else(|| "Нет подходящих реплик владельца из других сессий.".to_owned()))
+    Ok(
+        passages(&home, query, Some(session), limit.min(8), 600, &[])?
+            .unwrap_or_else(|| "Нет подходящих реплик владельца из других сессий.".to_owned()),
+    )
 }
 
 #[cfg(test)]
@@ -658,6 +778,61 @@ mod tests {
         ] {
             assert!(!recall_intent(q, true), "{q}");
         }
+    }
+
+    #[test]
+    fn short_questions_allow_history_without_granting_a_new_tool_topic() {
+        for q in [
+            "Мы заказ на новом участке на чём тогда печатали?",
+            "В итоге я в каком сервисе остановился?",
+            "Где я сегодня оставил цветопробы?",
+            "А я выбрал делать скрин или полный отчёт?",
+        ] {
+            assert!(recall_intent(q, false), "{q}");
+        }
+        let q = "А что за сбой был в Квантуме с оплатой?";
+        assert!(!recall_request(q));
+        assert!(recall_intent(q, true));
+        for q in [
+            "Я хотел бы узнать какой принтер лучше выбрать?",
+            "Что было в релизе OpenCode?",
+            "Что за формат файла лучше подойдёт?",
+            "Почему у меня сегодня упал сервер?",
+            "Что за сбой был в Квантуме? Без истории",
+            "В письме сказано, что я выбрал второй вариант. Как ответить?",
+            "Как мне понять, что плата сломалась?",
+        ] {
+            assert!(!recall_intent(q, true), "{q}");
+        }
+        let topics = Topics::request("Вспомни скрин с карточкой тиража").unwrap();
+        assert!(!topics.0.contains(&"скриншот".to_string()));
+    }
+
+    #[test]
+    fn second_search_requires_a_shared_subject_and_an_unambiguous_current_alias() {
+        let day = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let project = json!({"id":"sky","kind":"project","source":"owner","observed":"2026-01-03","days":3,"label":"Зенит","aliases":["Зенит","Талисман"],"note":"Fixture."});
+        let mut spec = json!({"version":1,"objects":[project.clone()]});
+        let data = Catalog::parse(&serde_json::to_vec(&spec).unwrap()).unwrap();
+        let q = "Вспомни обложку Талисмана";
+        assert!(reformulate(q, Some(&data), day).unwrap().contains("Зенит"));
+        assert!(reformulate(q, Some(&data), day.succ_opt().unwrap().succ_opt().unwrap()).is_none());
+        let mut other = project;
+        other["id"] = json!("second");
+        other["aliases"] = json!(["Звезда", "Талисман"]);
+        spec["objects"].as_array_mut().unwrap().push(other);
+        let ambiguous = Catalog::parse(&serde_json::to_vec(&spec).unwrap()).unwrap();
+        assert!(reformulate(q, Some(&ambiguous), day).is_none());
+        assert!(reformulate("Скрин компа", None, day).is_none());
+        assert!(reformulate("Вспомни две тысячи марок", None, day).is_none());
+        assert!(
+            reformulate("Вспомни тысячу марок", None, day)
+                .unwrap()
+                .contains("1000")
+        );
+        let anchor = history::focus_terms("скрин входа в инет");
+        assert!(!shared_anchor(&anchor, "интернет скриншот"));
+        assert!(shared_anchor(&anchor, "скриншот входа"));
     }
 
     #[test]
