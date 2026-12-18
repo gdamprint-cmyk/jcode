@@ -93,6 +93,11 @@ fn goal(request: &str) -> Option<Goal> {
             &r,
             "расширение файла|расширением файла|расширения файлов|file extension",
         );
+    // "показание" and "показатель" are measurements. Their shared
+    // prefix with "показывает" used to force a needless UI inspection.
+    let display = r.split(|c: char| !c.is_alphabetic()).any(|word| {
+        word.starts_with("показ") && !word.starts_with("показани") && !word.starts_with("показател")
+    });
     if page
         || extension
         || any(
@@ -106,10 +111,7 @@ fn goal(request: &str) -> Option<Goal> {
             ))
         || r.starts_with("[image") && any(&r, "где|показыва|пропал|поехал|не так|не то")
         || any(&r, "карточк|значок|дракон")
-            && any(
-                &r,
-                "верх|показ|видно|отрис|цвет|анимац|меню|окно|вкладк|пропал",
-            )
+            && (display || any(&r, "верх|видно|отрис|цвет|анимац|меню|окно|вкладк|пропал"))
     {
         return Some(Goal::Visual);
     }
@@ -537,6 +539,7 @@ fn gap_in(goal: Goal, prior: &[StoredMessage], history: &[StoredMessage]) -> Opt
     let mut receipt = operator_receipt::Receipt::default();
     let mut t = Trace::default();
     let mut changed_record = None;
+    let mut value_checked = None;
     let request = prior
         .last()
         .filter(|m| m.role == Role::User)
@@ -653,6 +656,23 @@ fn gap_in(goal: Goal, prior: &[StoredMessage], history: &[StoredMessage]) -> Opt
                     };
                     if p.change {
                         changed_record = Some((args, position));
+                        value_checked = (goal == Goal::General
+                            && !p.source
+                            && !p.command
+                            && recipient_view::simple_update(args, request))
+                        .then_some(false);
+                    } else if let Some(checked) = &mut value_checked
+                        && let Some((write, completed)) = changed_record
+                        && issued > completed
+                        && !p.command
+                        && !p.shallow
+                        && let Some(exact) = recipient_view::readback(name, args, content, write)
+                    {
+                        *checked = exact && observed && !failed;
+                        if *checked {
+                            t.checked = true;
+                            t.failed = false;
+                        }
                     } else if matches!(goal, Goal::Workflow | Goal::Visual)
                         && !p.command
                         && !p.shallow
@@ -773,6 +793,11 @@ fn gap_in(goal: Goal, prior: &[StoredMessage], history: &[StoredMessage]) -> Opt
                 _ => (),
             }
         }
+    }
+    // A health reply, source read or parallel query cannot discharge a
+    // named data update. Preserve the normal checks for all other changes.
+    if value_checked == Some(false) {
+        t.checked = false;
     }
     if t.waiting || !pending.is_empty() {
         return None;
@@ -1865,6 +1890,109 @@ mod tests {
             assert_eq!(goal(s), None, "{s}");
         }
     }
+    #[test]
+    fn data_edit_needs_the_result_on_the_same_record_not_an_unrelated_read() {
+        let q = "В карточке №624 поставь текущее показание датчика";
+        assert_eq!(goal(q), Some(Goal::General));
+        let prior = [message(
+            Role::User,
+            ContentBlock::Text {
+                text: q.into(),
+                cache_control: None,
+            },
+        )];
+        let key = json!({"card":624,"project":"Бук"});
+        let change = json!({"card":624,"project":"Бук","code":"X2","quantity":51});
+        let done =
+            json!({"card":624,"project":"Бук","code":"X2","quantity":51,"last_job":"completed"});
+        let mut h = Vec::from(call(
+            "apply_fields",
+            change.clone(),
+            r#"{"accepted":true,"state":"queued"}"#,
+        ));
+        let check = |rows: &[StoredMessage], ok: bool| {
+            assert_eq!(gap_in(Goal::General, &prior, rows), (!ok).then_some(VERIFY))
+        };
+        check(&h, false);
+        h.extend(call(
+            "read_sensor",
+            json!({"sensor":"NORTH"}),
+            r#"{"value":"X2"}"#,
+        ));
+        check(&h, false);
+        for patch in [
+            json!({"card":625}),
+            json!({"project":"Ясень"}),
+            json!({"board":"other"}),
+            json!({"code":"x2"}),
+            json!({"quantity":"51"}),
+            json!({"quantity":52}),
+            json!({"last_job":"failed"}),
+            json!({"last_job":"queued"}),
+            json!({"success":"unknown"}),
+            json!({"accepted":true}),
+            json!({"state":"processing"}),
+            json!({"cached":true}),
+        ] {
+            let mut item = done.clone();
+            item.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            h.extend(call("get_fields", key.clone(), &item.to_string()));
+            check(&h, false);
+        }
+        h.extend(call("read_record", json!({"card":624}), &done.to_string()));
+        h.extend(call(
+            "get_record",
+            json!({"card":624,"project":"Ясень"}),
+            &done.to_string(),
+        ));
+        check(&h, false);
+        h.extend(call(
+            "mcp__records__get_fields",
+            key.clone(),
+            &done.to_string(),
+        ));
+        check(&h, true);
+        assert!(gap_in(Goal::Visual, &prior, &h).is_some());
+        h.extend(call(
+            "get_fields",
+            key.clone(),
+            r#"{"card":624,"project":"Бук","code":"X2"}"#,
+        ));
+        check(&h, false);
+        h.extend(call("read_record", key.clone(), &done.to_string()));
+        check(&h, true);
+        h.extend(call("apply_fields", change.clone(), "accepted"));
+        check(&h, false);
+        assert!(!recipient_view::simple_update(&key, q));
+        assert!(!recipient_view::simple_update(&change, "№6240"));
+        assert!(!recipient_view::simple_update(
+            &json!({"card":624,"action":"deploy","value":"1"}),
+            q
+        ));
+    }
+
+    #[test]
+    fn measured_values_are_distinct_from_on_screen_checks() {
+        for s in [
+            "Обнови показания счётчика в карточке",
+            "В карточке поправь показатель",
+            "Замени метку в карточке на показание поста",
+        ] {
+            assert_eq!(goal(s), Some(Goal::General), "{s}");
+        }
+        for s in [
+            "В карточке не показан номер",
+            "Карточка не показывает показания",
+            "В карточке не видно значение",
+            "Показания в карточке на экране обрезаны",
+            "Показ карточки вверху",
+        ] {
+            assert_eq!(goal(s), Some(Goal::Visual), "{s}");
+        }
+    }
+
     #[test]
     fn facts_about_documents_are_not_visual_defects() {
         for query in [
