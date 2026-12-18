@@ -1,4 +1,4 @@
-#![cfg_attr(test, allow(clippy::await_holding_lock))]
+﻿#![cfg_attr(test, allow(clippy::await_holding_lock))]
 // reference: https://docs.rs/tokio/latest/tokio/sync/struct.Mutex.html
 // `Mutex::try_lock` returns Err(TryLockError) without waiting, unlike
 // `lock().await` which queues on a FIFO basis; the busy-agent tests below
@@ -101,6 +101,7 @@ async fn busy_agent_message_acceptance_does_not_wait_for_agent_lock() {
 
     tokio::time::timeout(Duration::from_millis(500), async {
         start_processing_message(
+            None,
             ProcessingMessage {
                 inline_html: false,
                 jarvis_voice: false,
@@ -1585,7 +1586,7 @@ async fn lightweight_comm_request_skips_full_session_initialization() {
         event_counter,
         swarm_event_tx,
         "jcode-test".to_string(),
-        "🧪".to_string(),
+        "ЁЯзк".to_string(),
         mcp_pool,
         shutdown_signals,
         soft_interrupt_queues,
@@ -1739,7 +1740,7 @@ async fn message_that_is_a_local_ui_command_is_refused_not_prompted() {
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         broadcast::channel(8).0,
         "jcode-test".to_string(),
-        "🧪".to_string(),
+        "ЁЯзк".to_string(),
         Arc::new(crate::mcp::SharedMcpPool::from_default_config()),
         Arc::new(RwLock::new(HashMap::new())),
         empty_interrupt_queues(),
