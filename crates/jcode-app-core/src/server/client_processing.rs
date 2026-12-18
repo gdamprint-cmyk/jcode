@@ -1,4 +1,4 @@
-﻿// reference: https://github.com/1jehuang/jcode/blob/master/crates/jcode-app-core/src/server/client_processing.rs - upstream extraction read this session; fork fixes e18cdb615/b9523203c (git HEAD, read this session) ported onto it
+// reference: https://github.com/1jehuang/jcode/blob/master/crates/jcode-app-core/src/server/client_processing.rs - upstream extraction read this session; fork fixes e18cdb615/b9523203c (git HEAD, read this session) ported onto it
 use super::*;
 
 // A client request ID is not a turn identity: clients can reuse it after cancel.

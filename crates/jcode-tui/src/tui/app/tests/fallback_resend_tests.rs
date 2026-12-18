@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 
 const ASTRA: &str = "gpt-6.3-astra";
 const EXHAUSTED: &str = "selected serverless account has exhausted its usage quota";
@@ -118,7 +118,7 @@ fn serverless_quota_failover_resends_once_only_on_exact_relay_confirmation() {
             assert!(
                 pending
                     .iter()
-                    .any(|m| m.content.starts_with("тЖк Switching to "))
+                    .any(|m| m.content.starts_with("↪ Switching to "))
             );
             let interleaved = should_retry && catalog_label == named;
             if interleaved {
@@ -153,7 +153,7 @@ fn serverless_quota_failover_resends_once_only_on_exact_relay_confirmation() {
             if should_retry {
                 let confirmed = (
                     "system",
-                    "тЬУ Usage limit reached. Switched to account openai-2. Retrying.",
+                    "✓ Usage limit reached. Switched to account openai-2. Retrying.",
                 );
                 if interleaved {
                     assert_eq!(
