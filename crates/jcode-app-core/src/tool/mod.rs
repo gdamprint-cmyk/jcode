@@ -57,13 +57,23 @@ pub(crate) mod serde_coerce;
 pub(crate) mod session_http;
 pub(crate) mod search_scope;
 pub(crate) mod owner_memory;
+pub(crate) mod owner_objects;
 
 /// Read-only local preview of the same pre-tool context used by direct turns.
 pub fn owner_context_preview() -> Option<String> {
+    owner_context_for_query(None)
+}
+
+pub fn owner_context_for_query(query: Option<&str>) -> Option<String> {
     if !owner_memory::workflow_enabled() {
         return None;
     }
-    owner_memory::snapshot(crate::config::config().features.memory)
+    let use_memory = crate::config::config().features.memory;
+    let mut snapshot = owner_memory::snapshot(use_memory);
+    if use_memory && let Some(q) = query {
+        owner_objects::extend(&mut snapshot, q, None);
+    }
+    snapshot
 }
 mod session_search;
 pub(crate) mod session_search_index;
@@ -136,6 +146,7 @@ pub(crate) use session_search::spawn_recent_index_warmup;
 struct SessionToolPolicy {
     local_names: search_scope::Names,
     profile_source: Option<owner_memory::Evidence>,
+    history_topics: Option<owner_objects::Topics>,
     creation_ceiling: Option<HashSet<String>>,
     allowed_tools: Option<HashSet<String>>,
     disabled_tools: HashSet<String>,
@@ -184,6 +195,7 @@ pub(crate) fn register_session_tool_policy(
         SessionToolPolicy {
             local_names: Default::default(),
             profile_source: None,
+            history_topics: None,
             creation_ceiling: None,
             allowed_tools,
             disabled_tools,
@@ -210,6 +222,7 @@ pub(crate) fn set_session_tool_policy(
         SessionToolPolicy {
             local_names: Default::default(),
             profile_source: None,
+            history_topics: None,
             creation_ceiling: None,
             allowed_tools,
             disabled_tools,

@@ -205,8 +205,157 @@ impl SessionToolPolicyRegistration {
             && policy.owner == Some(self.owner)
         {
             policy.profile_source = evidence;
+            policy.history_topics = text.and_then(super::owner_objects::Topics::request);
         }
     }
+}
+
+/// These short, unambiguous declarations can be applied without an extra
+/// model turn. Free-form requests still use the existing evidence-gated tool.
+/// No paths, tool permissions, network rules or model switches here.
+fn automatic_key(text: &str) -> Option<&'static str> {
+    if !owner_statement(text) {
+        return None;
+    }
+    let folded = text
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .to_lowercase()
+        .replace('ё', "е");
+    let s = if let Some(rest) = folded.strip_prefix("запомни") {
+        if !rest.starts_with([' ', ',', ':', '—', '-']) {
+            return None;
+        }
+        rest.trim_start_matches([' ', ',', ':', '—', '-'])
+    } else {
+        folded.as_str()
+    };
+    let s = s.strip_prefix("что ").unwrap_or(s);
+    let s = s.strip_prefix("теперь ").unwrap_or(s);
+    let s = s.strip_prefix("у меня ").unwrap_or(s);
+    for (key, heads, values) in [
+        (
+            "default-browser",
+            &[
+                "мой основной браузер",
+                "основной браузер",
+                "мой браузер по умолчанию",
+                "по умолчанию используй браузер",
+                "по умолчанию открывай сайты в",
+            ][..],
+            &[
+                "comet",
+                "комет",
+                "chrome",
+                "хром",
+                "firefox",
+                "edge",
+                "vivaldi",
+                "brave",
+                "yandex",
+                "яндекс браузер",
+                "safari",
+            ][..],
+        ),
+        (
+            "diagram-format",
+            &[
+                "формат схем по умолчанию",
+                "для схем по умолчанию используй",
+                "для схем я предпочитаю",
+                "для схем предпочитаю",
+                "я предпочитаю схемы в",
+                "по умолчанию делай схемы в",
+            ][..],
+            &[
+                "pdf", "png", "svg", "jpg", "jpeg", "webp", "html", "mermaid",
+            ][..],
+        ),
+        (
+            "answer-language",
+            &[
+                "всегда отвечай",
+                "предпочитаю ответы",
+                "по умолчанию отвечай",
+                "отвечай по умолчанию",
+            ][..],
+            &[
+                "по-русски",
+                "на русском",
+                "на русском языке",
+                "по-английски",
+                "на английском",
+                "на английском языке",
+            ][..],
+        ),
+        (
+            "answer-order",
+            &["мне удобнее", "мне удобно", "я предпочитаю", "по умолчанию"][..],
+            &[
+                "сначала видеть результат",
+                "сначала видеть вывод",
+                "сначала видеть ответ",
+                "сначала короткий ответ",
+                "сначала выводы",
+                "сначала подробности",
+                "сначала результат, потом объяснение",
+            ][..],
+        ),
+    ] {
+        for head in heads {
+            if let Some(tail) = s.strip_prefix(head)
+                && tail.starts_with([' ', ':', '-', '—'])
+                && values.contains(&tail.trim_start_matches([' ', ':', '-', '—']))
+            {
+                return Some(key);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn auto_learn(session: &str, text: &str) -> Option<&'static str> {
+    use super::memory_write_gate::{self, GateOutcome};
+    let text = text.trim();
+    let key = automatic_key(text)?;
+    let home = crate::storage::jcode_dir().ok()?;
+    let policy = session_tool_policy(session)?;
+    if policy.disabled_tools.contains("memory")
+        || policy
+            .allowed_tools
+            .as_ref()
+            .is_some_and(|tools| !tools.contains("memory"))
+        || !home.join("tools/jc-health/learn.enabled").is_file()
+        || memory_write_gate::gate_enabled()
+        || statement(session, text).ok().as_deref() != Some(text)
+        || !matches!(
+            memory_write_gate::evaluate_memory_write(session, "global", "preference", text),
+            GateOutcome::Allowed
+        )
+    {
+        return None;
+    }
+    let manager = MemoryManager::new();
+    let saved = remember(
+        &manager,
+        session,
+        key,
+        "global",
+        MemoryEntry::new(MemoryCategory::Preference, text).with_source(session),
+    );
+    let Ok(id) = saved else {
+        crate::logging::warn("Explicit preference was not saved to the local profile");
+        return None;
+    };
+    let stored = id == format!("{PREFIX}{key}")
+        && pinned(&manager)
+            .ok()?
+            .into_iter()
+            .any(|e| e.id == id && e.content == text);
+    if stored {
+        crate::memory::mark_memories_known(session, &[id], "stored direct owner preference");
+    }
+    stored.then_some(key)
 }
 
 fn eligible(entry: &MemoryEntry) -> bool {
@@ -286,10 +435,10 @@ pub(super) fn remember(
     );
     let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let existing = pinned(manager)?;
+    if let Some(same) = existing.iter().find(|e| e.content == entry.content) {
+        return Ok(same.id.clone());
+    }
     if let Some(old) = existing.iter().find(|e| e.id == entry.id) {
-        if old.content == entry.content {
-            return Ok(old.id.clone());
-        }
         ensure!(
             old.updated_at <= source.received,
             "A newer preference was recorded. Read it before updating."

@@ -69,6 +69,7 @@ pub mod memory_agent;
 pub mod memory_graph;
 pub mod memory_hindsight;
 pub mod memory_log;
+pub mod owner_history;
 pub mod memory_types;
 pub mod message;
 pub mod mobile_runner;

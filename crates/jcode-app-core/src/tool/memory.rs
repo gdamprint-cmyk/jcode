@@ -99,7 +99,7 @@ impl Tool for MemoryTool {
     }
 
     fn description(&self) -> &str {
-        "Manage memory."
+        "Manage memory. Use history for original messages when the owner asks about prior sessions. Use keywords from this request."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -109,7 +109,7 @@ impl Tool for MemoryTool {
                 "intent": super::intent_schema_property(),
                 "action": {
                     "type": "string",
-                    "enum": ["remember", "recall", "search", "list", "forget", "tag", "link", "related"],
+                    "enum": ["remember", "recall", "search", "history", "list", "forget", "tag", "link", "related"],
                     "description": "Action."
                 },
                 "content": { "type": "string" },
@@ -142,6 +142,17 @@ impl Tool for MemoryTool {
         let manager = self.scoped_manager(&ctx);
 
         match input.action.as_str() {
+            "history" => {
+                let query = input
+                    .query
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("query required"))?;
+                Ok(ToolOutput::new(super::owner_objects::more(
+                    &session_id,
+                    query,
+                    input.limit.unwrap_or(5),
+                )?))
+            }
             "remember" => {
                 let content = input
                     .content

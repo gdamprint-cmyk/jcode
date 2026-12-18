@@ -1556,7 +1556,18 @@ pub fn run_session_rename_command(
 }
 
 pub enum MemorySubcommand {
-    Context,
+    Context {
+        query: Option<String>,
+    },
+    History {
+        query: Option<String>,
+        refresh: bool,
+        since: Option<chrono::NaiveDate>,
+        until: Option<chrono::NaiveDate>,
+        session: Option<String>,
+        limit: usize,
+        json: bool,
+    },
     List {
         scope: String,
         tag: Option<String>,

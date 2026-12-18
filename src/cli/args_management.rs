@@ -173,8 +173,32 @@ pub(crate) enum AmbientCommand {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum MemoryCommand {
-    /// Preview local known folders and pinned preferences used before an owner turn
-    Context,
+    /// Preview local folders, preferences and (optionally) the active objects for a task
+    Context {
+        /// Preview the relevant object context without executing the task
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Find a direct owner message in local JCode sessions. No model or network.
+    History {
+        /// Omit for index statistics
+        query: Option<String>,
+        /// Refresh changed sessions and remove deleted sources first
+        #[arg(long)]
+        refresh: bool,
+        /// Earliest local calendar date (YYYY-MM-DD), inclusive
+        #[arg(long)]
+        since: Option<chrono::NaiveDate>,
+        /// Last local calendar date (YYYY-MM-DD), inclusive
+        #[arg(long)]
+        until: Option<chrono::NaiveDate>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(short, long, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// List all stored memories
     List {
         /// Filter by scope (project, global, all)
