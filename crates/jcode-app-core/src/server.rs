@@ -143,7 +143,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OnceCell, RwLock, broadcast, mpsc};
 
 mod session_manager;
-pub(super) use session_manager::SessionManager;
+pub(crate) use session_manager::another_daemon_owns_session;
+pub(super) use session_manager::{SessionManager, remove_session_entry};
 pub(super) type SessionAgents = Arc<SessionManager>;
 pub(super) type ChannelSubscriptions =
     Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>;
@@ -160,22 +161,6 @@ async fn has_live_headless_worker(sessions: &SessionAgents, swarm_state: &SwarmS
         .await
         .values()
         .any(|member| member.is_headless && live_sessions.contains(&member.session_id))
-}
-
-/// Remove a live server session and its process-presence marker as one
-/// lifecycle operation. Server-owned sessions all share the long-running
-/// server PID, so leaving the marker behind makes presence UIs count the
-/// removed session forever.
-pub(super) async fn remove_session_entry(
-    sessions: &SessionAgents,
-    session_id: &str,
-) -> Option<Arc<Mutex<Agent>>> {
-    let removed = sessions.remove(session_id).await;
-    if removed.is_some() {
-        crate::storage::unregister_active_pid(session_id);
-        crate::session_env::remove_session_env(session_id);
-    }
-    removed
 }
 
 /// Keep session presence locked until the synchronous registry update finishes.
@@ -463,7 +448,7 @@ use self::reload_state::{
 pub(crate) use self::lifecycle::reserve_per_run_delivery;
 pub use self::lifecycle::{
     configure_temporary_server, per_run_server_owner, restore_legacy_server_lifetime,
-    temporary_server_enabled, use_per_run_socket,
+    temporary_server_enabled, use_local_resume_socket, use_per_run_socket,
 };
 #[cfg(unix)]
 pub use self::socket::spawn_server_notify;

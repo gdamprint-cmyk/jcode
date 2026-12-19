@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+mod admin_session;
 mod cancellation;
 mod client_identity;
 mod disk;
@@ -44,6 +45,7 @@ pub use turns::VaultRouteError;
 mod usage;
 mod vault_exchange;
 mod vault_routes;
+use admin_session::{admin_awaiting_admission, admin_session_path};
 pub use cancellation::{
     InterleaveRequest, LiveInterleaves, LiveTurnEvent, LiveTurnProgress, LiveVaultSync,
     live_event_reporter, live_execution_reporter, live_interleave_receiver, live_interleave_taker,
@@ -77,28 +79,11 @@ const MAX_HEADER_LINES: usize = 64;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_TURNS_PER_MINUTE: usize = 60;
 
-/// Resolves `<tenant>/<session>` to a saved gateway session file, rejecting traversal.
-fn admin_session_path(storage_root: &std::path::Path, rest: &str) -> Option<std::path::PathBuf> {
-    let (tenant, session) = rest.split_once('/')?;
-    let ok = |v: &str| {
-        !v.is_empty()
-            && v.len() <= 128
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    (ok(tenant) && ok(session)).then(|| {
-        storage_root
-            .join("tenants")
-            .join(tenant)
-            .join("sessions")
-            .join(format!("{session}.json"))
-    })
-}
-
 /// Saved transcripts are only written when a turn completes. Merge the turn
 /// checkpoint so sessions whose first (or latest) turn is still running, or
 /// died mid-turn, still show their conversation including the pending prompt.
 fn admin_transcript_view(
+    (tenant, session): (&str, &str),
     transcript: Option<Vec<u8>>,
     checkpoint: Option<Vec<u8>>,
     progress: Option<LiveTurnProgress>,
@@ -117,6 +102,14 @@ fn admin_transcript_view(
         Some(bytes) => serde_json::from_slice(bytes).ok()?,
         None => serde_json::json!({ "turns": [] }),
     };
+    if let Some(obj) = saved.as_object_mut() {
+        let awaiting_admission =
+            pending.is_some_and(|cp| admin_awaiting_admission(tenant, session, cp));
+        // Saved transcripts can be uploaded by clients. Never trust queue fields there.
+        obj.remove("pending_dispatch");
+        obj.remove("pending_turn_id");
+        obj.insert("awaiting_admission".into(), awaiting_admission.into());
+    }
     let encode = |mut view| {
         session_index::redact_replay(&mut view);
         serde_json::to_vec(&view).ok()
@@ -153,7 +146,7 @@ fn admin_transcript_view(
         obj.remove("context");
         obj.insert("relay_history".into(), serde_json::Value::Array(history));
         obj.insert("in_flight".into(), unfinished.into());
-        // An abandoned checkpoint still has a prompt, but no running agent.
+        // Only this generation's registry can supply live progress.
         obj.insert("live_progress".into(), serde_json::json!(progress));
         obj.insert("turn_started_at".into(), cp["updated_at_unix_s"].clone());
     }
@@ -720,7 +713,7 @@ async fn handle_request(
             )
             .await;
         }
-        let Some(file) = admin_session_path(&storage_root, rest) else {
+        let Some((tenant, session, file)) = admin_session_path(&storage_root, rest) else {
             return respond(
                 &mut stream,
                 "400 Bad Request",
@@ -737,14 +730,12 @@ async fn handle_request(
                 .unwrap_or_else(|e| e.into_inner())
                 .cancellations,
         );
-        let progress = rest
-            .split_once('/')
-            .and_then(|(tenant, session)| registry.admin_progress(tenant, session));
+        let progress = registry.admin_progress(tenant, session);
         let checkpoint = tokio::fs::read(file.with_extension("checkpoint.json"))
             .await
             .ok();
         let transcript = tokio::fs::read(&file).await.ok();
-        return match admin_transcript_view(transcript, checkpoint, progress) {
+        return match admin_transcript_view((tenant, session), transcript, checkpoint, progress) {
             Some(body) => respond(&mut stream, "200 OK", "application/json", &body).await,
             None => {
                 respond(

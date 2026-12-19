@@ -1,3 +1,4 @@
+mod local_resume;
 #[path = "tool_unlock.rs"]
 mod tool_unlock;
 
@@ -206,12 +207,31 @@ impl Agent {
         self.emit_context_messages_since(alert_start, &event_tx);
 
         let system_reminder = system_reminder.filter(|value| !value.trim().is_empty());
+        // The F2 client renders its own switch notice. Keep the instruction
+        // out of both the live context echo and the rendered transcript.
+        let local_resume = user_message.trim().is_empty()
+            && images.is_empty()
+            && system_reminder.as_deref() == Some(Self::LOCAL_RESUME_REMINDER);
+        if local_resume {
+            anyhow::ensure!(
+                self.uses_local_provider(),
+                "Local continuation requires a local provider"
+            );
+            anyhow::ensure!(
+                Self::local_resume_prompt(&self.session.messages).is_some(),
+                "Local continuation stopped: the request is missing or was already continued. Check the transcript before retrying."
+            );
+        }
         // A reminder-only turn (e.g. reload recovery) used to persist an empty
         // user message, so the model saw a blank prompt and asked about it.
         // Carry the reminder as the turn's message instead.
         let (user_message, system_reminder, display_role, continues_turn) = match system_reminder {
             Some(reminder) if user_message.trim().is_empty() && images.is_empty() => (
-                std::borrow::Cow::Owned(format!("[auto] {}", reminder.trim())),
+                std::borrow::Cow::Owned(if local_resume {
+                    reminder
+                } else {
+                    format!("[auto] {}", reminder.trim())
+                }),
                 None,
                 display_role.or(Some(crate::session::StoredDisplayRole::System)),
                 true,
@@ -236,9 +256,10 @@ impl Agent {
             true,
         )?;
         // Jarvis input already has a user echo (or a turn-start pickup).
-        if continues_turn
-            || display_role
-                .is_some_and(|role| role != crate::session::StoredDisplayRole::JarvisUser)
+        if !local_resume
+            && (continues_turn
+                || display_role
+                    .is_some_and(|role| role != crate::session::StoredDisplayRole::JarvisUser))
         {
             self.emit_context_messages_since(input_start, &event_tx);
         }

@@ -129,62 +129,7 @@ fn handle_server_event_inner(
 
     let had_remote_resume_activity = app.remote_resume_activity.is_some();
 
-    // A turn can start in this session without this client sending a message:
-    // swarm wake delivery, background-task wakes, scheduled tasks, resume-all,
-    // or another window attached to the same session. When live turn-stream
-    // events arrive while this client thinks the session is idle, adopt the
-    // turn so the status line/spinner reflect the in-progress work and the
-    // terminal Done/Error event can settle it like a resumed remote turn.
-    let externally_started_turn_event = app.current_message_id.is_none()
-        && !app.is_processing
-        && matches!(
-            &event,
-            ServerEvent::TextDelta { .. }
-                | ServerEvent::TextReplace { .. }
-                | ServerEvent::TextSuffixReplace { .. }
-                | ServerEvent::ReasoningDelta { .. }
-                | ServerEvent::ReasoningDone { .. }
-                | ServerEvent::ToolStart { .. }
-                | ServerEvent::ToolInput { .. }
-                | ServerEvent::ToolExec { .. }
-                | ServerEvent::ToolDone { .. }
-                | ServerEvent::BatchProgress { .. }
-                | ServerEvent::ConnectionPhase { .. }
-                | ServerEvent::StatusDetail { .. }
-        );
-    if app.restored_failed_input.is_some()
-        && matches!(
-            &event,
-            ServerEvent::TextDelta { .. }
-                | ServerEvent::TextReplace { .. }
-                | ServerEvent::TextSuffixReplace { .. }
-                | ServerEvent::ReasoningDelta { .. }
-                | ServerEvent::ToolStart { .. }
-                | ServerEvent::ToolInput { .. }
-                | ServerEvent::ToolExec { .. }
-                | ServerEvent::ToolDone { .. }
-                | ServerEvent::BatchProgress { .. }
-        )
-    {
-        app.withdraw_restored_failed_input_on_resume();
-    }
-    if externally_started_turn_event {
-        // Legacy servers may start the next turn without TurnStarted or
-        // KvCacheRequest. A reconnect to an open call is not a new request.
-        if app.cost.remote_call.closed {
-            app.mark_stream_usage_call_boundary();
-            remote.reset_call_output_tokens_seen();
-        }
-        app.streaming.response_output.reset();
-        crate::logging::info(
-            "Adopting externally started turn: stream event received while idle with no current_message_id",
-        );
-        app.is_processing = true;
-        if app.processing_started.is_none() {
-            app.processing_started = Some(Instant::now());
-        }
-        app.last_stream_activity = Some(Instant::now());
-    }
+    event_dispatch::observe_turn_stream(app, &event, remote);
 
     if matches!(
         &event,
@@ -816,6 +761,7 @@ fn handle_server_event_inner(
             app.stream_message_ended = false;
             app.processing_started = None;
             app.current_message_id = None;
+            app.finish_local_resume_if_idle();
             remote.clear_pending();
             remote.reset_call_output_tokens_seen();
             let auto_poked = app.schedule_turn_end_followups();
@@ -1462,6 +1408,9 @@ fn handle_server_event_inner(
         }
         ServerEvent::Reloading { .. } => {
             app.scheduled_reload_recoveries.clear();
+            if !app.local_resume_needs_snapshot() {
+                app.local_resume = None;
+            }
             app.append_reload_message("🔄 Server reload initiated...");
             // In-process server reloads (self-dev build-reload) keep the same
             // server PID and never disconnect this client, so the reconnect-time
@@ -1611,6 +1560,11 @@ fn handle_server_event_inner(
             }
             let carries_server_identity =
                 server_name.is_some() || server_version.is_some() || is_canary.is_some();
+            // Catalog-only History must not satisfy F2's attach gate or
+            // consume the first real transcript, even with a cached session.
+            if app.awaiting_local_history() && !carries_server_identity {
+                return false;
+            }
             let authoritative = session_changed || carries_server_identity;
             // Catalog replies may have been built before the latest hosted inference.
             let apply_identity = authoritative
@@ -1631,11 +1585,19 @@ fn handle_server_event_inner(
             let history_message_count = messages.len();
             let history_mcp_count = mcp_servers.len();
             let history_model = provider_model.clone();
+            let local_provider = app.awaiting_local_history().then(|| provider_name.clone());
+            let local_prompt = app.local_history_prompt(&messages);
+            let local_busy = activity
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.is_processing);
 
             // An owned daemon may wait for background work before it can
             // upgrade. Once dispatch will only show a notice, accept History
             // so a prompt held during attach can actually be sent.
-            if app.auto_server_reload
+            // The F2 daemon was just started from this exact executable.
+            // Reloading mid-handoff would lose the one-shot continuation.
+            if !app.awaiting_local_history()
+                && app.auto_server_reload
                 && app.server_auto_reload_attempts < MAX_AUTO_SERVER_RELOADS
                 && !crate::tui::is_ssh_remote()
                 && should_defer_history_for_runtime_identity(
@@ -1864,7 +1826,11 @@ fn handle_server_event_inner(
             if upstream_provider.is_some() {
                 app.upstream_provider = upstream_provider;
             }
-            if apply_identity && (session_changed || resolved_credential.is_some()) {
+            if apply_identity
+                && (session_changed
+                    || resolved_credential.is_some()
+                    || app.awaiting_local_history())
+            {
                 app.remote_resolved_credential = resolved_credential;
             }
             if session_changed || connection_type.is_some() {
@@ -1981,6 +1947,7 @@ fn handle_server_event_inner(
 
             if !crate::tui::is_ssh_remote()
                 && server_has_update == Some(true)
+                && !app.awaiting_local_history()
                 && !app.pending_server_reload
             {
                 app.pending_server_reload = true;
@@ -2219,6 +2186,26 @@ fn handle_server_event_inner(
             // welcome tip). Re-apply it so it stays visible on the idle screen
             // instead of flashing for a moment and disappearing.
             app.reapply_pending_startup_notice_if_cleared();
+
+            if let Some(provider) = local_provider {
+                app.confirm_local_history(
+                    &session_id,
+                    provider.as_deref(),
+                    history_model.as_deref(),
+                    local_prompt,
+                    local_busy,
+                );
+            }
+            if app.handles_local_recovery(&session_id) {
+                if carries_server_identity && !local_busy && app.remote_turn_fence.active.is_none()
+                {
+                    app.finish_local_resume_if_idle();
+                }
+                app.pending_reload_reconnect_status = None;
+                // F2 replaces this bootstrap's generic interruption directive.
+                // A replay of the same History must not launch a second turn.
+                return true;
+            }
 
             let should_consume_pending_reload_status = match app
                 .pending_reload_reconnect_status

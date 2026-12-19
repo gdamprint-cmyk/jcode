@@ -534,6 +534,14 @@ pub(super) async fn handle_client(
     let mut provisional_session = true;
     let mut pending_request = Some(initial_request);
 
+    let swarm_status = SwarmStatusRefs {
+        members: &swarm_members,
+        swarms_by_id: &swarms_by_id,
+        event_history: &event_history,
+        event_counter: &event_counter,
+        event_tx: &swarm_event_tx,
+    };
+
     let connection_result: Result<()> = async {
     loop {
         let mut request = if let Some(request) = pending_request.take() {
@@ -571,13 +579,7 @@ pub(super) async fn handle_client(
                             task: &mut processing_task,
                         },
                         &client_connection_id, &client_connections,
-                        &SwarmStatusRefs {
-                            members: &swarm_members,
-                            swarms_by_id: &swarms_by_id,
-                            event_history: &event_history,
-                            event_counter: &event_counter,
-                            event_tx: &swarm_event_tx,
-                        },
+                        &swarm_status,
                     ).await;
                 } else {
                     break;
@@ -760,13 +762,7 @@ pub(super) async fn handle_client(
                 task: &mut processing_task,
             },
             &client_connection_id, &client_connections,
-            &SwarmStatusRefs {
-                members: &swarm_members,
-                swarms_by_id: &swarms_by_id,
-                event_history: &event_history,
-                event_counter: &event_counter,
-                event_tx: &swarm_event_tx,
-            },
+            &swarm_status,
         ).await;
         // Reserve before Ack or any session mutation, not just when the turn
         // eventually polls. Upgrade requests themselves must not reserve work.
@@ -871,13 +867,7 @@ pub(super) async fn handle_client(
                 },
                 &session_control,
                 &client_event_tx,
-                &SwarmStatusRefs {
-                    members: &swarm_members,
-                    swarms_by_id: &swarms_by_id,
-                    event_history: &event_history,
-                    event_counter: &event_counter,
-                    event_tx: &swarm_event_tx,
-                },
+                &swarm_status,
                 Some(id),
                 Some(request_decoded_at),
                 Some(&sessions),
@@ -1150,6 +1140,7 @@ pub(super) async fn handle_client(
                     false,
                 );
                 let reused_input = start_processing_message(
+                    &sessions,
                     Some(&mut account_retry),
                     ProcessingMessage {
                         inline_html: crate::tool::inline_html::advertised(connection_client_name.as_deref()),
@@ -1172,13 +1163,7 @@ pub(super) async fn handle_client(
                     &client_event_tx,
                     &processing_done_tx,
                     active_terminal_env.clone(),
-                    &SwarmStatusRefs {
-                        members: &swarm_members,
-                        swarms_by_id: &swarms_by_id,
-                        event_history: &event_history,
-                        event_counter: &event_counter,
-                        event_tx: &swarm_event_tx,
-                    },
+                    &swarm_status,
                 )
                 .await;
                 // Other windows attached to this session only see the turn's
@@ -1217,13 +1202,7 @@ pub(super) async fn handle_client(
                     },
                     &session_control,
                     &client_event_tx,
-                    &SwarmStatusRefs {
-                        members: &swarm_members,
-                        swarms_by_id: &swarms_by_id,
-                        event_history: &event_history,
-                        event_counter: &event_counter,
-                        event_tx: &swarm_event_tx,
-                    },
+                    &swarm_status,
                     Some(id),
                     Some(request_decoded_at),
                     Some(&sessions),
@@ -1276,6 +1255,7 @@ pub(super) async fn handle_client(
                 if start_idle_turn {
                     let accepted_content = content.clone();
                     start_processing_message(
+                        &sessions,
                         None,
                         ProcessingMessage {
                             inline_html: crate::tool::inline_html::advertised(connection_client_name.as_deref()),
@@ -1298,13 +1278,7 @@ pub(super) async fn handle_client(
                         &client_event_tx,
                         &processing_done_tx,
                         active_terminal_env.clone(),
-                        &SwarmStatusRefs {
-                            members: &swarm_members,
-                            swarms_by_id: &swarms_by_id,
-                            event_history: &event_history,
-                            event_counter: &event_counter,
-                            event_tx: &swarm_event_tx,
-                        },
+                        &swarm_status,
                     )
                     .await;
                     // Ack only confirms receipt, not injection. TUI callers
@@ -2634,6 +2608,7 @@ pub(super) async fn handle_client(
                                 }
                             }
                             start_processing_message(
+                                &sessions,
                                 None,
                                 ProcessingMessage {
                                     inline_html: crate::tool::inline_html::advertised(connection_client_name.as_deref()),
@@ -2650,11 +2625,7 @@ pub(super) async fn handle_client(
                                 },
                                 &agent, &client_event_tx, &processing_done_tx,
                                 active_terminal_env.clone(),
-                                &SwarmStatusRefs {
-                                    members: &swarm_members, swarms_by_id: &swarms_by_id,
-                                    event_history: &event_history, event_counter: &event_counter,
-                                    event_tx: &swarm_event_tx,
-                                },
+                                &swarm_status,
                             ).await;
                         }
                     },
@@ -3583,13 +3554,7 @@ pub(super) async fn handle_client(
                         processing_session_id.as_deref(),
                         result,
                         report,
-                        &SwarmStatusRefs {
-                            members: &swarm_members,
-                            swarms_by_id: &swarms_by_id,
-                            event_history: &event_history,
-                            event_counter: &event_counter,
-                            event_tx: &swarm_event_tx,
-                        },
+                        &swarm_status,
                     )
                     .await;
                 }

@@ -57,8 +57,12 @@ pub(in super::super) async fn process_remote_followups(
     // history would stay unloaded forever, and every typed prompt would be stuck
     // behind "Loading session..." until the user restarted (server/client binary
     // mismatch reload-handoff stall).
-    if app.pending_server_reload && !app.is_processing {
-        dispatch_pending_server_reload(app, remote).await;
+    // A catalog History can repeat the update hint while a prompt waits for
+    // admission. A notice alone must not consume the only wakeup on expiry.
+    if app.pending_server_reload
+        && !app.is_processing
+        && dispatch_pending_server_reload(app, remote).await
+    {
         return;
     }
 
@@ -84,6 +88,10 @@ pub(in super::super) async fn process_remote_followups(
 
     if app.pending_queued_dispatch {
         note_startup_submit_deferred(app, "pending_queued_dispatch in progress");
+        return;
+    }
+
+    if app.dispatch_local_resume(remote).await {
         return;
     }
 

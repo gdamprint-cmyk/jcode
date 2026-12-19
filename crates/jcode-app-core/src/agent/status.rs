@@ -22,6 +22,31 @@ fn assistant_output_tail_after(messages: &[StoredMessage], start_index: usize) -
 }
 
 impl Agent {
+    pub(super) fn persist_session_exit(&mut self, status: SessionStatus) {
+        // A close normally checkpoints the entire in-memory conversation. An
+        // old relay must not replace a newer local route or erase a completed
+        // continuation just because its socket closed last.
+        if self.provider.name() == "serverless"
+            && (crate::server::another_daemon_owns_session(&self.session.id)
+                || self.session.relay_storage_changed())
+        {
+            logging::info(&format!(
+                "Skipping stale relay exit save for {}",
+                self.session.id
+            ));
+            return;
+        }
+        self.persist_soft_interrupt_snapshot();
+        if let SessionStatus::Crashed { message } = status {
+            self.session.mark_crashed(message);
+        } else {
+            self.session.mark_closed();
+        }
+        if !self.session.messages.is_empty() {
+            self.persist_session_best_effort("session exit state");
+        }
+    }
+
     /// Read-only source for splitting a new session before its first persistence.
     pub(crate) fn session_for_split(&self) -> &Session {
         &self.session
@@ -346,14 +371,7 @@ impl Agent {
     /// session's route metadata is rewritten to match, so swarm workers and
     /// later resumes inherit the route this session actually runs on.
     pub(crate) fn restore_session_model_from_session(&mut self) {
-        if self.uses_local_provider()
-            && (self.session.provider_key.as_deref() == Some("serverless")
-                || self
-                    .session
-                    .runtime
-                    .as_deref()
-                    .is_some_and(|runtime| runtime.to_ascii_lowercase().contains("serverless")))
-        {
+        if self.uses_local_provider() && self.session.has_serverless_route() {
             return self.restore_relay_route_locally();
         }
         let Some(model) = self.session.model.clone() else {

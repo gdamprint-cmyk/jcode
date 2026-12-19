@@ -191,6 +191,29 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
     if args.no_serverless {
         crate::serverless_client::clear_serverless_env();
     }
+    if let Some(owner) = hot_exec::take_local_resume(
+        args.resume.as_deref(),
+        args.no_serverless
+            && !args.serverless
+            && args.socket.is_none()
+            && matches!(args.command, None | Some(Command::SelfDev { build: false })),
+    ) {
+        // This is a runtime switch, not a shared-server reload. The old
+        // serverless process can still be serving another attached window.
+        if args.command.is_some() {
+            crate::env::set_var(selfdev::CLIENT_SELFDEV_ENV, "1");
+        }
+        server::use_local_resume_socket();
+        spawn_owned_server_with_announce(&args.provider, None, None, false)
+            .await
+            .context("F2 could not start the local daemon. No continuation was sent")?;
+        return tui_launch::run_tui_client(tui_launch::TuiLaunchOptions {
+            resume_session: args.resume,
+            local_resume_from: Some(owner),
+            ..Default::default()
+        })
+        .await;
+    }
     if args.serverless {
         // Explicit cloud intent wins over a saved/inherited local runtime.
         crate::env::set_var("JCODE_SERVERLESS_RUNTIME", "serverless");
@@ -1370,6 +1393,7 @@ async fn run_default_command(args: Args) -> Result<()> {
     }
     tui_launch::run_tui_client(tui_launch::TuiLaunchOptions {
         resume_session: args.resume,
+        local_resume_from: None,
         startup_hints,
         server_spawning: !server_running,
         fresh_spawn: args.fresh_spawn,
@@ -1462,21 +1486,7 @@ mod dispatch_tests;
 /// Whether a launch should opt into serverless because the user's default
 /// (`features.serverless` or `JCODE_SERVERLESS`) is on. An explicit
 /// `--no-serverless` always wins over the default.
-pub(crate) fn should_default_to_serverless(
-    explicit_serverless: bool,
-    no_serverless: bool,
-    has_command: bool,
-    has_socket: bool,
-    default_enabled: impl FnOnce() -> bool,
-) -> bool {
-    crate::session_policy::should_default_to_serverless(
-        explicit_serverless,
-        no_serverless,
-        has_command,
-        has_socket,
-        default_enabled,
-    )
-}
+pub(crate) use crate::session_policy::should_default_to_serverless;
 
 /// How long an interactive launch waits on the gateway before falling back to
 /// a local runtime. Kept well under the overall startup timeout.

@@ -380,17 +380,27 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
         }
     }
 
+    if let Some(deadline) = app.remote_queue_retry_not_before {
+        if Instant::now() < deadline {
+            return needs_redraw;
+        }
+        app.remote_queue_retry_not_before = None;
+        // No further server event is guaranteed after a deferred reload.
+        // The ordinary tick only handles the visible and hidden queues.
+        if !app.is_processing
+            && remote.has_loaded_history()
+            && (app.pending_prompt_before_history.is_some()
+                || app.pending_prompt_after_model_switch.is_some()
+                || app.submit_input_on_startup)
+        {
+            app.pending_queued_dispatch = true;
+            return true;
+        }
+    }
+
     if dispatch_due_remote_retry(app, remote).await {
         return true;
     }
-
-    if app
-        .remote_queue_retry_not_before
-        .is_some_and(|deadline| Instant::now() < deadline)
-    {
-        return needs_redraw;
-    }
-    app.remote_queue_retry_not_before = None;
 
     // Esc redirect hold. On timeout this arms pending_queued_dispatch, which
     // the next check hands to the normal follow-up path.
@@ -1234,6 +1244,7 @@ pub(super) fn handle_disconnect(
     state: &mut RemoteRunState,
     reason: Option<RemoteDisconnectReason>,
 ) {
+    app.local_resume_disconnected();
     // The daemon may have applied the switch, but the acknowledgement was
     // lost. Never wait on an old connection's request ID or blindly resend.
     if app.pending_automatic_failover_request_id.is_some() {
@@ -1428,6 +1439,7 @@ async fn recover_stuck_remote_history(app: &mut App, remote: &mut RemoteConnecti
                     .to_string(),
             ));
             app.set_status_notice("Session history not loading - try /restart");
+            app.stop_waiting_for_local_history();
             // Clear last_attempt so we don't repeat the message every tick, but
             // keep attempts at max so we don't re-enter the retry path.
             app.remote_history_recovery_last_attempt = None;
@@ -1465,6 +1477,39 @@ async fn recover_stuck_remote_history(app: &mut App, remote: &mut RemoteConnecti
     true
 }
 
+/// Older hosted daemons publish `Starting` before waiting for background
+/// jobs. They still serve History, but reject messages with `Reloading` and
+/// never disconnect while a job is active. Match their admission check, not
+/// `recent_reload_state`, which can delete another daemon's stale marker.
+fn hosted_reload_delay(app: &App, remote: &RemoteConnection) -> Option<Duration> {
+    if app.remote_provider_name.as_deref() != Some("serverless") || crate::tui::is_ssh_remote() {
+        return None;
+    }
+    let marker = crate::server::ReloadState::load()?;
+    if marker.phase != crate::server::ReloadPhase::Starting
+        || marker.pid != remote.local_peer_pid()?
+    {
+        return None;
+    }
+    let modified = match std::fs::metadata(crate::server::reload_marker_path())
+        .and_then(|metadata| metadata.modified())
+    {
+        Ok(modified) => modified,
+        // The daemon can finish reloading between loading and checking the marker.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            crate::logging::warn(&format!("Cannot check hosted reload marker age: {err}"));
+            return None;
+        }
+    };
+    let age = modified.elapsed().unwrap_or_else(|err| {
+        crate::logging::debug(&format!("Hosted reload marker is in the future: {err}"));
+        Duration::ZERO
+    });
+    // The daemon rejects up to and including the age limit.
+    Some(RELOAD_MARKER_MAX_AGE.checked_sub(age)? + Duration::from_millis(100))
+}
+
 /// Fire a pending server reload (newer binary on disk, or a server/client
 /// runtime-identity mismatch that the History handler intentionally deferred).
 ///
@@ -1473,8 +1518,10 @@ async fn recover_stuck_remote_history(app: &mut App, remote: &mut RemoteConnecti
 /// history as loaded, so the reload must be allowed to fire while history is
 /// still pending, otherwise the connection stalls indefinitely on
 /// "Loading session...".
-async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnection) {
+/// Returns true only when follow-ups must wait for a reload or admission.
+async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnection) -> bool {
     app.pending_server_reload = false;
+    let mut requested = false;
     if app.auto_server_reload {
         // Defense-in-depth for issue #277: a correct reload only needs to
         // happen once. If we keep being told a newer binary is available
@@ -1491,6 +1538,7 @@ async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnec
             app.set_status_notice("Server auto-reload paused (possible loop)");
         } else {
             app.server_auto_reload_attempts += 1;
+            requested = true;
             app.append_reload_message("Reloading server with newer binary...");
             // Automatic stale-server reload is NOT forced: the server must prove
             // it has a strictly-newer binary to reload into. A forced auto-reload
@@ -1510,6 +1558,14 @@ async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnec
         ));
         app.set_status_notice("Server update available - manual /reload recommended");
     }
+    if remote.has_loaded_history()
+        && let Some(delay) = hosted_reload_delay(app, remote)
+    {
+        app.remote_queue_retry_not_before = Some(Instant::now() + delay);
+        app.set_status_notice("Waiting for server reload before sending");
+        return true;
+    }
+    requested
 }
 
 /// How long a queued follow-up may sit undispatched on an idle client before
@@ -1903,6 +1959,12 @@ fn handle_disconnected_key_internal(
     }
 
     if input::handle_scroll_overlay_key(app, code)? {
+        return Ok(());
+    }
+
+    // The relay may disappear after it delivered a terminal error. F2
+    // needs only the saved session, not a working connection to that relay.
+    if app.handle_local_resume_key(code, modifiers) {
         return Ok(());
     }
 
