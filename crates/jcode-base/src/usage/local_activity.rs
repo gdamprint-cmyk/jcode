@@ -17,7 +17,7 @@ pub(super) struct Snapshot(Option<ProviderActivityStore>);
 
 impl Snapshot {
     pub(super) fn read() -> Self {
-        Self(provider_activity::activity_snapshot().ok())
+        Self(provider_activity::activity_snapshot_or_warn())
     }
 
     pub(super) fn used_before(&self, key: &str) -> bool {
@@ -114,12 +114,14 @@ impl Snapshot {
 /// A plan's API-equivalent value is not its metered spend. Z.ai exposes
 /// quota windows only for Coding Plan keys, not its pay-as-you-go keys.
 fn metered(source_key: &str, limits: &[UsageLimit]) -> bool {
+    if source_key
+        .strip_prefix("openai-compatible:")
+        .is_some_and(provider_activity::subscription_profile)
+    {
+        return false;
+    }
     match source_key {
-        "jcode"
-        | "antigravity"
-        | "copilot"
-        | "openai-compatible:kimi"
-        | "openai-compatible:muse-subscription" => false,
+        "jcode" | "antigravity" | "copilot" => false,
         "openai-compatible:zai" | "cursor" => limits.is_empty(),
         _ => !source_key.contains(":oauth:"),
     }
@@ -262,12 +264,19 @@ mod tests {
         );
         std::fs::write(&path, "corrupt").unwrap();
         std::fs::write(path.with_extension("bak"), "corrupt").unwrap();
-        assert!(fetch().iter().all(|report| {
-            report
-                .extra_info
-                .iter()
-                .any(|(key, value)| key == SPEND_LABEL && value.contains("unreadable"))
-        }));
+        let unreadable = fetch();
+        assert_eq!(unreadable.len(), 2);
+        for report in unreadable {
+            assert!(report.last_used_unix_secs.is_none());
+            assert_eq!(report.error.as_deref(), Some("Usage API error (429)"));
+            assert_eq!(
+                report.extra_info,
+                [
+                    ("Key status".into(), "valid".into()),
+                    (SPEND_LABEL.into(), "Unavailable (unreadable ledger)".into()),
+                ]
+            );
+        }
         let cache = PROVIDER_USAGE_CACHE.lock().unwrap();
         let cache = cache.as_ref().unwrap();
         assert_eq!(cache.fetched_at, fetched_at);

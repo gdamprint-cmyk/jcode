@@ -10,12 +10,13 @@ mod text_frames;
 mod turn_identity;
 #[cfg(test)]
 mod turn_identity_tests;
+mod usage;
 
 use crate::background_progress::parse_background_notification;
 use control_replies::SimpleKind;
 use jcode_harness_api::{
-    ApiEvent, CacheWriteTtls, ErrorCode, HistoryMessage, ModelRouteInfo, ServerFrame, SessionInfo,
-    TextMatch,
+    ApiEvent, ErrorCode, HistoryMessage, ModelRouteInfo, ServerFrame, SessionInfo, TextMatch,
+    TurnStopReason,
 };
 use rusqlite::{Connection, params};
 use serde::Deserialize;
@@ -27,6 +28,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn context_tokens(value: &Value) -> Option<usize> {
+    usize::try_from(value.as_u64()?).ok()
+}
 
 #[cfg(test)]
 pub(crate) fn jcode_home_test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -110,6 +115,7 @@ static NEXT_TEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Default)]
 pub struct BridgeState {
     turn_fence: turn_identity::TurnFence,
+    turn_usage: usage::TurnUsage,
     /// Cleared before every redirect so EOF can never target a borrowed session.
     owns_attachment: bool,
     /// Refreshed from an authoritative source-daemon Ping before each list.
@@ -147,7 +153,7 @@ pub struct BridgeState {
     /// A turn can belong to another attachment or a server-initiated wake.
     observed_turn_active: bool,
     /// Deduplicate specific limit/cancel notices from the subsequent failure.
-    turn_stop_reason: Option<jcode_harness_api::TurnStopReason>,
+    turn_stop_reason: Option<TurnStopReason>,
     activity_version: u64,
     pending_activity_snapshots: std::collections::HashMap<u64, u64>,
     /// Control requests also emit done, sometimes after their richer reply.
@@ -1183,7 +1189,7 @@ impl BridgeState {
             }
             "set_context_cap" => {
                 let cap = &request["max_context_tokens"];
-                if !cap.is_null() && cap.as_u64().and_then(|n| usize::try_from(n).ok()).is_none() {
+                if !cap.is_null() && context_tokens(cap).is_none() {
                     return Self::error_reply(
                         api_id,
                         ErrorCode::InvalidRequest,
@@ -1432,14 +1438,22 @@ impl BridgeState {
     pub fn legacy_event_to_api(&mut self, event: &Value) -> Vec<ServerFrame> {
         match event["type"].as_str().unwrap_or("") {
             "turn_state" => {
+                let same_turn = self.turn_fence.accepts(event);
                 if self.turn_fence.state(event) {
+                    if !same_turn {
+                        self.turn_usage = Default::default();
+                    }
                     self.observed_turn_active = self.turn_fence.active();
                     self.activity_version += 1;
                 }
                 vec![]
             }
             "turn_started" => {
+                let same_turn = self.turn_fence.accepts(&event["identity"]);
                 if self.turn_fence.start(&event["identity"]) {
+                    if !same_turn {
+                        self.turn_usage = Default::default();
+                    }
                     self.observed_turn_active = true;
                     self.activity_version += 1;
                 }
@@ -1516,6 +1530,9 @@ impl BridgeState {
                 }
             }
             "interrupted"
+            | "tokens"
+            | "kv_cache_request"
+            | "retry_rollback"
             | "text_delta"
             | "text_replace"
             | "text_suffix_replace"
@@ -1704,6 +1721,7 @@ impl BridgeState {
                         }
                         if self.session_id.as_deref() != Some(&session_id) {
                             self.turn_stop_reason = None;
+                            self.turn_usage = Default::default();
                             self.text_message_id = None;
                             self.text_attempt.clear();
                         }
@@ -1842,6 +1860,7 @@ impl BridgeState {
                 // Sent unconditionally immediately before complete_split, so
                 // this is an actual provider-request boundary, not a status
                 // heuristic. Late post-processing replacements precede it.
+                self.turn_usage.next_attempt();
                 let frames = self.finish_text();
                 self.text_attempt.clear();
                 self.text_response_ended = false;
@@ -1865,6 +1884,7 @@ impl BridgeState {
                 }
             }
             "retry_rollback" => {
+                self.turn_usage.next_attempt();
                 let frames = self.replace_text("");
                 self.text_message_id = None;
                 self.text_attempt.clear();
@@ -1976,32 +1996,13 @@ impl BridgeState {
                     .unwrap_or_else(|| session(self)),
                 images: serde_json::from_value(event["images"].clone()).unwrap_or_default(),
             })],
-            "tokens" => vec![ServerFrame::event(ApiEvent::TokenUsage {
-                session_id: session(self),
-                input: event["input"].as_u64().unwrap_or(0),
-                output: event["output"].as_u64().unwrap_or(0),
-                cache_read_input: event["cache_read_input"].as_u64(),
-                cache_creation_input: event["cache_creation_input"].as_u64(),
-                cache_write_ttls: event
-                    .get("cache_write_ttls")
-                    .and_then(|value| CacheWriteTtls::deserialize(value).ok()),
-                effective_budget: event["effective_budget"]
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok()),
-            })],
-            "kv_cache_miss" => vec![ServerFrame::event(ApiEvent::KvCacheMiss {
-                session_id: session(self),
-                reason: event["reason"].as_str().unwrap_or("unknown").to_string(),
-                harness_caused: event["harness_caused"].as_bool().unwrap_or(false),
-                missed_tokens: event["missed_tokens"].as_u64().unwrap_or(0),
-                expected_tokens: event["expected_tokens"].as_u64().unwrap_or(0),
-                read_tokens: event["read_tokens"].as_u64().unwrap_or(0),
-                documented_cause: event["documented_cause"].as_str().map(str::to_string),
-                message: event["message"]
-                    .as_str()
-                    .unwrap_or("KV cache miss")
-                    .to_string(),
-            })],
+            "tokens" => {
+                if self.observed_turn_active || self.pending_message_id.is_some() {
+                    self.turn_usage = usage::TurnUsage::Current;
+                }
+                vec![ServerFrame::event(usage::tokens(session(self), event))]
+            }
+            "kv_cache_miss" => vec![ServerFrame::event(usage::cache_miss(session(self), event))],
             "done" => {
                 let id = event["id"].as_u64().unwrap_or(0);
                 if let Some(api_id) = self.take_simple(id, SimpleKind::OkOnDone) {
@@ -2012,6 +2013,7 @@ impl BridgeState {
                     self.pending_control_done_ids.remove(&id);
                     self.session_id = None;
                     self.turn_stop_reason = None;
+                    self.turn_usage = Default::default();
                     self.observed_turn_active = false;
                     self.text_message_id = None;
                     self.text_attempt.clear();
@@ -2027,21 +2029,8 @@ impl BridgeState {
                     self.observed_turn_active && !control_done && self.session_id.is_some();
                 if completed_message || completed_idle_interrupt || observed_done {
                     self.observed_turn_active = false;
-                    let stop_reason = self.turn_stop_reason.take();
                     self.activity_version += 1;
-                    self.pending_message_id = None;
-                    // Any other retained soft interrupts were queued into the
-                    // turn which just ended. Their ids will not emit `done`.
-                    self.pending_soft_interrupt_ids.clear();
-                    let mut frames = self.finish_text();
-                    self.text_attempt.clear();
-                    frames.push(ServerFrame::event(ApiEvent::TurnDone {
-                        session_id: session(self),
-                        success: Some(stop_reason.is_none()),
-                        stop_reason,
-                        pending_soft_interrupts: self.pending_soft_interrupts_at_done.take(),
-                    }));
-                    frames
+                    self.finish_turn(session(self), None)
                 } else {
                     vec![]
                 }
@@ -2052,10 +2041,10 @@ impl BridgeState {
                 }
                 self.observed_turn_active = true;
                 let reason = if kind == "provider_guardrail" {
-                    jcode_harness_api::TurnStopReason::ProviderGuardrail
+                    TurnStopReason::ProviderGuardrail
                 } else {
                     serde_json::from_value(event["reason"].clone())
-                        .unwrap_or(jcode_harness_api::TurnStopReason::Unknown)
+                        .unwrap_or(TurnStopReason::Unknown)
                 };
                 self.turn_stop_reason = Some(reason);
                 vec![ServerFrame::event(ApiEvent::TurnStopped {
@@ -2080,10 +2069,10 @@ impl BridgeState {
                 if self.turn_stop_reason.is_none()
                     && (self.observed_turn_active || self.pending_message_id.is_some())
                 {
-                    self.turn_stop_reason = Some(jcode_harness_api::TurnStopReason::Interrupted);
+                    self.turn_stop_reason = Some(TurnStopReason::Interrupted);
                     frames.push(ServerFrame::event(ApiEvent::TurnStopped {
                         session_id: session(self),
-                        reason: jcode_harness_api::TurnStopReason::Interrupted,
+                        reason: TurnStopReason::Interrupted,
                         message: "The turn was interrupted by a cancellation request.".into(),
                         provider_stop_reason: None,
                     }));
@@ -2239,8 +2228,7 @@ impl BridgeState {
                         messages
                             .iter()
                             .map(|m| HistoryMessage {
-                                response_stats: serde_json::from_value(m["response_stats"].clone())
-                                    .unwrap_or(None),
+                                response_stats: usage::response_stats(&m["response_stats"]),
                                 role: jcode_harness_api::transcript::history_role(
                                     m["role"].as_str().unwrap_or(""),
                                     m["content"].as_str().unwrap_or(""),
@@ -2302,14 +2290,9 @@ impl BridgeState {
                         .as_str()
                         .map(str::to_string)
                         .unwrap_or_else(|| session(self)),
-                    max_context_tokens: event["max_context_tokens"]
-                        .as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
+                    max_context_tokens: context_tokens(&event["max_context_tokens"])
                         .filter(|n| *n != 0),
-                    effective_budget: event["effective_budget"]
-                        .as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .unwrap_or(0),
+                    effective_budget: context_tokens(&event["effective_budget"]).unwrap_or(0),
                 };
                 let mut frames = vec![ServerFrame::event(changed.clone())];
                 if let Some(api_id) = reply_to {
@@ -2619,20 +2602,9 @@ impl BridgeState {
                     None => ServerFrame::event(frame_event),
                 }];
                 if reply_to.is_none() && (self.turn_stop_reason.is_some() || failed_message) {
-                    let stop_reason = self
-                        .turn_stop_reason
-                        .take()
-                        .or(Some(jcode_harness_api::TurnStopReason::Failure));
-                    self.pending_message_id = None;
-                    self.pending_soft_interrupt_ids.clear();
-                    frames.extend(self.finish_text());
-                    self.text_attempt.clear();
-                    frames.push(ServerFrame::event(ApiEvent::TurnDone {
-                        session_id: session(self),
-                        success: Some(stop_reason.is_none()),
-                        stop_reason,
-                        pending_soft_interrupts: self.pending_soft_interrupts_at_done.take(),
-                    }));
+                    frames.extend(self.finish_turn(session(self), Some(TurnStopReason::Failure)));
+                } else if reply_to.is_none() {
+                    self.turn_usage = Default::default();
                 }
                 frames
             }
@@ -2748,6 +2720,23 @@ impl BridgeState {
                 ));
             }
         }
+        frames
+    }
+
+    fn finish_turn(&mut self, session: String, reason: Option<TurnStopReason>) -> Vec<ServerFrame> {
+        let stop_reason = self.turn_stop_reason.take().or(reason);
+        self.pending_message_id = None;
+        // Queued soft interrupts joined this turn and won't emit their own `done`.
+        self.pending_soft_interrupt_ids.clear();
+        let mut frames = self.finish_text();
+        self.text_attempt.clear();
+        frames.extend(self.turn_usage.finish(&session));
+        frames.push(ServerFrame::event(ApiEvent::TurnDone {
+            session_id: session,
+            success: Some(stop_reason.is_none()),
+            stop_reason,
+            pending_soft_interrupts: self.pending_soft_interrupts_at_done.take(),
+        }));
         frames
     }
 

@@ -346,6 +346,7 @@ impl Provider for OpenRouterProvider {
         let client = self.client.clone();
         let api_base = self.api_base.clone();
         let auth = (self.auth)()?;
+        let destination = self.usage_destination(&auth);
         let send_openrouter_headers = self.send_openrouter_headers;
         let conversation_id = self.conversation_id.clone();
         let request_for_retries = request;
@@ -374,6 +375,7 @@ impl Provider for OpenRouterProvider {
                 provider_pin,
                 model_for_stream,
                 responses_api,
+                destination,
             )
             .await;
         });
@@ -1024,6 +1026,7 @@ impl OpenRouterProvider {
             &[],
         );
         let auth = (self.auth)()?;
+        let destination = self.usage_destination(&auth);
         let (tx, rx) = mpsc::channel::<Result<StreamEvent>>(100);
         let client = self.client.clone();
         let api_base = self.api_base.clone();
@@ -1051,6 +1054,7 @@ impl OpenRouterProvider {
                 provider_pin,
                 model,
                 false,
+                destination,
             )
             .await;
         });

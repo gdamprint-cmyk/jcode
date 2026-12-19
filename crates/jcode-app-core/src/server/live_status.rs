@@ -122,8 +122,19 @@ impl Projection {
             }
             ServerEvent::TextDelta { .. } => self.stream("streaming", now),
             ServerEvent::ReasoningDelta { .. } => self.stream("thinking", now),
-            ServerEvent::TokenUsage { input, output, .. } => {
-                self.usage(Some(*input), Some(*output), now);
+            ServerEvent::TokenUsage {
+                input,
+                output,
+                prompt_tokens,
+                pricing,
+                ..
+            } => {
+                let partial = *pricing == Some(crate::protocol::UsagePricingStatus::Partial);
+                self.usage(
+                    prompt_tokens.or((!partial || *input != 0).then_some(*input)),
+                    (!partial || *output != 0).then_some(*output),
+                    now,
+                );
             }
             ServerEvent::ToolCall { name, input, .. } => {
                 self.value.tool_name = Some(name.clone());
@@ -382,15 +393,18 @@ mod tests {
         let now = Instant::now();
         let mut p = Projection::new(now);
         let usage = |output| ServerEvent::TokenUsage {
+            prompt_tokens: Some(150),
             input: 100,
             output,
-            cache_read_input: None,
+            cache_read_input: Some(50),
             cache_creation_input: None,
+            pricing: None,
             cache_write_ttls: None,
             effective_budget: None,
         };
         p.observe(&request(), now);
         p.observe(&usage(20), now);
+        assert_eq!(p.value.input_tokens, Some(150));
         p.observe(&usage(10), now); // Stale report must not lower the watermark.
         p.observe(
             &ServerEvent::ConnectionPhase {
@@ -436,10 +450,12 @@ mod tests {
         );
         p.observe(
             &ServerEvent::TokenUsage {
+                prompt_tokens: None,
                 input: 1200,
                 output: 20,
                 cache_read_input: Some(900),
                 cache_creation_input: None,
+                pricing: None,
                 cache_write_ttls: None,
                 effective_budget: None,
             },
@@ -449,10 +465,12 @@ mod tests {
         assert_eq!(p.value.input_tokens, Some(1200)); // Not input + cache + output.
         p.observe(
             &ServerEvent::TokenUsage {
+                prompt_tokens: None,
                 input: 1200,
                 output: 20,
                 cache_read_input: None,
                 cache_creation_input: None,
+                pricing: None,
                 cache_write_ttls: None,
                 effective_budget: None,
             },
@@ -467,10 +485,12 @@ mod tests {
         );
         p.observe(
             &ServerEvent::TokenUsage {
+                prompt_tokens: None,
                 input: 1200,
                 output: 20,
                 cache_read_input: None,
                 cache_creation_input: None,
+                pricing: None,
                 cache_write_ttls: None,
                 effective_budget: None,
             },
@@ -517,10 +537,12 @@ mod tests {
         );
         p.observe(
             &ServerEvent::TokenUsage {
+                prompt_tokens: None,
                 input: 1300,
                 output: 10,
                 cache_read_input: None,
                 cache_creation_input: None,
+                pricing: None,
                 cache_write_ttls: None,
                 effective_budget: None,
             },

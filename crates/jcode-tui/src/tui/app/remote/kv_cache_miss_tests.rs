@@ -176,6 +176,8 @@ fn remote_kv_cache_miss_deduplicates_token_usage_local_classification() {
     handle_server_event(
         &mut app,
         ServerEvent::TokenUsage {
+            prompt_tokens: None,
+            pricing: None,
             cache_write_ttls: None,
             effective_budget: None,
             input: 10_000,
@@ -190,6 +192,8 @@ fn remote_kv_cache_miss_deduplicates_token_usage_local_classification() {
     handle_server_event(
         &mut app,
         ServerEvent::TokenUsage {
+            prompt_tokens: None,
+            pricing: None,
             cache_write_ttls: None,
             effective_budget: None,
             input: 10_000,
@@ -470,6 +474,8 @@ fn remote_kv_cache_miss_uses_wire_verdict_and_only_this_calls_socket() {
         handle_server_event(
             &mut app,
             ServerEvent::TokenUsage {
+                prompt_tokens: None,
+                pricing: None,
                 cache_write_ttls: None,
                 effective_budget: None,
                 input: 20_000,

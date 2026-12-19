@@ -3,7 +3,7 @@
 //! Tracks two things per login/credential ("source key"):
 //!   1. When jcode last successfully used it (for recency-sorted `/usage`).
 //!   2. Locally accumulated API-key spend in USD (day / month / all-time),
-//!      mirroring the dollar figures the TUI cost paths compute, since most
+//!      calculated at provider completion (not by attached clients), since most
 //!      providers do not expose per-key spend through their public APIs.
 //!
 //! Data persists to `~/.jcode/provider_activity.json` and is shared across
@@ -24,7 +24,7 @@
 
 #[path = "provider_activity_response.rs"]
 mod response;
-pub use response::{ResponseUsage, UsageDestination, anthropic_credential_label};
+pub use response::{AttemptUsage, ResponseUsage, UsageDestination, anthropic_credential_label};
 
 #[path = "provider_activity_oauth.rs"]
 mod oauth_usage;
@@ -66,10 +66,24 @@ fn canonical_source_key(key: &str) -> &str {
         .unwrap_or(key)
 }
 
-fn profile_source_key(id: &str) -> String {
+pub fn profile_source_key(id: &str) -> String {
     native_profile_source_key(id)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("openai-compatible:{id}"))
+}
+
+/// A plan key is still an HTTP API key, but it is not a metered login.
+/// Z.AI also supports pay-as-you-go, so it needs a route or quota check.
+pub fn subscription_profile(id: &str) -> bool {
+    matches!(
+        id,
+        "kimi"
+            | "opencode-go"
+            | "alibaba-coding-plan"
+            | "muse-subscription"
+            | "grok-build"
+            | "jcode"
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -264,9 +278,7 @@ fn record_api_request(source_key: &str, usd: Option<f64>) {
     });
 }
 
-/// A single, consistent view for all reports in one `/usage` refresh. Unlike
-/// the convenience accessors, distinguish unreadable data from no activity.
-pub(crate) fn activity_snapshot() -> Result<ProviderActivityStore> {
+fn activity_snapshot() -> Result<ProviderActivityStore> {
     let mut store = load_store(&ledger_path()?, false)?;
     let date = Local::now().date_naive();
     for entry in store.entries.values_mut() {
@@ -308,9 +320,20 @@ pub(crate) fn activity_snapshot() -> Result<ProviderActivityStore> {
     Ok(store)
 }
 
+/// A missing file is an empty ledger. A failed read is unknown, so reports
+/// must not substitute an empty store or zero spend for `None`.
+pub(crate) fn activity_snapshot_or_warn() -> Option<ProviderActivityStore> {
+    match activity_snapshot() {
+        Ok(store) => Some(store),
+        Err(error) => {
+            crate::logging::warn(&format!("Could not read provider activity: {error}"));
+            None
+        }
+    }
+}
+
 pub fn last_used_unix_secs(source_key: &str) -> Option<u64> {
-    activity_snapshot()
-        .ok()?
+    activity_snapshot_or_warn()?
         .entries
         .get(canonical_source_key(source_key))?
         .last_used_unix_secs
@@ -318,8 +341,7 @@ pub fn last_used_unix_secs(source_key: &str) -> Option<u64> {
 
 /// Spend snapshot with day/month buckets rolled to the current date.
 pub fn spend_snapshot(source_key: &str) -> Option<ProviderSpend> {
-    activity_snapshot()
-        .ok()?
+    activity_snapshot_or_warn()?
         .entries
         .remove(canonical_source_key(source_key))?
         .spend
@@ -327,11 +349,10 @@ pub fn spend_snapshot(source_key: &str) -> Option<ProviderSpend> {
 
 /// All ledger entries (source key -> activity), with spend buckets rolled.
 pub fn all_entries() -> Vec<(String, ProviderActivityEntry)> {
-    let mut entries: Vec<_> = activity_snapshot()
-        .unwrap_or_default()
-        .entries
-        .into_iter()
-        .collect();
+    let Some(store) = activity_snapshot_or_warn() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = store.entries.into_iter().collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries
 }

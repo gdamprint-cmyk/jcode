@@ -118,6 +118,7 @@ fn run_azure(base: String) -> Vec<Result<StreamEvent>> {
                 Arc::new(Mutex::new(None)),
                 "deployment".into(),
                 false,
+                None,
             ),
         )
         .await

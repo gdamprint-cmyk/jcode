@@ -1,4 +1,5 @@
 use super::*;
+use jcode_base::provider_activity::{AttemptUsage, ResponseUsage, UsageDestination};
 use jcode_provider_core::recovery::turn_stop;
 use jcode_provider_gemini::interactions::{
     InteractionEvent, PROVIDER_NATIVE_GEMINI, interaction_events,
@@ -42,6 +43,41 @@ async fn stream_interaction(
             phase: ConnectionPhase::Streaming,
         }))
         .await;
+    let status = response.status.as_deref().unwrap_or("");
+    let served = response
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if response.usage.is_some() || !matches!(status, "failed" | "cancelled") {
+        let usage = response.usage.as_ref();
+        if let Some(receipt) = UsageDestination::ApiKey("gemini".into())
+            .record(
+                served.unwrap_or(model),
+                None,
+                ResponseUsage {
+                    input: usage.and_then(|u| u.total_input_tokens),
+                    output: usage.and_then(|u| u.total_output_tokens),
+                    read: usage.and_then(|u| u.total_cached_tokens),
+                    ..Default::default()
+                },
+            )
+            .await
+            && tx.send(Ok(receipt)).await.is_err()
+        {
+            return;
+        }
+    }
+    if let Some(model) = served
+        && tx
+            .send(Ok(StreamEvent::ResolvedModel {
+                model: model.to_owned(),
+            }))
+            .await
+            .is_err()
+    {
+        return;
+    }
     if let Some(usage) = response.usage.as_ref() {
         let _ = tx
             .send(Ok(StreamEvent::TokenUsage {
@@ -52,8 +88,7 @@ async fn stream_interaction(
             }))
             .await;
     }
-    let status = response.status.clone().unwrap_or_default();
-    if matches!(status.as_str(), "failed" | "cancelled") {
+    if matches!(status, "failed" | "cancelled") {
         let detail = response
             .errors
             .as_ref()
@@ -139,7 +174,7 @@ async fn stream_interaction(
     }
     let _ = tx
         .send(Ok(StreamEvent::MessageEnd {
-            stop_reason: Some(status),
+            stop_reason: Some(status.to_owned()),
         }))
         .await;
 }
@@ -166,6 +201,7 @@ async fn consume_gemini_sse_stream(
     response: reqwest::Response,
     envelope: GeminiSseEnvelope,
     tx: &mpsc::Sender<Result<StreamEvent>>,
+    spend: &mut AttemptUsage,
 ) -> Result<GeminiStreamFinish> {
     let mut byte_stream = response.bytes_stream();
     let mut utf8 = jcode_base::util::Utf8StreamDecoder::new();
@@ -182,6 +218,7 @@ async fn consume_gemini_sse_stream(
             };
             let result = acc.push_response(resp, &mut next_call_id);
             for event in result.events {
+                spend.observe(&event);
                 if tx.send(Ok(event)).await.is_err() {
                     return Ok(GeminiStreamFinish::Completed { events: Vec::new() });
                 }
@@ -196,6 +233,7 @@ async fn consume_gemini_sse_stream(
         };
         let result = acc.push_response(resp, &mut next_call_id);
         for event in result.events {
+            spend.observe(&event);
             if tx.send(Ok(event)).await.is_err() {
                 return Ok(GeminiStreamFinish::Completed { events: Vec::new() });
             }
@@ -231,7 +269,7 @@ impl Provider for GeminiProvider {
         let (tx, rx) = mpsc::channel::<Result<StreamEvent>>(100);
 
         let owner = tx.clone();
-        let request = async move {
+        let request = async move |spend: &mut AttemptUsage| {
             let _ = tx
                 .send(Ok(StreamEvent::ConnectionType {
                     connection: "https".to_string(),
@@ -366,7 +404,25 @@ impl Provider for GeminiProvider {
                 }))
                 .await;
 
-            let finish = match consume_gemini_sse_stream(response, envelope, &tx).await {
+            if matches!(envelope, GeminiSseEnvelope::DeveloperApi) {
+                *spend = AttemptUsage::new(
+                    Some(UsageDestination::ApiKey("gemini".into())),
+                    &model,
+                    None,
+                );
+            }
+            let result = consume_gemini_sse_stream(response, envelope, &tx, spend).await;
+            if let Ok(GeminiStreamFinish::Completed { events }) = &result {
+                for event in events {
+                    spend.observe(event);
+                }
+            }
+            if let Some(receipt) = spend.finish().await
+                && tx.send(Ok(receipt)).await.is_err()
+            {
+                return;
+            }
+            let finish = match result {
                 Ok(finish) => finish,
                 Err(err) => {
                     let _ = tx.send(Err(err)).await;
@@ -418,10 +474,17 @@ impl Provider for GeminiProvider {
             }
         };
         tokio::spawn(async move {
-            if jcode_provider_core::attempt_tracker::while_consumer_open(&owner, request)
-                .await
-                .is_none()
+            let mut spend = AttemptUsage::default();
+            if jcode_provider_core::attempt_tracker::while_consumer_open(
+                &owner,
+                request(&mut spend),
+            )
+            .await
+            .is_none()
             {
+                // Cancellation can interrupt the HTTP reader after a real
+                // snapshot. Settlement consumes the destination only once.
+                spend.finish().await;
                 jcode_base::logging::debug("Gemini stream consumer closed");
             }
         });
