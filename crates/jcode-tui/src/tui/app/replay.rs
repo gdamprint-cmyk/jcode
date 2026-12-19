@@ -1,5 +1,6 @@
 use super::{App, DisplayMessage, ProcessingStatus, RunResult};
 use crate::replay::{PaneReplayInput, ReplayEvent, TimelineEvent};
+use crate::serverless::gateway::client_view::ClientView;
 use crate::tui::backend::{RemoteEventState, ReplayRemoteState};
 use crate::tui::terminal_events::EventStream;
 use anyhow::Result;
@@ -14,6 +15,27 @@ use tokio::time::interval;
 #[path = "replay_live.rs"]
 mod live;
 
+/// Anonymous route evidence from the selected dashboard row. Neither the
+/// operator's local logins nor arbitrary text from a transcript belong here.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ReplayStartup {
+    pub host: Option<String>,
+    pub runtime_version: Option<String>,
+    pub client_version: Option<String>,
+    pub monthly_used_pct: Option<u8>,
+    pub source: String,
+    pub accounts: Vec<ReplayAccount>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ReplayAccount {
+    pub provider: String,
+    pub method: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+}
+
 /// Facts about a saved session that its transcript does not carry, recorded by
 /// whoever exported it (e.g. the serverless dashboard). Optional and display only.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -21,6 +43,17 @@ pub struct ReplayFacts {
     /// A dashboard opens a scrollable transcript, not a timed animation.
     #[serde(default)]
     pub snapshot: bool,
+    /// Client-reported display facts, never the viewer's local startup state.
+    #[serde(default, deserialize_with = "read_client_view")]
+    pub client_view: Option<ClientView>,
+    #[serde(default, deserialize_with = "read_startup")]
+    pub startup: Option<ReplayStartup>,
+    /// Reconstructed background work, not a direct chat with the user.
+    #[serde(default)]
+    pub background: bool,
+    /// A viewer CLI override must survive refresh, but cannot come from the file.
+    #[serde(skip)]
+    pub centered_override: Option<bool>,
     /// Where the session ran, shown as the machine badge (e.g. "serverless").
     #[serde(default)]
     pub machine: Option<String>,
@@ -35,9 +68,38 @@ pub struct ReplayFacts {
     pub turn_started_at: Option<u64>,
 }
 
+fn read_startup<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ReplayStartup>, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<ReplayStartup>(value)
+        .ok()
+        .filter(|s| s.accounts.len() <= 16))
+}
+
+// A newer dashboard can know surfaces or commands this viewer doesn't. Treat
+// unsupported evidence as unavailable without losing the snapshot or its updates.
+fn read_client_view<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ClientView>, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(match serde_json::from_value::<ClientView>(value) {
+        Ok(view) if view.frame.cols > 0 && view.frame.rows > 0 => Some(view),
+        _ => None,
+    })
+}
+
 impl App {
     /// Attach exporter-supplied facts to an offline replay.
     pub fn set_replay_facts(&mut self, facts: ReplayFacts) {
+        if self.is_replay
+            && facts.snapshot
+            && let Some(centered) = facts
+                .centered_override
+                .or_else(|| facts.client_view.as_ref().map(|view| view.frame.centered))
+        {
+            self.centered = centered;
+        }
         self.replay_facts = Some(facts);
     }
 
@@ -58,19 +120,10 @@ pub(super) async fn run_replay(
     let mut remote = ReplayRemoteState::default();
 
     let mut replay_events = crate::replay::timeline_to_replay_events(&timeline);
-    let mut updates = None;
-    if let Some(facts) = app.replay_facts()
-        && (facts.snapshot || facts.live_progress.is_some())
-    {
-        if facts.live_progress.is_some() {
-            updates = jcode_env::var_os("JCODE_REPLAY_UPDATE_FILE").map(std::path::PathBuf::from);
-        }
-        // Even at maximum speed the timed loop would draw once per delta.
-        // Apply all history before the first frame, including closed sessions.
-        live::render(&mut app, std::mem::take(&mut replay_events));
-    }
-    let mut last_update = None;
+    let mut updates = live::start(&mut app, &mut replay_events);
+    let mut opening_header = app.auto_scroll_paused;
     let mut poll = interval(Duration::from_millis(400));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut event_index: usize = 0;
     let mut paused = false;
     let mut replay_speed = speed;
@@ -85,6 +138,9 @@ pub(super) async fn run_replay(
         }
 
         terminal.draw(|frame| crate::tui::ui::draw(frame, &app))?;
+        if std::mem::take(&mut opening_header) && crate::tui::ui::last_max_scroll() == 0 {
+            app.follow_chat_bottom();
+        }
 
         if app.should_quit {
             break;
@@ -94,12 +150,8 @@ pub(super) async fn run_replay(
 
         tokio::select! {
             _ = poll.tick(), if updates.is_some() && !paused => {
-                if let Some(path) = &updates
-                    && let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified())
-                    && last_update != Some(modified)
-                {
-                    last_update = Some(modified);
-                    if live::refresh(&mut app, path) { updates = None; }
+                if let Some(updates) = &mut updates {
+                    updates.poll(&mut app);
                 }
             }
             _ = redraw_interval.tick() => {
@@ -108,7 +160,7 @@ pub(super) async fn run_replay(
             }
             event = event_stream.next() => {
                 if let Some(Ok(event)) = event {
-                    handle_replay_input(&mut app, &mut terminal, event, replay_done, &mut paused, &mut replay_speed, &mut next_event_at);
+                    handle_replay_input(&mut app, event, replay_done, &mut paused, &mut replay_speed, &mut next_event_at);
                 }
             }
             _ = async {
@@ -234,7 +286,6 @@ pub(super) async fn run_swarm_replay(
 
 fn handle_replay_input(
     app: &mut App,
-    _terminal: &mut DefaultTerminal,
     event: Event,
     replay_done: bool,
     paused: &mut bool,
@@ -248,6 +299,12 @@ fn handle_replay_input(
             }
             KeyCode::Char('q') | KeyCode::Esc => {
                 app.should_quit = true;
+            }
+            KeyCode::Home if app.replay_facts().is_some_and(|f| f.snapshot) => {
+                app.scroll_up(usize::MAX);
+            }
+            KeyCode::End if app.replay_facts().is_some_and(|f| f.snapshot) => {
+                app.follow_chat_bottom();
             }
             KeyCode::Char(' ') => {
                 *paused = !*paused;

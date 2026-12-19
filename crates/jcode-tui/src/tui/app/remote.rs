@@ -1075,7 +1075,7 @@ where
     }
 
     if needs_redraw {
-        terminal.draw(|frame| crate::tui::ui::draw(frame, app))?;
+        app.draw_connecting(terminal)?;
     }
 
     Ok(app.should_quit)

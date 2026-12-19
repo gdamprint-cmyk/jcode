@@ -699,6 +699,7 @@ fn handle_server_event_inner(
             not_queued,
         } => app.finish_soft_interrupt_recovery(id, &cancelled, &not_queued),
         ServerEvent::Interrupted => {
+            session_persistence::flush_pending_improve_mode(app);
             app.cost.settle_remote_call();
             crate::logging::info(&format!(
                 "REMOTE_INTERRUPT_EVENT_RECEIVED kind=interrupted session={:?} current_message_id={:?} is_processing={} status={:?} streaming_text_bytes={} pending_soft_interrupts={} queued_messages={}",
@@ -824,6 +825,7 @@ fn handle_server_event_inner(
             let completes_resumed_turn =
                 app.current_message_id.is_none() && app.is_processing && has_resumed_turn_evidence;
             if app.current_message_id == Some(id) || completes_resumed_turn {
+                session_persistence::flush_pending_improve_mode(app);
                 app.cost.settle_remote_call();
                 app.deferred_stream_done_id = None;
                 // A delivery acknowledgement is not proof that an AI turn ran.
@@ -1815,6 +1817,9 @@ fn handle_server_event_inner(
             app.remote_session_facts_provisional = false;
             app.clear_remote_startup_phase();
             super::announce_serverless_connected(app);
+            if authoritative || !remote.has_loaded_history() {
+                app.observe_hosted_history(history_message_count == 0);
+            }
             app.session.subagent_model = subagent_model;
             app.session.agent_model_overrides = agent_model_overrides;
             app.session.autoreview_enabled = autoreview_enabled;

@@ -149,6 +149,7 @@ mod todo_completion;
 mod todos_view;
 mod wake_stats;
 pub(crate) use todos_view::pinned_todos_payload_for_session;
+pub(super) mod client_observation;
 mod experience;
 mod tui_lifecycle;
 mod tui_lifecycle_runtime;
@@ -1410,6 +1411,7 @@ pub struct App {
     /// to an already-running shared server.
     pending_initial_model_spec: Option<String>,
     experience: experience::Survey,
+    observation: client_observation::Observation,
     pending_startup_transcript: Option<std::sync::mpsc::Receiver<StartupTranscript>>,
     /// Fingerprint of the locally rendered startup transcript, delivered by
     /// the startup transcript thread before display conversion so the
@@ -1553,8 +1555,10 @@ pub struct App {
     autoreview_enabled: bool,
     // Automatic end-of-turn judge toggle for this session
     autojudge_enabled: bool,
-    // Last requested `/improve` mode for this session.
+    // Last requested `/improve` or `/refactor` mode for this session.
     improve_mode: Option<ImproveMode>,
+    // Persist a submitted loop-mode change at this session's turn boundary.
+    pending_improve_mode_session: Option<String>,
     // Suppress duplicate memory injection messages for near-identical prompts.
     last_injected_memory_signature: Option<(String, Instant)>,
     // Swarm feature toggle for this session

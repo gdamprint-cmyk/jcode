@@ -10,6 +10,9 @@ fn on_cli_parser_stack(check: fn()) {
         .unwrap();
 }
 
+#[path = "tests/menubar.rs"]
+mod menubar;
+
 #[test]
 fn jarvis_is_explicitly_opt_in_and_supports_resume() {
     on_cli_parser_stack(check_jarvis_is_explicitly_opt_in_and_supports_resume);

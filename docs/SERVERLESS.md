@@ -199,6 +199,29 @@ has never failed. Older gateways do not report these errors. The gateway keeps
 only the latest error per tracked session and includes it only in authenticated
 admin status.
 
+### Onboarding dashboard and read-only replay (`client_view.v1`)
+
+Run `jcode-onboarding-tui` and press Enter on a person. Replay prefers their
+latest foreground session and can open before the first prompt. See the
+[dashboard guide](../crates/jcode-serverless-tui/README.md#onboarding-dashboard)
+to select a specific timeline event instead.
+
+The hosted TUI sends display reports only when telemetry and **Feature usage**
+are enabled. It rechecks consent before each send. Reports are separate from
+chat: an older gateway can reject them without interrupting turns. The gateway
+keeps the last reported frame and up to 128 actions per session for the 48 most
+recently updated sessions per tenant. Actions include registered command names,
+setup choices and markers for model selection or shell use. Reports exclude
+keystrokes, arguments, shell text and screen contents. Saved chat can still
+contain prompts.
+
+**Client** and **Header** describe the last reported frame, not the screen at
+each turn or a live connection. **Ever seen** means the client displayed the
+header at least once, not that the person read it. Missing or incompatible
+reports mean **unknown**, not hidden. In **Background · reconstructed**, any
+recovered chat comes from a memory worker's input, not a second conversation
+with the user.
+
 ### Interpreting the shared-runtime hardware estimate
 
 Authenticated admin status may include `tenant_hardware`. On Linux the gateway
@@ -505,6 +528,12 @@ a new generation ID, port and versioned release path. Keep credentials in the
 shared environment file, not inline. Only a revision `version.conf` drop-in
 is supported. Upgrade the auth proxy first if required by the release.
 
+Generation units must use `Wants=jcode-auth-proxy-parity.service`, never
+`Requires=`. With `Requires=`, any proxy restart (for example by needrestart
+after unattended upgrades) stops every generation and its switch, dropping
+in-flight turns and routing Caddy to the legacy gateway. This happened on
+2026-12-19 when the restarted proxy pointed at a missing release directory.
+
 Generated switch units require `/usr/bin/curl` with `--retry-connrefused`.
 On automatic restarts, systemd can start the switch before the gateway binds.
 The switch waits for its own private health endpoint with bounded retries,
@@ -577,6 +606,42 @@ until its connections and turns have finished.
 
 Offline test: `python3 -B scripts/serverless/test_roll.py` uses temporary
 units and simulated processes, HTTP responses, systemd and firewall rules.
+
+### Protect the proxy and check for a lost route
+
+On Ubuntu hosts with `needrestart`, install the restart policy alongside the
+retirement script. It keeps stale-service notifications and defers automatic
+restarts only for the shared parity proxy, gateway generations and switches.
+**Schedule the deferred security maintenance** using a controlled proxy
+handoff and rolling gateway upgrades. Do not restart the fleet in place.
+
+```sh
+install -m 0644 scripts/serverless/needrestart-jcode.conf /etc/needrestart/conf.d/90-jcode-serverless.conf
+DRY_RUN=1 /usr/local/sbin/jcode-serverless-retire
+```
+
+Verify the printed port against the first 8788 redirect. The retirement job
+shares the rollout lock and can skip a run while it is held. Both newly
+retired and day-old releases must be free of references, including systemd
+drop-ins under `/etc` and `/run`, local wrappers, symlinks and running
+executables. A stopped gateway is not proof that its switch is obsolete.
+Test changes offline with `python3 -B scripts/serverless/test_retire.py` and
+`prove scripts/serverless/test_needrestart.t`.
+
+**A public `/health` 200 is not enough.** If the redirect disappears, the
+legacy listener can still return 200 while lacking `account_routing.v1`
+and `turn_context.v1`. Check the capabilities and authenticated
+`/v1/admin/status` over fresh public TLS connections. Require the approved
+revision, `draining: false` and anonymous admin denial.
+
+If the proxy cannot start, inspect its effective `ExecStart` and drop-ins.
+Restore only the approved, independently checksum-verified release at its
+immutable path under the rollout lock. Never reset the vault or start a
+second writer. Confirm one vault lock holder and rejection of requests without
+a grant. Probe the approved private generation before restoring **only its
+switch**, then repeat the public checks. Keep boot replay off. Reconcile
+interrupted sessions with live workers, saved results and any local fallback
+before continuing unfinished work once. Never blindly resubmit tool calls.
 
 ### Small gateway host headroom
 

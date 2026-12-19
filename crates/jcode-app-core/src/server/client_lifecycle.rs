@@ -305,14 +305,21 @@ pub(super) async fn handle_client(
     // session's own model onto this placeholder. Choosing a fresh pool route
     // for it is wasted work, and in a reload storm the forks serialize on that
     // choice (seconds when an account's quota state changes mid-storm).
-    let resumes_persisted_session = match &initial_request {
+    let live_only = matches!(
+        &initial_request,
+        Request::Subscribe {
+            require_live: true,
+            ..
+        }
+    );
+    let resumes_existing_session = match &initial_request {
         Request::Subscribe {
             target_session_id: Some(target),
             ..
-        } => crate::session::session_exists(target),
+        } => live_only || crate::session::session_exists(target),
         _ => false,
     };
-    let provider = if resumes_persisted_session {
+    let provider = if resumes_existing_session {
         provider_template.fork()
     } else {
         provider_template.fork_for_new_session()
@@ -544,6 +551,7 @@ pub(super) async fn handle_client(
 
     let connection_result: Result<()> = async {
     loop {
+        let is_initial_request = pending_request.is_some();
         let mut request = if let Some(request) = pending_request.take() {
             request
         } else {
@@ -1052,7 +1060,8 @@ pub(super) async fn handle_client(
             }
         }
 
-        if let Err(message) = resolve_target_subscribe_working_dir(
+        // The initial Subscribe was already resolved before provisional setup.
+        if !is_initial_request && let Err(message) = resolve_target_subscribe_working_dir(
             &mut request, &sessions, &swarm_members,
         ).await {
             let _ = client_event_tx.send(ServerEvent::Error {
@@ -1281,18 +1290,26 @@ pub(super) async fn handle_client(
                         &swarm_status,
                     )
                     .await;
-                    // Ack only confirms receipt, not injection. TUI callers
-                    // have no SDK client_id, but still retain a queued preview
-                    // until this pickup event. Publish only after acceptance:
+                    // Ack only confirms receipt, not injection. The caller
+                    // retains a queued preview until this pickup event.
+                    // An idle pickup bypasses the turn's normal broadcast, so
+                    // notify the other attachments too. Only after acceptance:
                     // a rejected prompt must remain recoverable by its caller.
                     if processing_message_id == Some(id) {
-                        let _ = client_event_tx.send(ServerEvent::SoftInterruptInjected {
+                        let pickup = ServerEvent::SoftInterruptInjected {
                             content: accepted_content,
                             display_role: jarvis_voice.then(|| "jarvis_user".to_owned()),
                             point: "turn_start".to_string(),
                             tools_skipped: None,
                             client_ids: client_id.into_iter().collect(),
-                        });
+                        };
+                        let _ = client_event_tx.send(pickup.clone());
+                        super::state::fanout_peer_client_event(
+                            &swarm_members,
+                            &client_session_id,
+                            &client_connection_id,
+                            pickup,
+                        ).await;
                     }
                     if !client_is_processing {
                         let mut connections = client_connections.write().await;
@@ -1596,6 +1613,7 @@ pub(super) async fn handle_client(
                 working_dir: subscribe_working_dir,
                 selfdev,
                 target_session_id,
+                require_live,
                 client_instance_id,
                 client_has_local_history,
                 history_base,
@@ -1734,7 +1752,8 @@ pub(super) async fn handle_client(
                     // session or the target-aware subscribe silently creates a
                     // different session and every subsequent command reports a
                     // wrong-session attachment.
-                    if crate::session::session_exists(&target_session_id)
+                    if require_live
+                        || crate::session::session_exists(&target_session_id)
                         || sessions.read().await.contains_key(&target_session_id)
                     {
                         let pre_resume_session_id = client_session_id.clone();
@@ -1743,6 +1762,7 @@ pub(super) async fn handle_client(
                             handle_resume_session(
                                 id,
                                 target_session_id.clone(),
+                                require_live,
                                 subscribe_working_dir.as_deref(),
                                 client_instance_id.as_deref(),
                                 client_has_local_history,
@@ -2045,6 +2065,7 @@ pub(super) async fn handle_client(
                     handle_resume_session(
                         id,
                         session_id,
+                        false,
                         resume_working_dir.as_deref(),
                         client_instance_id.as_deref(),
                         client_has_local_history,
@@ -3462,6 +3483,15 @@ pub(super) async fn handle_client(
 
     drop(_sdk_connection_guard);
 
+    // A failed live-only attach never offered its placeholder to the client.
+    // Do not retain it for remote continuation or the empty-session grace period.
+    let idle_reconnect_grace = if live_only && provisional_session {
+        continue_on_disconnect = false;
+        Duration::ZERO
+    } else {
+        super::client_disconnect_cleanup::IDLE_RECONNECT_GRACE
+    };
+
     super::client_disconnect_cleanup::record_transport_closed(
         &client_session_id,
         &client_connection_id,
@@ -3499,7 +3529,7 @@ pub(super) async fn handle_client(
                 &event_counter,
                 &swarm_event_tx,
                 &client_event_tx,
-                super::client_disconnect_cleanup::IDLE_RECONNECT_GRACE,
+                idle_reconnect_grace,
             ),
         )
         .await?;
@@ -3599,7 +3629,7 @@ pub(super) async fn handle_client(
             &event_counter,
             &swarm_event_tx,
             &client_event_tx,
-            super::client_disconnect_cleanup::IDLE_RECONNECT_GRACE,
+            idle_reconnect_grace,
         ),
     )
     .await?;

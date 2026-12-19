@@ -243,6 +243,11 @@ pub enum ApiEvent {
     /// before the first output of the response that sees the messages.
     SoftInterruptInjected {
         session_id: String,
+        /// Delivered human input, including steers from another attachment.
+        /// Absent on older bridges and for daemon-originated context. Check
+        /// `client_ids`, not text equality, before settling a local preview.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
         /// Ids from `soft_interrupt.client_id`, in queue order. Several queued
         /// messages are delivered as one user message. Empty when none of the
         /// delivered messages carried an id.
@@ -320,6 +325,11 @@ pub enum ApiEvent {
     /// without it the only proof a message landed is the reply, which can be
     /// minutes away.
     MessageAccepted { session_id: String },
+
+    /// A prompt that started a turn from another client attached to this
+    /// session. The daemon excludes the sender, which gets `MessageAccepted`
+    /// instead. Display this as user input, not assistant output.
+    PeerUserMessage { session_id: String, content: String },
 
     /// The harness needs a permission decision from the user.
     PermissionRequest {
