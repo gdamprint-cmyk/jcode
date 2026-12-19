@@ -411,6 +411,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 }
             }
             let serve_start = Instant::now();
+            crate::session::enable_daemon_snapshot_sharing();
             crate::env::set_var("JCODE_NON_INTERACTIVE", "1");
             if temporary_server {
                 server::configure_temporary_server(owner_pid, temp_idle_timeout_secs);

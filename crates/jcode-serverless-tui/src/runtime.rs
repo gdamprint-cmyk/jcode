@@ -9,10 +9,17 @@ mod replacement;
 pub(super) fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let onboarding = onboarding_dash::requested(&args);
+    let sandbox = sandbox::requested(&args);
+    anyhow::ensure!(
+        !sandbox || !onboarding,
+        "Choose sandbox or onboarding, not both"
+    );
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
             "{}",
-            if onboarding {
+            if sandbox {
+                sandbox::HELP
+            } else if onboarding {
                 onboarding_dash::HELP
             } else {
                 HELP
@@ -26,7 +33,25 @@ pub(super) fn run() -> Result<()> {
             .and_then(|i| args.get(i + 1).cloned())
     };
     let demo = args.iter().any(|a| a == "--demo");
-    let dump_mode = args.iter().any(|a| a == "--dump");
+    let dump_size = if args.iter().any(|a| a == "--dump") {
+        Some(
+            match value("--dump").filter(|value| !value.starts_with('-')) {
+                Some(size) => parse_dump_size(&size)?,
+                None => (120, 34),
+            },
+        )
+    } else {
+        None
+    };
+    // Sandbox has a separate read-only data source. Never load gateway
+    // credentials, fetch sessions, or start the host/billing/history pollers.
+    if sandbox {
+        anyhow::ensure!(
+            !args.iter().any(|a| a == "--logs"),
+            "No logs in sandbox mode"
+        );
+        return sandbox::run(demo, dump_size);
+    }
     let gateway_url = value("--gateway").unwrap_or_else(|| "http://127.0.0.1:8788".to_string());
     let admin_token = match value("--admin-token") {
         Some(token) => Some(token),
@@ -54,7 +79,7 @@ pub(super) fn run() -> Result<()> {
         notice: None,
         gateway_url: gateway_url.clone(),
         demo,
-        snapshot,
+        snapshot: snapshot.map(Snapshot::prepare),
         billing: Default::default(),
         aws_host: None,
         last_error,
@@ -62,17 +87,12 @@ pub(super) fn run() -> Result<()> {
         poll_count: 1,
     };
 
-    let view = View::default();
-
-    if dump_mode {
+    if let Some((w, h)) = dump_size {
+        let view = View::default();
         let mut dump_state = state;
         if !onboarding {
             dump_state.aws_host = Some(fetch_aws_host());
         }
-        let (w, h) = match value("--dump").filter(|value| !value.starts_with('-')) {
-            Some(size) => parse_dump_size(&size)?,
-            None => (120, 34),
-        };
         let frame = if onboarding {
             onboarding_dash::dump(&view, &dump_state, w, h)?
         } else {
@@ -82,17 +102,7 @@ pub(super) fn run() -> Result<()> {
         return Ok(());
     }
 
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        eprintln!(
-            "jcode-serverless-tui: interactive mode needs a terminal. Use --dump for plain text."
-        );
-        std::process::exit(2);
-    }
-
-    #[cfg(target_os = "linux")]
-    let (mut watcher, mut view) = (replacement::Watch::start(), replacement::saved_view());
-    #[cfg(not(target_os = "linux"))]
-    let mut view = view;
+    let (mut screen, mut view) = Screen::open()?;
 
     let shared = Arc::new(Mutex::new(state));
     if !demo && !onboarding {
@@ -112,11 +122,14 @@ pub(super) fn run() -> Result<()> {
                 if !demo {
                     match fetch_status(&url, admin_token.as_deref()) {
                         Ok(snap) => {
+                            let snap = Snapshot::prepare(snap);
                             let mut s = dashboard_lock(&shared);
-                            s.snapshot = Some(snap);
+                            let previous = s.snapshot.replace(snap);
                             s.last_error = None;
                             s.last_fetch_unix_s = now_unix_s();
                             s.poll_count = s.poll_count.wrapping_add(1);
+                            drop(s);
+                            drop(previous);
                         }
                         Err(err) => {
                             let mut s = dashboard_lock(&shared);
@@ -139,28 +152,12 @@ pub(super) fn run() -> Result<()> {
         });
     }
 
-    enable_raw_mode()?;
-    let mut terminal_mode = TerminalMode(true);
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = ratatui::backend::CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
     loop {
-        #[cfg(target_os = "linux")]
-        if let Some(watch) = &mut watcher
-            && watch.changed()
-        {
-            terminal_mode.restore()?;
-            let error = watch.exec(&view);
-            enable_raw_mode()?;
-            terminal_mode.0 = true;
-            execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-            terminal.clear()?;
+        if let Some(error) = screen.reload(&view)? {
             dashboard_lock(&shared).last_error = Some(format!("Dashboard reload failed: {error}"));
         }
         let snap = dashboard_lock(&shared).clone();
-        terminal.draw(|f| {
+        screen.terminal.draw(|f| {
             if onboarding {
                 onboarding_dash::draw(f, &view, &snap)
             } else {
@@ -168,10 +165,7 @@ pub(super) fn run() -> Result<()> {
             }
         })?;
         let mut do_refresh = false;
-        if event::poll(Duration::from_millis(150))?
-            && let Event::Key(k) = event::read()?
-            && k.kind == KeyEventKind::Press
-        {
+        if let Some(k) = next_key()? {
             dashboard_lock(&shared).notice = None;
             if k.code == KeyCode::Enter
                 && (onboarding
@@ -186,7 +180,7 @@ pub(super) fn run() -> Result<()> {
                     } else {
                         session_columns::selected_session(s, view.cursor[Panel::Workers as usize])
                     }
-                    .map(|(t, id)| (tenant_email(s, &t).to_owned(), t, id))
+                    .map(|(t, id)| (s.email(&t).to_owned(), t, id))
                 });
                 if let Some((email, tenant, session)) = target {
                     let mut refresh = {
@@ -199,19 +193,17 @@ pub(super) fn run() -> Result<()> {
                         let title = format!("{email} · {session}");
                         let mut source = transcript::ReplaySource::new(tenant, session);
                         move || -> Result<_> {
-                            let info = source.info(dashboard_lock(&shared).snapshot.as_ref());
+                            let snapshot = dashboard_lock(&shared).snapshot.clone();
+                            let info = source.info(snapshot.as_deref().map(|s| &**s));
                             let saved =
                                 source.fetch(&gateway_url, admin_token.as_deref(), &info)?;
                             source.to_session(&saved, &title, &info)
                         }
                     };
                     let result = refresh().and_then(|file| {
-                        terminal_mode.restore()?;
+                        screen.mode.restore()?;
                         let shown = transcript::replay(file, &session, refresh);
-                        enable_raw_mode()?;
-                        terminal_mode.0 = true;
-                        execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-                        terminal.clear()?;
+                        screen.resume()?;
                         shown
                     });
                     if let Err(error) = result {
@@ -232,8 +224,7 @@ pub(super) fn run() -> Result<()> {
         }
     }
 
-    terminal_mode.restore()?;
-    Ok(())
+    screen.close()
 }
 
 pub(super) fn dashboard_lock(
@@ -244,6 +235,75 @@ pub(super) fn dashboard_lock(
         shared.clear_poison();
         poisoned.into_inner()
     })
+}
+
+pub(super) fn next_key() -> Result<Option<event::KeyEvent>> {
+    if event::poll(Duration::from_millis(150))?
+        && let Event::Key(k) = event::read()?
+        && k.kind == KeyEventKind::Press
+    {
+        return Ok(Some(k));
+    }
+    Ok(None)
+}
+
+pub(super) struct Screen {
+    pub terminal: Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    mode: TerminalMode,
+    #[cfg(target_os = "linux")]
+    watcher: Option<replacement::Watch>,
+}
+
+impl Screen {
+    pub fn open() -> Result<(Self, View)> {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            eprintln!("Interactive mode needs a terminal. Use --dump for plain text.");
+            std::process::exit(2);
+        }
+        #[cfg(target_os = "linux")]
+        let view = replacement::saved_view();
+        #[cfg(not(target_os = "linux"))]
+        let view = View::default();
+        enable_raw_mode()?;
+        let mode = TerminalMode(true);
+        let mut stdout = std::io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let terminal = Terminal::new(ratatui::backend::CrosstermBackend::new(stdout))?;
+        Ok((
+            Self {
+                terminal,
+                mode,
+                #[cfg(target_os = "linux")]
+                watcher: replacement::Watch::start(),
+            },
+            view,
+        ))
+    }
+
+    pub fn reload(&mut self, _view: &View) -> Result<Option<std::io::Error>> {
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = &mut self.watcher
+            && watch.changed()
+        {
+            self.mode.restore()?;
+            let error = watch.exec(_view);
+            self.resume()?;
+            return Ok(Some(error));
+        }
+        Ok(None)
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        enable_raw_mode()?;
+        self.mode.0 = true;
+        execute!(self.terminal.backend_mut(), EnterAlternateScreen)?;
+        self.terminal.clear()?;
+        Ok(())
+    }
+
+    pub fn close(mut self) -> Result<()> {
+        self.mode.restore()
+    }
 }
 
 /// Restore the terminal even if drawing, input, or a poller notification fails.
@@ -290,7 +350,7 @@ mod tests {
             notice: None,
             gateway_url: "http://unused".into(),
             demo: true,
-            snapshot: Some(demo_snapshot()),
+            snapshot: Some(Snapshot::prepare(demo_snapshot())),
             billing: Default::default(),
             aws_host: None,
             last_error: None,

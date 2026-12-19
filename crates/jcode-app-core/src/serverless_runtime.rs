@@ -44,6 +44,7 @@ pub(crate) fn snapshot_contains_route(
 mod native_transport;
 #[path = "serverless_runtime/routing.rs"]
 mod routing;
+mod sandbox;
 pub(crate) mod swarm;
 #[path = "serverless_runtime/turn_usage.rs"]
 mod turn_usage;
@@ -599,43 +600,63 @@ impl Provider for ByokTenantProvider {
             if !exact.as_ref().is_some_and(|r| r.label.is_some()) {
                 return Err(error);
             }
-            match error.downcast_ref::<VaultRouteError>() {
+            let wait_for_sync = match error.downcast_ref::<VaultRouteError>() {
                 Some(VaultRouteError::RevisionChanged) if revisions_left > 0 => {
                     revisions_left -= 1;
+                    false
+                }
+                Some(VaultRouteError::RenewalUnavailable) => {
+                    // The selected login still exists, so the ordinary missing-
+                    // account 409/repost is inappropriate. Keep this turn and
+                    // the interrupted account pin while the relay syncs once.
+                    if !revision_pin
+                        .as_deref()
+                        .is_some_and(|key| self.vault_sync.request_renewal(key))
+                    {
+                        return Err(error);
+                    }
+                    true
                 }
                 Some(VaultRouteError::Missing) => {
                     // A new turn can still use the relay's ordinary 409 repair.
                     // A later round, including the first after a handoff, must
                     // stay on this agent. Older clients can also benefit from
                     // another session finishing its concurrent sync.
-                    let Some(delay) = waits.next() else {
-                        return Err(error);
-                    };
                     if !self.vault_sync.request() && self.serving_account_key().is_none() {
                         return Err(error);
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    true
                 }
                 _ => return Err(error),
-            }
-            let Ok(Some(fresh)) = self.fetch_routing().await else {
-                return Err(error);
             };
-            // Do not downgrade to legacy routing or accept an unchanged
-            // revision after a credential/manifest mismatch.
-            if fresh
-                .routing
-                .as_ref()
-                .is_none_or(|m| m.version != jcode_provider_core::VAULT_ROUTING_MANIFEST_VERSION)
-                || (error.downcast_ref::<VaultRouteError>()
-                    == Some(&VaultRouteError::RevisionChanged)
-                    && snapshot
-                        .as_ref()
-                        .is_some_and(|old| fresh.routing_revision <= old.routing_revision))
-            {
-                return Err(error);
+            // Poll metadata only. An unchanged snapshot must not trigger
+            // another credential refresh or an upstream inference attempt.
+            loop {
+                if wait_for_sync {
+                    let Some(delay) = waits.next() else {
+                        return Err(error);
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                let Ok(Some(fresh)) = self.fetch_routing().await else {
+                    return Err(error);
+                };
+                if fresh.routing.as_ref().is_none_or(|m| {
+                    m.version != jcode_provider_core::VAULT_ROUTING_MANIFEST_VERSION
+                }) {
+                    return Err(error);
+                }
+                if snapshot
+                    .as_ref()
+                    .is_none_or(|old| fresh.routing_revision > old.routing_revision)
+                {
+                    snapshot = Some(fresh);
+                    break;
+                }
+                if !wait_for_sync {
+                    return Err(error);
+                }
             }
-            snapshot = Some(fresh);
         }
     }
 
@@ -857,6 +878,28 @@ pub async fn start_agent_gateway(
     signer: TenantGrantSigner,
     provider_factory: ProviderFactory,
 ) -> Result<ServerlessGateway> {
+    let verifier = account_verifier_with_storage(Some(storage_root.clone()));
+    start_gateway_with(
+        bind_addr,
+        storage_root,
+        proxy_endpoint,
+        signer,
+        provider_factory,
+        verifier,
+        Arc::new(sandbox::Pool::default()),
+    )
+    .await
+}
+
+async fn start_gateway_with(
+    bind_addr: SocketAddr,
+    storage_root: PathBuf,
+    proxy_endpoint: String,
+    signer: TenantGrantSigner,
+    provider_factory: ProviderFactory,
+    account_verifier: jcode_serverless::gateway::AccountVerifier,
+    sandboxes: Arc<sandbox::Pool>,
+) -> Result<ServerlessGateway> {
     mark_agent_gateway_process();
     let worker_attach: WorkerAttachHandler =
         Arc::new(|ctx, session_id, stream, workdir, env_name, client_env| {
@@ -895,14 +938,17 @@ pub async fn start_agent_gateway(
     let swarms = Arc::new(swarm::Hub::default());
     let turn_admission = swarms.admission();
     let turn_executor: TurnExecutor = Arc::new(move |ctx, session_id, req: TurnRequest| {
+        let sandboxes = sandboxes.clone();
         let swarms = swarms.clone();
         let provider_factory = Arc::clone(&provider_factory);
         Box::pin(async move {
-            let scoped = scoped_session_id(ctx.tenant_id(), &session_id);
-            if ctx
-                .store()
-                .read_optional(worker_marker(&session_id))?
-                .is_some()
+            let scoped = ctx.execution_scope(&session_id);
+            let mobile = ctx.mobile_workspace(&session_id);
+            if mobile.is_none()
+                && ctx
+                    .store()
+                    .read_optional(worker_marker(&session_id))?
+                    .is_some()
             {
                 remote_exec::require_session_worker(scoped.clone());
             }
@@ -959,7 +1005,9 @@ pub async fn start_agent_gateway(
                 provider.set_reasoning_effort(effort)?;
             }
             let registry = serverless_registry(Arc::clone(&provider)).await;
-            if req.context.as_ref().is_some_and(|c| c.feedback_enabled) {
+            if let Some(workspace) = mobile {
+                sandboxes.install(&registry, workspace).await;
+            } else if req.context.as_ref().is_some_and(|c| c.feedback_enabled) {
                 registry
                     .register(
                         "maintainer_feedback".into(),
@@ -994,6 +1042,9 @@ pub async fn start_agent_gateway(
                 anyhow::ensure!(session.id == scoped, "continuation scope mismatch");
             } else {
                 conversation::restore(&ctx, &session_id, &req, &mut session)?;
+            }
+            if mobile.is_some() {
+                session.system_prompt = Some(sandbox::system_prompt(false));
             }
             session.use_external_store();
             session.model = Some(provider.model());
@@ -1033,6 +1084,9 @@ pub async fn start_agent_gateway(
             let started_on =
                 remote_exec::selected_worker_usage(&scoped, submitting_env.as_deref()).await;
             let mut agent = Agent::new_with_session(provider, registry.clone(), session, None);
+            if mobile.is_some() {
+                agent.set_memory_enabled(false);
+            }
             // Attaching the agent restores the session's concrete model through
             // set_model. Only now can we restore the intent behind that route.
             if req.provider == "openai" {
@@ -1080,6 +1134,12 @@ pub async fn start_agent_gateway(
             )
             .await;
             let mut result: TurnResult = result?;
+            if mobile.is_some()
+                && let Some(context) = &mut result.context
+            {
+                // Rebuild trusted policy from the binary on each turn.
+                context.system = None;
+            }
             let finished_on =
                 remote_exec::selected_worker_usage(&scoped, submitting_env.as_deref()).await;
             (usage.execution_env, usage.execution_env_local) =
@@ -1116,13 +1176,13 @@ pub async fn start_agent_gateway(
                 })
             });
 
-    let account_verifier = account_verifier_with_storage(Some(storage_root.clone()));
     ServerlessGateway::start_with_handlers(
         bind_addr,
         storage_root,
         proxy_endpoint,
         signer,
         GatewayHandlers {
+            mobile_models: Some(crate::serverless_client::mobile_models),
             turn_admission: Some(turn_admission),
             turn_executor: Some(turn_executor),
             worker_attach: Some(worker_attach),

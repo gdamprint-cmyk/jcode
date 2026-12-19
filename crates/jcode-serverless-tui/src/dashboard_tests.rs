@@ -2,15 +2,178 @@ use super::*;
 use crate::session_columns::closed_status_color;
 
 #[test]
+fn frames_share_indexes_but_new_polls_replace_the_whole_generation() {
+    let mut raw = demo_snapshot();
+    let mut state = DashboardState {
+        snapshot: Some(Snapshot::prepare(raw.clone())),
+        notice: None,
+        gateway_url: "demo".into(),
+        demo: true,
+        billing: Default::default(),
+        aws_host: None,
+        last_error: None,
+        last_fetch_unix_s: 0,
+        poll_count: 1,
+    };
+    let displayed = state.clone();
+    let before = displayed.snapshot.as_ref().unwrap();
+    assert!(Arc::ptr_eq(before, state.snapshot.as_ref().unwrap()));
+    assert_eq!(before.live_count, live_sessions(&raw).len());
+    assert_eq!(before.baseline.as_deref(), Some("1.2.1"));
+    raw.session_usage[0].stable_version_at_use = Some("1.10.0".into());
+    raw.working_sessions = Some(vec![("another".into(), "new".into())]);
+    raw.vault[0].email = None;
+    state.snapshot = Some(Snapshot::prepare(raw));
+    let after = state.snapshot.as_ref().unwrap();
+    assert_eq!(before.email("jeremy"), "jeremy@example.com");
+    assert_eq!(after.email("jeremy"), "Email unavailable");
+    assert_eq!(after.baseline.as_deref(), Some("1.10.0"));
+    assert_eq!(
+        session_columns::selected_session(before, 0).unwrap().1,
+        "sess_jcode_main"
+    );
+    assert_eq!(
+        session_columns::selected_session(after, 0).unwrap().1,
+        "new"
+    );
+}
+
+#[test]
+fn offscreen_clients_and_workers_scroll_and_timeline_stops_at_the_viewport() {
+    let mut raw = demo_snapshot();
+    for i in 0..100 {
+        let id = format!("session_{i}");
+        let mut worker = raw.active_workers[0].clone();
+        worker.session_id = id.clone();
+        raw.active_workers.push(worker);
+        let mut client = raw.connected_clients[0].clone();
+        client.session_id = id;
+        raw.connected_clients.push(client);
+    }
+    let snap = Snapshot::prepare(raw);
+    for height in 0..6 {
+        assert!(onboarding_lines(&snap, now_unix_s(), 120, height).len() <= height);
+    }
+    let state = DashboardState {
+        snapshot: Some(snap),
+        notice: None,
+        gateway_url: "demo".into(),
+        demo: true,
+        billing: Default::default(),
+        aws_host: None,
+        last_error: None,
+        last_fetch_unix_s: 0,
+        poll_count: 1,
+    };
+    for tab in [1, 2] {
+        let view = View {
+            tabs: [tab, 0],
+            cursor: [usize::MAX, 0],
+            zoom: true,
+            ..View::default()
+        };
+        let out = dump(&view, &state, 120, 20).unwrap();
+        assert!(
+            out.contains("session_99") && !out.contains("sess_jcode_main"),
+            "{out}"
+        );
+    }
+}
+
+/// Time the same snapshot handoff and draw as the interactive loop. Include
+/// sessions with no version baseline, duplicate tenants and long event lists.
+#[test]
+#[ignore = "manual dashboard latency benchmark"]
+fn large_dashboard_frames() {
+    let mut snap = demo_snapshot();
+    for i in 0..500 {
+        let tenant = format!("tenant-{i:04}");
+        let mut person = snap.onboarding[0].clone();
+        person.tenant_id = tenant.clone();
+        person.events = person.events.iter().cycle().take(20).cloned().collect();
+        snap.onboarding.push(person);
+        let mut account = snap.tenant_entitlements[0].clone();
+        account.tenant_id = tenant.clone();
+        account.email = Some(format!("{tenant}@example.com"));
+        snap.tenant_entitlements.push(account);
+        let mut worker = snap.active_workers[0].clone();
+        worker.tenant_id = tenant.clone();
+        snap.active_workers.push(worker);
+        let mut client = snap.connected_clients[0].clone();
+        client.tenant_id = tenant.clone();
+        snap.connected_clients.push(client);
+        for n in 0..10 {
+            let mut usage = snap.session_usage[0].clone();
+            usage.tenant_id = tenant.clone();
+            usage.session_id = format!("session-{n}");
+            usage.last_prompt = Some("A long prompt preview ".repeat(12));
+            usage.last_error = None;
+            if n % 2 == 0 {
+                usage.stable_version_at_use = None;
+            }
+            let mut closed = snap.closed_sessions[0].clone();
+            closed.tenant_id = tenant.clone();
+            closed.session_id = usage.session_id.clone();
+            snap.closed_sessions.push(closed);
+            snap.session_usage.push(usage);
+        }
+    }
+    let state = DashboardState {
+        snapshot: Some(Snapshot::prepare(snap)),
+        notice: None,
+        gateway_url: "demo".into(),
+        demo: true,
+        billing: Default::default(),
+        aws_host: None,
+        last_error: None,
+        last_fetch_unix_s: 0,
+        poll_count: 1,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(220, 60)).unwrap();
+    for (label, tabs) in [
+        ("sessions", [0, 0]),
+        ("accounts", [4, 0]),
+        ("environments", [5, 0]),
+        ("clients", [1, 0]),
+        ("workers", [2, 0]),
+        ("onboarding", [3, 5]),
+    ] {
+        let mut view = View {
+            tabs,
+            ..View::default()
+        };
+        let mut samples = Vec::new();
+        for n in 0..21 {
+            view.cursor[0] = 400 + n;
+            let start = Instant::now();
+            let frame = state.clone();
+            terminal.draw(|f| draw(f, &view, &frame)).unwrap();
+            drop(frame);
+            if n > 0 {
+                samples.push(start.elapsed());
+            }
+        }
+        samples.sort_unstable();
+        eprintln!("{label}: p50 {:?} p95 {:?}", samples[9], samples[18]);
+    }
+}
+
+#[test]
 fn tenant_labels_use_email_and_never_fall_back_to_ids() {
     let mut snapshot = demo_snapshot();
-    assert_eq!(tenant_email(&snapshot, "jeremy"), "jeremy@example.com");
     assert_eq!(
-        tenant_email(&snapshot, "opaque-tenant-id"),
+        Snapshot::prepare(snapshot.clone()).email("jeremy"),
+        "jeremy@example.com"
+    );
+    assert_eq!(
+        Snapshot::prepare(snapshot.clone()).email("opaque-tenant-id"),
         "Email unavailable"
     );
     snapshot.vault[0].email = Some("  ".into());
-    assert_eq!(tenant_email(&snapshot, "jeremy"), "Email unavailable");
+    assert_eq!(
+        Snapshot::prepare(snapshot.clone()).email("jeremy"),
+        "Email unavailable"
+    );
     snapshot
         .tenant_entitlements
         .retain(|e| e.tenant_id != "jeremy");
@@ -24,7 +187,10 @@ fn tenant_labels_use_email_and_never_fall_back_to_ids() {
             limit_seconds: None,
             plan: None,
         });
-    assert_eq!(tenant_email(&snapshot, "jeremy"), "new@user.dev");
+    assert_eq!(
+        Snapshot::prepare(snapshot.clone()).email("jeremy"),
+        "new@user.dev"
+    );
 }
 
 #[test]
@@ -46,7 +212,7 @@ fn all_tenant_tables_render_email_instead_of_opaque_ids() {
     }];
     let mut state = DashboardState {
         notice: None,
-        snapshot: Some(snapshot),
+        snapshot: Some(Snapshot::prepare(snapshot.clone())),
         gateway_url: "demo".into(),
         demo: true,
         billing: Default::default(),
@@ -71,7 +237,8 @@ fn all_tenant_tables_render_email_instead_of_opaque_ids() {
         assert!(output.contains("operator@example.com"), "{output}");
         assert!(!output.contains("opaque-private-id"));
     }
-    state.snapshot.as_mut().unwrap().vault[0].email = None;
+    snapshot.vault[0].email = None;
+    state.snapshot = Some(Snapshot::prepare(snapshot));
     let output = dump(&View::default(), &state, 120, 34).unwrap();
     assert!(output.contains("Email unavailable"));
     assert!(!output.contains("opaque-private-id"));
@@ -204,7 +371,7 @@ fn dump_renders_cleanly_at_standard_and_narrow_widths() {
         notice: None,
         gateway_url: "http://ec2-serverless.internal:8788".to_string(),
         demo: true,
-        snapshot: Some(demo_snapshot()),
+        snapshot: Some(Snapshot::prepare(demo_snapshot())),
         billing: Default::default(),
         aws_host: Some(AwsHostStatus {
             region: "us-east-1".to_string(),
@@ -282,8 +449,7 @@ fn dump_renders_cleanly_at_standard_and_narrow_widths() {
     }
 
     let mut state = state;
-    let snap = state.snapshot.as_mut().unwrap();
-    let mut legacy = serde_json::to_value(&*snap).unwrap();
+    let mut legacy = serde_json::to_value(demo_snapshot()).unwrap();
     legacy["session_usage"][0]
         .as_object_mut()
         .unwrap()
@@ -295,8 +461,9 @@ fn dump_renders_cleanly_at_standard_and_narrow_widths() {
         .as_object_mut()
         .unwrap()
         .remove("disk_profile");
-    *snap = serde_json::from_value(legacy).unwrap();
+    let snap: GatewayStatusSnapshot = serde_json::from_value(legacy).unwrap();
     assert!(snap.session_usage.is_empty());
+    state.snapshot = Some(Snapshot::prepare(snap));
     assert!(
         dump(&view, &state, 120, 34)
             .unwrap()
@@ -359,7 +526,7 @@ fn account_columns_show_current_tenant_entitlement_not_provider_or_session_plan(
 fn environment_page_distinguishes_client_os_from_selected_executor_at_narrow_width() {
     let snap = demo_snapshot();
     let rows = session_columns::render_session_rows(
-        &snap,
+        &Snapshot::prepare(snap),
         58,
         20,
         0,
@@ -386,7 +553,7 @@ fn execution_env_tags_follow_reported_locality_not_the_worker_name() {
     ] {
         snap.session_usage[0].execution_env_local = locality;
         let rows = session_columns::render_session_rows(
-            &snap,
+            &Snapshot::prepare(snap.clone()),
             130,
             20,
             0,
@@ -499,16 +666,18 @@ fn onboarding_rows_are_marked_and_timeline_is_shown() {
         "{rows:#?}"
     );
     assert!(rows.iter().filter(|r| r.contains('◆')).count() == 1);
-    let text: Vec<String> = crate::onboarding_lines(&snap, now_unix_s(), 120)
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let text: Vec<String> =
+        crate::onboarding_lines(&Snapshot::prepare(snap.clone()), now_unix_s(), 120, 20)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
     let text = text.join("\n");
     assert!(text.contains("STUCK") && text.contains("1 stuck"), "{text}");
     assert!(text.contains("grant") && text.contains("not in the uploaded vault"));
     let mut empty = snap;
     empty.onboarding.clear();
-    let text = crate::onboarding_lines(&empty, now_unix_s(), 120)[0].to_string();
+    let text =
+        crate::onboarding_lines(&Snapshot::prepare(empty), now_unix_s(), 120, 20)[0].to_string();
     assert!(text.contains("no onboarding data"));
 }
 
