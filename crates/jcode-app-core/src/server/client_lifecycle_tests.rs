@@ -101,6 +101,7 @@ async fn busy_agent_message_acceptance_does_not_wait_for_agent_lock() {
 
     tokio::time::timeout(Duration::from_millis(500), async {
         start_processing_message(
+            &SessionAgents::default(),
             None,
             ProcessingMessage {
                 inline_html: false,
