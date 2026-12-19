@@ -359,6 +359,7 @@ fn handle_server_event_inner(
             output,
             cache_read_input,
             cache_creation_input,
+            cache_write_ttls,
             ..
         } => {
             let was_recorded = app.kv_cache.current_api_usage_recorded;
@@ -379,6 +380,7 @@ fn handle_server_event_inner(
             {
                 return false;
             }
+            call.cache_write_ttls = cache_write_ttls.or(call.cache_write_ttls);
             let input = call.usage.input_tokens.unwrap_or(0);
             let output = call.usage.output_tokens.unwrap_or(0);
             let cache_read_input = call.usage.cache_read_input_tokens;
@@ -585,6 +587,12 @@ fn handle_server_event_inner(
             // resolved report, or consume an explicit confirmation request.
             if tier == "auto" {
                 return false;
+            }
+            if !app.cost.remote_call.closed {
+                app.cost.remote_call.tier = Some(tier.clone());
+                if app.cost.remote_call.prior_total.is_some() {
+                    app.reprice_remote_call();
+                }
             }
             // An older in-flight response must not confirm a newly requested tier.
             if app_mod::service_tier_display_label(requested.as_deref().unwrap_or("default"))

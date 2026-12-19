@@ -700,6 +700,7 @@ impl Agent {
                     // The provider already applied the serving identity. The
                     // non-interactive loop has no attached header to refresh.
                     StreamEvent::CacheObservation(_)
+                    | StreamEvent::CacheWriteTtls(_)
                     | StreamEvent::ServingAccount { .. }
                     | StreamEvent::ServingRoute { .. } => {}
                     StreamEvent::ServiceTier { tier, .. } => {
@@ -913,7 +914,8 @@ impl Agent {
                 || usage_cache_read.is_some()
                 || usage_cache_creation.is_some()
             {
-                crate::telemetry::record_token_usage(
+                crate::telemetry::record_token_usage_for_provider(
+                    self.provider.name(),
                     usage_input.unwrap_or(0),
                     usage_output.unwrap_or(0),
                     usage_cache_read,

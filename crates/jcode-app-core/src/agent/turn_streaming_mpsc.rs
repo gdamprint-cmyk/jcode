@@ -361,6 +361,7 @@ impl Agent {
             let mut usage_output: Option<u64> = None;
             let mut usage_cache_read: Option<u64> = None;
             let mut usage_cache_creation: Option<u64> = None;
+            let mut cache_write_ttls = None;
             let mut usage_recorder = StreamUsageRecorder::new(&self.session.id);
             let mut serving_auth = None;
             let mut saw_message_end = false;
@@ -896,6 +897,7 @@ impl Agent {
                             });
                         }
                     }
+                    StreamEvent::CacheWriteTtls(ttls) => cache_write_ttls = Some(ttls),
                     StreamEvent::TokenUsage {
                         input_tokens,
                         output_tokens,
@@ -923,6 +925,7 @@ impl Agent {
                                 output,
                                 cache_read_input: usage_cache_read,
                                 cache_creation_input: usage_cache_creation,
+                                cache_write_ttls,
                                 effective_budget: Some(self.effective_context_budget().await),
                             });
                         }
@@ -1025,6 +1028,7 @@ impl Agent {
                         usage_output = None;
                         usage_cache_read = None;
                         usage_cache_creation = None;
+                        cache_write_ttls = None;
                         // A transient transport fault hit mid-stream after partial
                         // output was already emitted; the provider is replaying the
                         // request from the top. Discard everything accumulated for
@@ -1259,7 +1263,8 @@ impl Agent {
                 || usage_cache_read.is_some()
                 || usage_cache_creation.is_some()
             {
-                crate::telemetry::record_token_usage(
+                crate::telemetry::record_token_usage_for_provider(
+                    provider.name(),
                     usage_input.unwrap_or(0),
                     usage_output.unwrap_or(0),
                     usage_cache_read,
@@ -1300,6 +1305,7 @@ impl Agent {
                         output: 0,
                         cache_read_input: usage_cache_read,
                         cache_creation_input: usage_cache_creation,
+                        cache_write_ttls,
                         effective_budget: Some(self.effective_context_budget().await),
                     });
                 }

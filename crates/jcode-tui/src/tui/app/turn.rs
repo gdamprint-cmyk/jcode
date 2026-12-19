@@ -478,6 +478,9 @@ impl App {
                                     }
                                 }
                             }
+                            StreamEvent::CacheWriteTtls(ttls) => {
+                                self.cost.remote_call.cache_write_ttls = Some(ttls);
+                            }
                             StreamEvent::TokenUsage {
                                 input_tokens,
                                 output_tokens,
@@ -571,6 +574,9 @@ impl App {
                                 }
                             }
                             StreamEvent::ServiceTier { tier, requested } => {
+                                if tier != "auto" {
+                                    self.cost.remote_call.tier = Some(tier.clone());
+                                }
                                 self.remote_reported_service_tier = Some((requested, tier.clone()));
                                 self.status_detail = Some(format!("Provider tier: {tier}"));
                             }

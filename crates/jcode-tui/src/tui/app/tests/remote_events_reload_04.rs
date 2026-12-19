@@ -1345,6 +1345,7 @@ fn test_info_widget_local_direct_api_runtime_shows_cost_based_usage() {
         }
     }
     let tracked_env = [
+        "JCODE_HOME",
         "JCODE_RUNTIME_PROVIDER",
         "JCODE_OPENROUTER_ALLOW_NO_AUTH",
         "JCODE_OPENROUTER_API_BASE",
@@ -1364,6 +1365,23 @@ fn test_info_widget_local_direct_api_runtime_shows_cost_based_usage() {
     for key in tracked_env {
         crate::env::remove_var(key);
     }
+
+    let home = tempfile::tempdir().unwrap();
+    crate::env::set_var("JCODE_HOME", home.path());
+    // Unknown rates are not spend. Give the non-native routes explicit prices.
+    let rate = serde_json::json!({"input_usd_per_mtok":1.0, "output_usd_per_mtok":2.0});
+    crate::storage::write_json(
+        &home.path().join("cache/models_dev_pricing.json"),
+        &serde_json::json!({
+            "cached_at_unix_secs":u64::MAX,
+            "providers":{
+                "openrouter":{"anthropic/claude-sonnet-4":rate, "direct-compatible-model":rate},
+                "cerebras":{"gpt-oss-120b":rate},
+                "amazon-bedrock":{"anthropic.claude-3-5-sonnet-20241022-v2:0":rate}
+            }
+        }),
+    )
+    .unwrap();
 
     let cases = [
         (
@@ -1540,6 +1558,7 @@ fn test_remote_anthropic_api_key_accrues_cost_from_token_usage() {
     // One completed call with split-accounting cache telemetry.
     app.handle_server_event(
         crate::protocol::ServerEvent::TokenUsage {
+            cache_write_ttls: None,
             effective_budget: None,
             input: 1_000,
             output: 2_000,
@@ -1569,6 +1588,7 @@ fn test_remote_anthropic_api_key_accrues_cost_from_token_usage() {
     oauth_app.remote_resolved_credential = Some(jcode_provider_core::ResolvedCredential::Oauth);
     oauth_app.handle_server_event(
         crate::protocol::ServerEvent::TokenUsage {
+            cache_write_ttls: None,
             effective_budget: None,
             input: 1_000,
             output: 2_000,
@@ -1654,6 +1674,7 @@ fn test_remote_fast_mode_tier_bills_premium_rates_and_reprices_on_toggle() {
     app.mark_stream_usage_call_boundary();
     app.handle_server_event(
         crate::protocol::ServerEvent::TokenUsage {
+            cache_write_ttls: None,
             effective_budget: None,
             input: 1_000,
             output: 1_000,
@@ -1673,6 +1694,7 @@ fn test_remote_fast_mode_tier_bills_premium_rates_and_reprices_on_toggle() {
     app.mark_stream_usage_call_boundary();
     app.handle_server_event(
         crate::protocol::ServerEvent::TokenUsage {
+            cache_write_ttls: None,
             effective_budget: None,
             input: 1_000,
             output: 1_000,
@@ -1693,6 +1715,7 @@ fn test_remote_fast_mode_tier_bills_premium_rates_and_reprices_on_toggle() {
     let before = app.cost.total_cost;
     app.handle_server_event(
         crate::protocol::ServerEvent::TokenUsage {
+            cache_write_ttls: None,
             effective_budget: None,
             input: 1_000,
             output: 1_000,
